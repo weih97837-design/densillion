@@ -617,19 +617,18 @@ class Vision:
             self.videos.pop(k, None)
 
     def _quit(self):
-        with self.lock:                                   # the encodes write under it: QUIT must not split one
-            proc = self.proc
-            if proc is None:
-                return
-            try:
-                if proc.poll() is None:
-                    proc.stdin.write("QUIT\n")
-                    proc.stdin.flush()
-                    proc.stdin.close()
-                    proc.wait(timeout=10)
-            except Exception:
-                pass
-            self._cleanup_proc(proc)
+        proc = self.proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+                proc.wait(timeout=10)
+        except Exception:
+            pass
+        self._cleanup_proc(proc)
 
     def close(self):
         """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""

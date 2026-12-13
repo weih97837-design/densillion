@@ -868,8 +868,6 @@ class ProcessEngine:
             except queue.Empty:
                 self._retire(f"the {what} command timed out")
                 raise EngineDied(f"the engine did not answer the {what} command") from None
-            if line is _WAKE:
-                continue
             if line is None:
                 raise EngineDied("the engine ended")
             line = line.strip()
@@ -972,8 +970,6 @@ class ProcessEngine:
                 except queue.Empty:
                     self._retire(f"the {what} command timed out")
                     raise EngineDied(f"the engine did not answer the {what} command") from None
-                if line is _WAKE:
-                    continue
                 if line is None:
                     raise EngineDied("the engine ended")
                 line = line.strip()
