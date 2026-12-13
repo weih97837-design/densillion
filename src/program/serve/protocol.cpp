@@ -122,6 +122,8 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
     if (capture_admit(need, floor, &why)) return true;
     if (!conversations || !(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
         return false;   // (no telemetry is not a shortage: it never sheds)
+    // nor when shedding every park would still leave too little: they stay
+    if (!why.may_admit_after_reclaim(conversations->bytes())) return false;
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {

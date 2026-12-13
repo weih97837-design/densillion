@@ -503,6 +503,9 @@ public:
         if (to_disk && !disk.fits(estimate)) return true;   // a full disk: no copy off the card that the writer drops
         if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) return true;
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
+        // RAM short for the new park: the parks that fit least go first, or every new one is refused while the old keep
+        // their room and this conversation reads its whole prompt again (a disk write needs no shed)
+        if (!to_disk) (void) capture_admit_shedding(estimate, floor);
         if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
         if (!capture(image, live, live_imgs, checks, cvec_cached, err)) {

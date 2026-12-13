@@ -4,6 +4,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+#include <cstdlib>
 #include <utility>
 
 namespace basalt::models::qwen4exp::serve {
@@ -292,7 +293,15 @@ int QfnSession::own_window(const float* chance, int n) const {
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
-    while (T < cap && T - 1 < n && cum.keep(chance, T - 1)) ++T;
+    // a block drafter's drafts are cheap beside another round, so it keeps them further down: 0.7 of the threshold, the
+    // best rates in upstream's one-stream sweep of 0.5-1.4 (BASALT_DRAFT_KEEP overrides; 1 is 0.8.5's rule)
+    static const float block_keep = [] {
+        const char* v = std::getenv("BASALT_DRAFT_KEEP");
+        const float f = v != nullptr ? std::strtof(v, nullptr) : 0.0f;
+        return f > 0.0f ? f : 0.7f;
+    }();
+    const float threshold = (e_.df_on ? block_keep : 1.0f) * cum.th();
+    while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
 

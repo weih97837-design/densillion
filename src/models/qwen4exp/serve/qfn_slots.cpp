@@ -289,7 +289,7 @@ size_t QfnEngine::slot_cells_bytes(int b, int64_t positions) {
 
 bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
+    if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
     kv.clear();
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -349,7 +349,7 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
         return false;
     }
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
+    if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
