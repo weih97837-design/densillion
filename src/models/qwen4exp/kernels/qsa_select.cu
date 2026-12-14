@@ -1,4 +1,5 @@
 // src/models/qwen4exp/kernels/qsa_select.cu - see include/basalt/models/qwen4exp/kernels/qsa_select.hpp.
+#include <type_traits>
 #include <cstdlib>
 #include <cstring>
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
@@ -751,24 +752,30 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
     }
 }
 
-// The four heads' dot products summed across the warp with the xor butterfly's pairing (16, 8, 4, 2, 1), but transposed so
-// that each exchange moves only the values the partner keeps: the sums are the butterfly's bit for bit (an add commutes).
-// Lane 0 returns the relu-sum over the heads in head order.
-__device__ __forceinline__ float heads_score(float a0, float a1, float a2, float a3, int lane) {
-    const bool hi = (lane & 16) != 0, b = (lane & 8) != 0;
-    const float r0 = __shfl_xor_sync(0xffffffffu, hi ? a0 : a2, 16);
-    const float r1 = __shfl_xor_sync(0xffffffffu, hi ? a1 : a3, 16);
-    const float e0 = (hi ? a2 : a0) + r0, e1 = (hi ? a3 : a1) + r1;
-    const float r2 = __shfl_xor_sync(0xffffffffu, b ? e0 : e1, 8);
-    float f = (b ? e1 : e0) + r2;
-    f += __shfl_xor_sync(0xffffffffu, f, 4);
-    f += __shfl_xor_sync(0xffffffffu, f, 2);
-    f += __shfl_xor_sync(0xffffffffu, f, 1);
-    const float r = f > 0.0f ? f : 0.0f;
-    const float g1 = __shfl_sync(0xffffffffu, r, 8), g2 = __shfl_sync(0xffffffffu, r, 16),
-                g3 = __shfl_sync(0xffffffffu, r, 24);
-    return ((r + g1) + g2) + g3;
-}
+// The xor butterfly's sums (pairing O = 16, 8, 4, 2, 1) of the C values a lane holds, transposed: while C > 1 the lane
+// with bit O set keeps the upper half and sends the lower one, so an exchange moves only what the partner keeps; at C = 1
+// it is the plain butterfly. Every partial sum is the butterfly's bit for bit (an add commutes). Of C0 starting values,
+// lane l ends with the total of value (l / (32 / C0)) % C0 in x[0].
+template <int C, int O>
+struct XorTree {
+    static __device__ __forceinline__ void run(float* x, int lane) {
+        if constexpr (C > 1) {
+            const bool up = (lane & O) != 0;
+#pragma unroll
+            for (int j = 0; j < C / 2; ++j) {
+                const float r = __shfl_xor_sync(0xffffffffu, up ? x[j] : x[j + C / 2], O);
+                x[j] = (up ? x[j + C / 2] : x[j]) + r;
+            }
+        } else {
+            x[0] += __shfl_xor_sync(0xffffffffu, x[0], O);
+        }
+        XorTree<(C > 1 ? C / 2 : 1), O / 2>::run(x, lane);
+    }
+};
+template <int C>
+struct XorTree<C, 0> {
+    static __device__ __forceinline__ void run(float*, int) {}
+};
 
 // Block scores with the queries in registers (a lane holds its four dims of every head and query), so a CTA stages
 // nothing and needs no barrier, and the next block's key row is loaded before the current one is scored. Per (block,
@@ -796,48 +803,64 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const
         out += (size_t) q0 * max_blocks;
         nq = nq - q0 < NQ ? nq - q0 : NQ;
     }
-    int64_t top = 0;
+    int64_t top = 0, low = INT64_MAX;   // the largest and the smallest n_bid
     for (int q = 0; q < nq; ++q) {
         const int64_t nb = steps[q * kStepCount + kStepNBid];
         top = nb > top ? nb : top;
+        low = nb < low ? nb : low;
     }
+    constexpr int V = NQ * IDX_HEADS;   // values a lane reduces a block
+    constexpr int STEP = 32 / V;        // lanes between consecutive values after the reduction
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
     const int64_t lim = top < max_blocks - 1 ? top : max_blocks - 1;
     if (b > lim) return;
     float4 kp = key_load4(pooled + b * ps + lane * 4);
-    int64_t nbid[NQ], nkv[NQ];
     float4 qr[NQ][IDX_HEADS];
 #pragma unroll
     for (int qi = 0; qi < NQ; ++qi) {
         const int qc = qi < nq ? qi : nq - 1;
-        nbid[qi] = qi < nq ? steps[qc * kStepCount + kStepNBid] : -1;
-        nkv[qi] = steps[qc * kStepCount + kStepNKv];
 #pragma unroll
         for (int h = 0; h < IDX_HEADS; ++h)
             qr[qi][h] = *reinterpret_cast<const float4*>(q_idx + (qc * IDX_HEADS + h) * IDX_DIM + lane * 4);
     }
     const float4 kd = key_load4(dead + lane * 4);
-    for (; b <= lim; b += wstride) {
-        const float4 cur = kp;
-        if (b + wstride <= lim) kp = key_load4(pooled + (b + wstride) * ps + lane * 4);
+    // after the reduction lane mine * 4 STEP holds query mine's head 0: it writes that query's score
+    const int mine = lane / (4 * STEP);
+    const bool writer = lane % (4 * STEP) == 0 && mine < nq;
+    const int64_t my_nbid = writer ? steps[mine * kStepCount + kStepNBid] : -1;
+    const bool my_tail = writer && steps[mine * kStepCount + kStepNKv] % R != 0;
+    // block b's scores against key row `key`; with `tail` (block `low` on) a query whose n_bid is b reads the dead row
+    const auto score_as = [&](const float4 key, auto tail) {
+        float x[V];
 #pragma unroll
         for (int qi = 0; qi < NQ; ++qi) {
-            if (b > nbid[qi]) continue;
-            const float4 k4 = (b == nbid[qi]) ? kd : cur;
-            float dd[IDX_HEADS];
+            float4 k4 = key;
+            if constexpr (decltype(tail)::value) {
+                if (qi < nq && b == steps[qi * kStepCount + kStepNBid]) k4 = kd;
+            }
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float4 q4 = qr[qi][h];
-                dd[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-            }
-            float score = heads_score(dd[0], dd[1], dd[2], dd[3], lane);
-            if (lane == 0) {
-                if (b == nbid[qi] && nkv[qi] % R != 0) score += 1e9f;
-                out[qi * max_blocks + b] = score;
+                x[qi * IDX_HEADS + h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
             }
         }
+        XorTree<V, 16>::run(x, lane);
+        const float r = x[0] > 0.0f ? x[0] : 0.0f;
+        const float g1 = __shfl_down_sync(0xffffffffu, r, STEP), g2 = __shfl_down_sync(0xffffffffu, r, 2 * STEP),
+                    g3 = __shfl_down_sync(0xffffffffu, r, 3 * STEP);
+        float sc = ((r + g1) + g2) + g3;
+        if (writer && b <= my_nbid) {
+            if (b == my_nbid && my_tail) sc += 1e9f;
+            out[(size_t) mine * max_blocks + b] = sc;
+        }
+    };
+    for (; b <= lim; b += wstride) {
+        const float4 cur = kp;
+        if (b + wstride <= lim) kp = key_load4(pooled + (b + wstride) * ps + lane * 4);
+        if (b < low) score_as(cur, std::false_type{});
+        else score_as(cur, std::true_type{});
     }
 }
 
