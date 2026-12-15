@@ -288,8 +288,14 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     kv_short = false;
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);   // (a pool slot: what it asks)
+    // a growing host store may be short where the VRAM is not
+    const auto host_backed = [&] {
+        if (basalt::core::session_kv_host_map(s, cells, e)) return true;
+        e = "elastic KV: " + e;
+        return false;
+    };
     int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
-    if (add <= 0) return true;
+    if (add <= 0) return host_backed();
     const auto t0 = Clock::now();
     const int64_t had = basalt::core::session_kv_cells(s);
     const int64_t before = xcache.slots();
@@ -444,6 +450,7 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
             room = read_room();
         }
     }
+    if (!host_backed()) return false;
     const int64_t mapped_delta = (int64_t) (basalt::core::session_kv_mapped_bytes(s) - kv_before);
     ++kv_moves;
     basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
@@ -532,7 +539,7 @@ bool QfnEngine::kv_release(basalt::core::SessionState& s, int64_t cells, std::st
     // holds, the solo session at least its base
     cells = to_zero ? 0 : std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
     if (basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
-        basalt::core::session_kv_bytes_for(s, cells)) return true;
+        basalt::core::session_kv_bytes_for(s, cells) && !basalt::core::session_kv_host_releasable(s, cells)) return true;
     const auto t0 = Clock::now();
     if (!kv_drain(e)) return false;
     const int64_t before = xcache.slots(), had = basalt::core::session_kv_cells(s);

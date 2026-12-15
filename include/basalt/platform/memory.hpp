@@ -225,6 +225,8 @@ inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 /// The RAM a page-locked or fully resident allocation may take now: HostMemory::pinnable (`available` when it is not
 /// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
 uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
+/// RAM a caller will pin later (negative: it has pinned that much, or given the claim up): ram_budget leaves it free.
+void ram_promise(int64_t bytes);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
 /// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.

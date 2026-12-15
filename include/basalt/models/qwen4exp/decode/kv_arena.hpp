@@ -29,6 +29,14 @@ public:
     /// allocated whole instead (flat): `map` then only zeroes, `unmap` gives nothing back, and `grow_bytes` is 0.
     bool open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
               const std::vector<uint64_t>& tail_bytes = {});
+    /// Before `open`: the arrays are CUDA-pinned system memory instead of VRAM, backed and given back the same way. The
+    /// VRAM counts below are then 0; the address space not yet backed is promised to the RAM budget (platform
+    /// ram_promise). `open` fails without the driver's host virtual memory management.
+    void set_host() { host_ = true; }
+    /// Whether `unmap(cells)` would give anything back.
+    bool releasable(int64_t cells) const;
+    /// Pinned system memory the host arenas of the process back now.
+    static uint64_t host_bytes();
     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
     /// instead of zeroed, as far as `bytes` reaches.
     void set_contents(size_t i, std::vector<uint8_t> bytes);
@@ -86,6 +94,7 @@ private:
     int64_t margin_ = 0;
     uint64_t gran_ = 0;
     bool flat_ = false;   // no virtual memory management: every range is one cudaMalloc, backed from the start
+    bool host_ = false;   // set_host
 };
 
 }  // namespace basalt::core

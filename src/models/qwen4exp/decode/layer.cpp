@@ -1,6 +1,7 @@
 
 // src/models/qwen4exp/decode/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/capture_gate.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -528,8 +529,13 @@ uint64_t kv_seal_blocks_of(const QsaShapes& s, int format, int64_t max_cells) {
            ((uint64_t) s.n_head_kv * basalt::kernels::seal::head_bytes(format));
 }
 // The cache's floor (its pool, held from the start), and the slots it reaches when the sequence fills max_cells.
-uint64_t kv_seal_cache_slots() {
-    const int n = basalt::kernels::kv_seal_cache_blocks();
+// `layer`: the QSA layer's ordinal, whose own floor --exp kv_cache_qN sets (-1, or not given: --kv-ram-cache's).
+uint64_t kv_seal_cache_slots(int64_t layer = -1) {
+    int n = basalt::kernels::kv_seal_cache_blocks();
+    if (n > 0 && layer >= 0) {
+        const double own = basalt::core::exp_flag(("kv_cache_q" + std::to_string(layer)).c_str(), 0);
+        if (own >= 1) n = (int) std::min(own, 262144.0);
+    }
     return n <= 0 ? 0 : (uint64_t) std::max<int64_t>(n, basalt::kernels::kKvStreamMinSlots);
 }
 uint64_t kv_seal_cache_grown(const QsaShapes& s, int format, int64_t max_cells) {
@@ -545,8 +551,8 @@ uint64_t kv_seal_cache_page_bytes(const QsaShapes& s, int format) {
     const uint64_t per = (uint64_t) (basalt::kernels::seal::BLOCK / s.page_size) << (shift < 0 ? 0 : shift);
     return shift >= 0 && block % per == 0 ? block / per : 0;
 }
-uint64_t kv_seal_cache_state_bytes(const QsaShapes& s, int format, int64_t max_cells, bool elastic) {
-    const uint64_t slots = kv_seal_cache_slots();
+uint64_t kv_seal_cache_state_bytes(const QsaShapes& s, int format, int64_t max_cells, bool elastic, int64_t layer) {
+    const uint64_t slots = kv_seal_cache_slots(layer);
     if (slots == 0) return 0;
     const uint64_t grown = kv_seal_cache_grown(s, format, max_cells), all = slots + grown;
     const uint64_t block = (uint64_t) s.n_head_kv * basalt::kernels::seal::head_bytes(format);
@@ -568,13 +574,38 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
     return int8 ? (uint64_t) pages * s.page_size * basalt::kernels::kv_q8_bytes_per_cell(s) + 64
                 : (uint64_t) pages * s.n_head_kv * s.page_size * s.head_dim * 2 * 2;
 }
+// A host store's own growing range (--exp kv_store_grow): `page_bytes` a page of 4 cells, mapped and given back on a
+// grid of kHostStoreGrid cells. The floor is backed as the other elastic ranges are. Null where the driver cannot (the
+// store is then pinned whole).
+constexpr int64_t kHostStoreGrid = 16384;
+KvArena* open_host_store(uint64_t page_bytes, int64_t pages, int64_t page_cells, int64_t max_cells) {
+    std::string err;
+    KvArena* a = new KvArena();
+    a->set_host();
+    // one mapping made and given back: a driver that refuses is found here, not by a request
+    bool ok = a->open({page_bytes}, pages, page_cells, err) && a->map(page_cells, err) && a->unmap(0, err);
+    if (ok) {
+        a->set_extent_cells(kHostStoreGrid);
+        ok = g_kv_lazy || a->map(std::min(g_kv_elastic, max_cells), err);
+    }
+    if (!ok) {
+        basalt::log::warn("basalt", "QuarkKV's store does not grow with use, it is pinned whole: %s", err.c_str());
+        delete a;
+        return nullptr;
+    }
+    static std::once_flag told;
+    std::call_once(told, [] { basalt::log::warn("basalt", "experimental: --exp kv_store_grow, QuarkKV's blocks in RAM are "
+                                                        "pinned as sequences grow"); });
+    return a;
+}
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident_min() { return 20480; }
-uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes + KvArena::host_bytes(); }
 
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
+                         int64_t cache_layer) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
@@ -582,7 +613,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 3)
         n += (uint64_t) p.slots * s.n_head_kv * s.page_size * s.head_dim * 2 * 2 + 4 * 16 +
              kv_seal_state_bytes(s, g_kv_quark) +
-             (basalt::kernels::kv_seal_host_store() ? kv_seal_cache_state_bytes(s, g_kv_quark, max_cells, elastic)
+             (basalt::kernels::kv_seal_host_store() ? kv_seal_cache_state_bytes(s, g_kv_quark, max_cells, elastic, cache_layer)
               : elastic ? 0 : basalt::kernels::kv_seal_store_bytes(s, g_kv_quark, max_cells));
     else if (!elastic)
         n += kv_pool_bytes(s, p.slots, g_kv_k8v5 && ring_cells <= 0, g_kv_hybrid && ring_cells <= 0,
@@ -600,7 +631,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, int64_t cache_layer) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -910,22 +941,29 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.host.ring_blocks = (int) p.slots - st.host.sink_blocks;
         if (basalt::kernels::kv_seal_host_store()) {
             const uint64_t bytes = basalt::kernels::kv_seal_store_bytes(s, st.quark, max_cells);
-            uint8_t* h = nullptr;
+            // a range that grows with the sequence, where the state is elastic (session_kv_map follows its cells)
+            if (elastic && seal_block % seal_pages == 0 && basalt::core::exp_flag("kv_store_grow", 0) != 0)
+                st.kv_host = open_host_store(seal_block / seal_pages, pages, s.page_size, max_cells);
             uint8_t* d = nullptr;
-            if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-                if (h != nullptr) cudaFreeHost(h);
-                basalt::log::error("basalt", "QuarkKV host store: cannot pin %.2f GiB of RAM for a layer (%.2f GiB pinned "
-                                   "so far) - lower the context or the slots", (double) bytes / 1073741824.0,
-                                   (double) g_kv_host_bytes / 1073741824.0);
-                qsa_state_release(st);
-                return 0;
+            if (st.kv_host != nullptr) {
+                d = st.kv_host->array(0);
+            } else {
+                uint8_t* h = nullptr;
+                if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+                    if (h != nullptr) cudaFreeHost(h);
+                    basalt::log::error("basalt", "QuarkKV host store: cannot pin %.2f GiB of RAM for a layer (%.2f GiB "
+                                       "pinned so far) - lower the context or the slots", (double) bytes / 1073741824.0,
+                                       (double) qsa_kv_host_bytes() / 1073741824.0);
+                    qsa_state_release(st);
+                    return 0;
+                }
+                st.host_pinned = h;
+                g_kv_host_bytes += bytes;
             }
-            st.host_pinned = h;
-            g_kv_host_bytes += bytes;
             st.host.store = d;
             st.host.store_stride = (int64_t) seal_block;
-            const uint64_t floor = kv_seal_cache_slots();
+            const uint64_t floor = kv_seal_cache_slots(cache_layer);
             if (floor != 0) {
                 const uint64_t blocks = kv_seal_blocks_of(s, st.quark, max_cells);
                 const uint64_t grown = kv_seal_cache_grown(s, st.quark, max_cells), slots = floor + grown;
@@ -1025,6 +1063,11 @@ void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 void qsa_state_release(QsaState& st) {
     delete st.kv_arena;
     st.kv_arena = nullptr;
+    if (st.kv_host != nullptr) {
+        delete st.kv_host;
+        st.kv_host = nullptr;
+        st.host = basalt::kernels::KvHostPools{};   // its store is gone
+    }
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
     if (st.host_pinned != nullptr) {

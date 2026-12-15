@@ -3,14 +3,29 @@
 #include "basalt/core/capture_gate.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 namespace basalt::core {
+
+namespace {
+std::atomic<uint64_t> g_host_bytes{0};
+
+// a host arena's backing changed by `bytes`: pinned memory counts it, and the promise shrinks by as much
+void host_moved(int64_t bytes) {
+    g_host_bytes += (uint64_t) bytes;
+    basalt::platform::ram_promise(-bytes);
+}
+}  // namespace
+
+uint64_t KvArena::host_bytes() { return g_host_bytes.load(); }
 
 KvArena::~KvArena() { close(); }
 
@@ -21,7 +36,15 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         err = "KvArena: empty layout";
         return false;
     }
-    flat_ = !vmm::supported() || (gran_ = vmm::granularity()) == 0;
+    if (host_) {
+        flat_ = false;
+        if (!vmm::supported() || (gran_ = vmm::host_granularity()) == 0) {
+            err = "KvArena: no host virtual memory management";
+            return false;
+        }
+    } else {
+        flat_ = !vmm::supported() || (gran_ = vmm::granularity()) == 0;
+    }
     if (flat_) gran_ = 2ull << 20;   // the same rounding as a typical VMM granularity
     pages_ = pages;
     page_cells_ = page_cells;
@@ -46,6 +69,7 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
             return false;
         }
         arrays_.push_back(a);
+        if (host_) basalt::platform::ram_promise((int64_t) a.reserved);
     }
     return true;
 }
@@ -62,6 +86,10 @@ void KvArena::close() {
         if (flat_) {
             cudaFree(a.base);
             continue;
+        }
+        if (host_) {   // the backing goes, and what was never backed is promised no more
+            g_host_bytes -= a.mapped();
+            basalt::platform::ram_promise(-(int64_t) (a.reserved - a.mapped()));
         }
         for (const Extent& x : a.extents) vmm::unmap(a.base + x.off, x.bytes, x.handle);
         vmm::release_range(a.base, a.reserved);
@@ -85,20 +113,28 @@ void KvArena::recount() {
     cells_ = ring_ && pages >= pages_ ? INT64_MAX / 4 : std::max<int64_t>(pages * page_cells_ - margin_, 0);
 }
 
+bool KvArena::releasable(int64_t cells) const {
+    for (const Array& a : arrays_)
+        if (!a.extents.empty() && a.extents.back().off >= need(a, cells)) return true;
+    return false;
+}
+
 uint64_t KvArena::mapped_bytes() const {
+    if (host_) return 0;   // (the counts are VRAM's)
     uint64_t b = 0;
     for (const Array& a : arrays_) b += a.mapped();
     return b;
 }
 
 uint64_t KvArena::bytes_for(int64_t cells) const {
+    if (host_) return 0;
     uint64_t b = 0;
     for (const Array& a : arrays_) b += need(a, cells);
     return b;
 }
 
 uint64_t KvArena::grow_bytes(int64_t cells) const {
-    if (flat_) return 0;   // already backed
+    if (flat_ || host_) return 0;   // already backed, or no VRAM
     uint64_t b = 0;
     for (const Array& a : arrays_) b += std::max(need(a, cells), a.mapped()) - a.mapped();
     return b;
@@ -116,10 +152,16 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
             for (int64_t c = step; c > 0 && c < max_cells(); c += step)
                 if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
-            const unsigned long long h = flat_ ? 1ull : vmm::map(a.base + at, end - at);
+            const unsigned long long h = flat_   ? 1ull
+                                         : host_ ? vmm::map_host(a.base + at, end - at)
+                                                 : vmm::map(a.base + at, end - at);
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();
+                if (host_) {
+                    err = "no pinned RAM for the KV store (" + std::to_string((end - at) >> 20) + " MiB wanted)";
+                    return false;
+                }
                 size_t fb = 0, tb = 0;
                 (void) cudaMemGetInfo(&fb, &tb);
                 err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
@@ -127,6 +169,11 @@ bool KvArena::map(int64_t cells, std::string& err) {
                 return false;
             }
             a.extents.push_back({at, end - at, h});
+            if (host_) {   // the CPU reaches it: zeroed here, with no stream work
+                host_moved((int64_t) (end - at));
+                std::memset(a.base + at, 0, (size_t) (end - at));
+                continue;
+            }
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
                 (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
@@ -168,6 +215,7 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
                 return false;
             }
             a.extents.pop_back();
+            if (host_) host_moved(-(int64_t) x.bytes);
         }
     }
     recount();
