@@ -368,7 +368,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 13);
     // a seal step takes one 16-cell block of a sequence, so a window of more rows takes several (the others are empty)
-    for (int r = 0; sealed && r < (n + 15) / 16; ++r) {
+    // --exp seal_bounded=1: as many passes as the rows of one sequence need, not all sequences' rows: a segment holds at
+    // most kVerifySegMaxT rows, and every window seals what it made due (a backlog, were there one, goes a block a window)
+    static const bool seal_bounded = basalt::core::exp_flag("seal_bounded", 0) != 0;
+    const int seal_rows = seal_bounded ? std::min(n, (int) kVerifySegMaxT) : n;
+    for (int r = 0; sealed && r < (seal_rows + 15) / 16; ++r) {
         if (v_.batch_rec_) {
             const QsaSegTable segs{v_.d_qslots_[(size_t) qi], v_.d_qrows_, v_.d_qsegs_, (int) n, (int) v_.slots_.size()};
             kv_seal_step_seg(segs, st.host, v_.step_, s, v_.seal_scratch_b_, cs);

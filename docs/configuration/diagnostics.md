@@ -111,6 +111,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
+- `seal_bounded=1`: a QuarkKV batch window runs the seal step for one sequence's rows, not for all sequences' rows.
 
 ## `basalt-plan`
 
