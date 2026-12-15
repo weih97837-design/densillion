@@ -47,6 +47,14 @@ inline std::vector<int> batch_shares(const std::vector<std::vector<double>>& joi
     return rows;
 }
 
+/// A round's `budget` rows to the drafts likeliest kept, whichever slot's: each slot one row at least and no more than
+/// its drafts (joint[i], as batch_shares takes it) and one.
+inline std::vector<int> ranked_rows(const std::vector<std::vector<double>>& joint, int budget) {
+    std::vector<int> rows = batch_shares(joint, std::max(budget, (int) joint.size()));
+    for (size_t i = 0; i < rows.size(); ++i) rows[i] = std::min(rows[i], (int) joint[i].size() + 1);
+    return rows;
+}
+
 /// Drafts with stated chances in a batch round: each slot verifies its leading drafts while the chance that all of them
 /// are kept stays above kConfident x the busy share of the slots (with fewer slots busy a round's tokens fall while a row
 /// costs about the same), at least kSpecMin and at most kSpecMax of them (as many as it has). After ingine-batch's

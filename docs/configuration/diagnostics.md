@@ -113,6 +113,9 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
 - `seal_bounded=1`: a QuarkKV batch window runs the seal step for one sequence's rows, not for all sequences' rows.
 - `batch_row_step=N`: past 64 rows, batch window graphs are captured and draft rows trimmed in multiples of N (16).
+- `draft_by_prob=1`: a batch round's draft rows go to the drafts likeliest kept across all slots, up to a slot's widest
+  window; `2`: the same among the drafts the drafter's own length rule keeps.
+- `draft_stats=1`: log each batch window's rows, time, and drafts offered and accepted per slot.
 
 ## `basalt-plan`
 
