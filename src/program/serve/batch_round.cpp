@@ -50,6 +50,7 @@ struct SlotWin {
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
     bool emitted = false;    // the window's tokens are written (slot_window_emit)
     bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
+    bool ranked = false;      // --exp draft_by_prob: the window is its limit's rows (not its drafter's length rule's)
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
     bool have_parts = false;
@@ -85,7 +86,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    w.T = std::max(1, std::min(is_tree || w.ranked ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
@@ -700,7 +701,46 @@ bool Runtime::batch_round() {
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
-        if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
+        // --exp draft_by_prob: full draft windows whose rows go to the drafts likeliest kept, whichever slot's, up to a
+        // slot's widest window (1: every draft the drafter made competes; 2: only those its own length rule keeps). For
+        // a round that fits one window; more rows keep the even split, which packs into whole windows.
+        static const int by_prob = (int) basalt::core::exp_flag("draft_by_prob", 0);
+        if (by_prob > 0 && slot_session(slots_in[0]).full_draft_windows() && total_act > 1 &&
+            cap <= slot_session(slots_in[0]).batch_rows()) {
+            basalt::model::ModelSession& first = slot_session(slots_in[0]);
+            const int most = std::max(1, first.max_window());
+            std::vector<std::vector<double>> joint;   // the drafting slots', in slot order
+            int read_rows = 0;                        // the prompt-reading slots' rows, whatever the drafts
+            for (int i = 0; i < n_local; ++i) {
+                const int b = slots_in[(size_t) i];
+                const BSlot& sl = bs[(size_t) b];
+                if (!sl.pend.empty()) {
+                    read_rows += (int) std::min<size_t>((size_t) most, sl.pend.size());
+                    continue;
+                }
+                int k_max = std::min(sl.n_dr, most - 1);
+                if (by_prob == 2) k_max = std::min(k_max, slot_session(b).own_window(sl.dprob, sl.n_dr) - 1);
+                joint.emplace_back();
+                double all = 1.0;
+                for (int k = 0; k < k_max; ++k) joint.back().push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+            }
+            // the rows of these slots (their part of the round's), less what the reading slots take
+            const int budget = cap * n_local / std::max(1, total_act) - read_rows;
+            std::vector<int> share = ranked_rows(joint, budget);
+            // down to a row count with captured graphs here, so the rows given up are the least likely ones
+            int total = read_rows;
+            for (const int r : share) total += r;
+            const int target = first.window_rows_class(total);
+            if (target < total) share = ranked_rows(joint, target - read_rows);
+            per_slot_cap = most;
+            spec_cap = most * std::max(1, total_act);
+            for (int i = 0, d = 0; i < n_local; ++i) {
+                const bool reading = !bs[(size_t) slots_in[(size_t) i]].pend.empty();
+                wins[(size_t) i].ranked = !reading;
+                slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], reading ? most : share[(size_t) d++]);
+                rows[(size_t) i] = wins[(size_t) i].T;
+            }
+        } else if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
@@ -1160,6 +1200,20 @@ bool Runtime::batch_round() {
                 dpos.push_back(sl.p);
                 dn.push_back(wins[i].want);
             }
+        }
+        // --exp draft_stats=1: each window's draft rows, per slot (slot:offered/accepted)
+        static const bool draft_stats = basalt::core::exp_flag("draft_stats", 0) != 0;
+        if (draft_stats) {
+            std::string per;
+            int offered = 0, accepted = 0;
+            for (const size_t i : group) {
+                if (wins[i].reading) continue;
+                offered += wins[i].T - 1;
+                accepted += wins[i].a;
+                per += " " + std::to_string(act[i]) + ":" + std::to_string(wins[i].T - 1) + "/" + std::to_string(wins[i].a);
+            }
+            basalt::log::info("basalt batch", "draft window: rows %d, %.2f ms, drafts %d, accepted %d;%s", group_rows, win_ms,
+                              offered, accepted, per.c_str());
         }
         const Clock::time_point kept0 = Clock::now();
         rc[3] += std::chrono::duration<double, std::milli>(kept0 - tw1).count();
