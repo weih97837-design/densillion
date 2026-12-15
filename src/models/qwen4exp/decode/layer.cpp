@@ -529,8 +529,13 @@ uint64_t kv_seal_blocks_of(const QsaShapes& s, int format, int64_t max_cells) {
            ((uint64_t) s.n_head_kv * basalt::kernels::seal::head_bytes(format));
 }
 // The cache's floor (its pool, held from the start), and the slots it reaches when the sequence fills max_cells.
-uint64_t kv_seal_cache_slots() {
-    const int n = basalt::kernels::kv_seal_cache_blocks();
+// `layer`: the QSA layer's ordinal, whose own floor --exp kv_cache_qN sets (-1, or not given: --kv-ram-cache's).
+uint64_t kv_seal_cache_slots(int64_t layer = -1) {
+    int n = basalt::kernels::kv_seal_cache_blocks();
+    if (n > 0 && layer >= 0) {
+        const double own = basalt::core::exp_flag(("kv_cache_q" + std::to_string(layer)).c_str(), 0);
+        if (own >= 1) n = (int) std::min(own, 262144.0);
+    }
     return n <= 0 ? 0 : (uint64_t) std::max<int64_t>(n, basalt::kernels::kKvStreamMinSlots);
 }
 uint64_t kv_seal_cache_grown(const QsaShapes& s, int format, int64_t max_cells) {
@@ -546,8 +551,8 @@ uint64_t kv_seal_cache_page_bytes(const QsaShapes& s, int format) {
     const uint64_t per = (uint64_t) (basalt::kernels::seal::BLOCK / s.page_size) << (shift < 0 ? 0 : shift);
     return shift >= 0 && block % per == 0 ? block / per : 0;
 }
-uint64_t kv_seal_cache_state_bytes(const QsaShapes& s, int format, int64_t max_cells, bool elastic) {
-    const uint64_t slots = kv_seal_cache_slots();
+uint64_t kv_seal_cache_state_bytes(const QsaShapes& s, int format, int64_t max_cells, bool elastic, int64_t layer) {
+    const uint64_t slots = kv_seal_cache_slots(layer);
     if (slots == 0) return 0;
     const uint64_t grown = kv_seal_cache_grown(s, format, max_cells), all = slots + grown;
     const uint64_t block = (uint64_t) s.n_head_kv * basalt::kernels::seal::head_bytes(format);
@@ -599,7 +604,8 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes + KvArena::host_bytes(); }
 
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
+                         int64_t cache_layer) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
@@ -607,7 +613,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 3)
         n += (uint64_t) p.slots * s.n_head_kv * s.page_size * s.head_dim * 2 * 2 + 4 * 16 +
              kv_seal_state_bytes(s, g_kv_quark) +
-             (basalt::kernels::kv_seal_host_store() ? kv_seal_cache_state_bytes(s, g_kv_quark, max_cells, elastic)
+             (basalt::kernels::kv_seal_host_store() ? kv_seal_cache_state_bytes(s, g_kv_quark, max_cells, elastic, cache_layer)
               : elastic ? 0 : basalt::kernels::kv_seal_store_bytes(s, g_kv_quark, max_cells));
     else if (!elastic)
         n += kv_pool_bytes(s, p.slots, g_kv_k8v5 && ring_cells <= 0, g_kv_hybrid && ring_cells <= 0,
@@ -625,7 +631,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, int64_t cache_layer) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -957,7 +963,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             }
             st.host.store = d;
             st.host.store_stride = (int64_t) seal_block;
-            const uint64_t floor = kv_seal_cache_slots();
+            const uint64_t floor = kv_seal_cache_slots(cache_layer);
             if (floor != 0) {
                 const uint64_t blocks = kv_seal_blocks_of(s, st.quark, max_cells);
                 const uint64_t grown = kv_seal_cache_grown(s, st.quark, max_cells), slots = floor + grown;
