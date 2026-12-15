@@ -93,6 +93,7 @@ Slots decode together in shared batch windows; each row gives the same tokens it
 | `conversation-cache-min-free-mib` | MiB | 2560 | Physical RAM kept free when parking. |
 | `conversation-cache-min-tokens` | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-eviction` | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure. |
+| `conversation-cache-thin-checkpoints` | `true`, `false` | `false` | A parked conversation with less K/V than checkpoint state keeps only the system prompt's and the deepest checkpoint. |
 | `conversation-cache-disk-mib` | MiB | 0 (off) | Disk budget for parked conversations. |
 | `conversation-cache-dir` | directory | model cache folder | Another folder for the disk tier. |
 

@@ -172,6 +172,9 @@ struct CommonOptions {
     /// often it was reused and how long it has sat idle since)
     enum class ConversationEviction { Lru, Value };
     ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
+    /// --serve (opt-in): a parked conversation whose K/V is smaller than its checkpoints' states keeps only the root
+    /// (system prompt) and the deepest checkpoint
+    bool conversation_cache_thin_checkpoints = false;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;

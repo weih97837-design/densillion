@@ -707,6 +707,151 @@ int run_conversation_cache_test() {
         std::vector<int32_t> dense{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99};
         check(cache.best(dense, {}, true).tokens == 16, "slot value: the dense old slot survived");
     }
+    {
+        // parked conversations share the K/V segments and checkpoint states that are the same, counted once, whatever
+        // order they leave in, and no write through one changes another
+        constexpr size_t seg = ConversationBuffer::segment_bytes;
+        constexpr size_t state = size_t(2) << 20;
+        constexpr size_t budget = 64 * seg + 8 * state;
+        // a K/V of 3 segments: the first two the system prompt's, the last the conversation's own
+        auto conv = [&](int32_t id) {
+            SavedConversation s = image({1, 2, 3, 4, id, id});
+            ConversationCheckpoint root;
+            root.source = ConversationCheckpoint::kRoot;
+            root.ids = {1, 2, 3, 4};
+            root.state_a.assign(state, 5);
+            s.checkpoints.push_back(std::move(root));
+            ConversationCheckpoint turn;   // its own, so that no conversation supersedes another
+            turn.ids = {1, 2, 3, 4, id};
+            turn.state_a.assign(100, (uint8_t) id);
+            s.checkpoints.push_back(std::move(turn));
+            ConversationKv layer;
+            layer.k.resize(seg, 1);
+            layer.k.resize(2 * seg, 2);
+            layer.k.resize(3 * seg, (uint8_t) id);
+            std::vector<ConversationKv> kv;
+            kv.push_back(std::move(layer));
+            s.kv = std::move(kv);
+            return s;
+        };
+        auto byte_at = [](const ConversationBuffer& b, size_t at) { uint8_t v = 0; b.read(&v, at, 1); return v; };
+        const size_t shared = 2 * seg + state;
+        const size_t whole = [&] {
+            ConversationCache one(budget, 8);
+            one.put(conv(10));
+            return one.bytes();
+        }();
+        for (int order = 0; order < 3; ++order) {
+            ConversationCache cache(budget, 8);
+            check(cache.put(conv(10)) && cache.put(conv(11)) && cache.put(conv(12)) && cache.size() == 3, "share: park three");
+            check(cache.bytes() == 3 * whole - 2 * shared, "share: the common segments and the root state count once");
+            std::vector<int32_t> left = {10, 11, 12};
+            for (int n = 0; n < 3; ++n) {
+                const size_t at = order == 0 ? 0 : order == 1 ? left.size() - 1 : left.size() / 2;
+                const SavedConversation out = cache.take(at);
+                check(out.checkpoints[0].state_a.size() == state && out.checkpoints[0].state_a[state - 1] == 5 &&
+                          out.parked_states.empty(), "share: an entry comes out with its state");
+                check(byte_at(out.kv[0].k, 0) == 1 && byte_at(out.kv[0].k, 2 * seg) == (uint8_t) left[at],
+                      "share: with its own K/V");
+                left.erase(left.begin() + (std::ptrdiff_t) at);
+                const size_t k = left.size();
+                check(cache.bytes() == (k == 0 ? 0 : k * whole - (k - 1) * shared), "share: exact after each removal");
+            }
+        }
+        {
+            ConversationCache cache(budget, 8);
+            check(cache.put(conv(10)) && cache.put(conv(11)), "cow: park two");
+            check(cache.bytes() == 2 * whole - shared, "cow: shared");
+            SavedConversation a = cache.take(0);
+            a.kv[0].k.visit(0, 1, [](uint8_t* p, size_t, size_t) { *p = 99; return true; });
+            a.checkpoints[0].state_a[0] = 99;
+            const SavedConversation b = cache.take(0);
+            check(byte_at(a.kv[0].k, 0) == 99 && byte_at(b.kv[0].k, 0) == 1 && b.checkpoints[0].state_a[0] == 5,
+                  "cow: a write to one conversation leaves the other's bytes");
+            check(cache.bytes() == 0, "cow: nothing left counted");
+            ConversationBuffer x;
+            x.resize(seg + 10, 3);
+            ConversationBuffer y = x;
+            y.resize(seg + 4);
+            y.resize(seg + 10, 8);   // appends into its own last segment
+            x.visit(0, 1, [](uint8_t* p, size_t, size_t) { *p = 7; return true; });
+            check(byte_at(x, seg + 9) == 3 && byte_at(y, seg + 9) == 8 && byte_at(y, 0) == 3,
+                  "cow: a copy's appends and writes are its own");
+        }
+        {   // retained buffers share with the parked conversations and are counted once with them
+            ConversationCache cache(budget, 8);
+            check(cache.put(conv(10)), "reuse: park one");
+            SavedConversation same = conv(10);
+            cache.retain(std::move(same.kv), 16);
+            check(cache.retained_bytes() >= 3 * seg && cache.bytes() < whole + seg, "reuse: the same segments count once");
+            auto reuse = cache.take_reuse();
+            reuse.kv[0].k.visit(0, 1, [](uint8_t* p, size_t, size_t) { *p = 99; return true; });
+            check(cache.bytes() == whole, "reuse: taken buffers leave the parked bytes counted");
+            const SavedConversation parked = cache.take(0);
+            check(byte_at(parked.kv[0].k, 0) == 1, "reuse: a write into them leaves the parked bytes");
+        }
+        {   // a shared entry spills whole, and the one that stays keeps its bytes
+            ConversationCache cache(budget, 8);
+            cache.set_spill(true);
+            check(cache.put(conv(10)) && cache.put(conv(11)), "spill: park two sharing");
+            size_t calls = 0;
+            check(cache.evict_until_fits([&] { return ++calls >= 2; }) == 1, "spill: one evicted");
+            auto spilled = cache.take_spilled();
+            check(spilled.size() == 1 && spilled[0].checkpoints[0].state_a.size() == state &&
+                      spilled[0].parked_states.empty() && byte_at(spilled[0].kv[0].k, 2 * seg) == 10,
+                  "spill: the shared entry goes down with its state and K/V");
+            check(cache.bytes() == whole, "spill: the other one counts in full");
+            check(cache.clear() == whole && cache.bytes() == 0, "spill: a clear empties the count");
+            spilled = cache.take_spilled();
+            check(spilled.size() == 1 && spilled[0].checkpoints[0].state_a.size() == state, "spill: a clear hands it down whole");
+        }
+        {   // an idle slot's conversation and a budgeted one sharing: the budgeted one carries the shared bytes
+            ConversationCache cache(budget, 8);
+            cache.put_slot(conv(10), 4);
+            check(cache.slot_bytes() == whole && cache.bytes() == whole, "slot share: a slot's own");
+            check(cache.put(conv(11)), "slot share: a budgeted park beside it");
+            check(cache.slot_bytes() == whole - shared && cache.bytes() == 2 * whole - shared,
+                  "slot share: the shared bytes are budgeted");
+            (void) cache.take(1);
+            check(cache.slot_bytes() == whole && cache.bytes() == whole, "slot share: and the slot's again");
+        }
+        {   // what the tier below holds leaves first, and is not handed down again
+            ConversationCache cache(budget, 8);
+            cache.set_spill(true);
+            cache.set_stored([](const SavedConversation& s) { return s.live.ids.back() == 11; });
+            check(cache.put(conv(10)) && cache.put(conv(11)), "stored: park two");
+            size_t calls = 0;
+            check(cache.evict_until_fits([&] { return ++calls >= 2; }) == 1 && cache.take_spilled().empty(),
+                  "stored: one evicted, nothing handed down");
+            check(cache.take(0).live.ids.back() == 10, "stored: the newer, stored one left");
+        }
+    }
+    {
+        // short conversations keep the root and the deepest checkpoint, only when asked
+        auto with_checks = [] {
+            SavedConversation s = image({1, 2, 3, 4, 5, 6, 7});
+            for (size_t n : {size_t(2), size_t(4), size_t(5), size_t(6)}) {
+                ConversationCheckpoint c;
+                c.source = n == 4 ? ConversationCheckpoint::kRoot : ConversationCheckpoint::kTurnEnd;
+                c.ids.assign(s.live.ids.begin(), s.live.ids.begin() + (std::ptrdiff_t) n);
+                c.state_a.assign(1000 + n, 1);
+                s.checkpoints.push_back(std::move(c));
+            }
+            return s;
+        };
+        ConversationCache keep(1 << 20, 4), thin(1 << 20, 4);
+        thin.set_thin_checkpoints(true);
+        check(keep.put(with_checks()) && thin.put(with_checks()), "thin: park");
+        check(keep.take(0).checkpoints.size() == 4, "thin: off keeps every checkpoint");
+        const SavedConversation t = thin.take(0);
+        check(t.checkpoints.size() == 2 && t.checkpoints[0].ids.size() == 4 && t.checkpoints[1].ids.size() == 6 &&
+                  t.checkpoints[1].state_a.size() == 1006 && thin.bytes() == 0, "thin: the root and the deepest stay");
+        SavedConversation big = with_checks();
+        ConversationKv layer;
+        layer.k.resize(1 << 16, 2);
+        big.kv.push_back(std::move(layer));
+        check(thin.put(std::move(big)) && thin.take(0).checkpoints.size() == 4, "thin: more K/V than state keeps them all");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;
 }

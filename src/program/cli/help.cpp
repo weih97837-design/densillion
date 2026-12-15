@@ -120,6 +120,8 @@ void usage() {
                  "  --conversation-cache-eviction NAME  --serve: which parked conversation leaves the RAM cache first when\n"
                  "                       it is under pressure: lru (default, the oldest) or value (the least expected\n"
                  "                       prefill saved per MiB of RAM kept)\n"
+                 "  --conversation-cache-thin-checkpoints  --serve: a parked conversation with less K/V than checkpoint\n"
+                 "                       state keeps only the system prompt's and the deepest checkpoint\n"
                  "  --conversation-cache-dir DIR  --serve: the disk tier's folder (required with a budget unless the\n"
                  "                       server starts the engine, which uses the model cache folder)\n"
                  "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"
