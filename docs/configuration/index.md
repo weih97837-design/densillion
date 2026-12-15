@@ -196,6 +196,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-eviction` | engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
+| `conversation-cache-thin-checkpoints` | engine | `true`, `false` | `false` | A parked conversation whose K/V is smaller than its checkpoints' state keeps only the system prompt's and the deepest checkpoint. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
 

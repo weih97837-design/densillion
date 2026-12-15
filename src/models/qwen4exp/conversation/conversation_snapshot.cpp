@@ -163,6 +163,7 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 bool backed(const QsaState& st, const Layout& l, std::string& error) {
     int64_t have = st.kv_arena ? st.kv_arena->cells() : l.cells;
     if (st.kv_group) have = std::min(have, st.kv_group->cells());
+    if (st.kv_host) have = std::min(have, st.kv_host->cells());
     if (have >= l.cells) return true;
     error = "conversation snapshot: " + std::to_string((long long) l.cells) + " cells to copy, " +
             std::to_string((long long) have) + " backed";
@@ -279,7 +280,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     int64_t sealed_keep = 0;
     if (st.kv_mode == 3 && image.format == l.format && image.v_scale.size() == sizeof(int32_t)) {
         int32_t old = 0;
-        image.v_scale.visit(0, sizeof old, [&](const uint8_t* p, size_t n, size_t at) { std::memcpy((uint8_t*) &old + at, p, n); return true; });
+        image.v_scale.read(&old, 0, sizeof old);
         // whole blocks of cells before both the old sealed count and the first changed cell
         const int64_t before = std::min<int64_t>(old, unchanged_tokens) - basalt::kernels::kKvSealSink;
         sealed_keep = before > 0 ? before / basalt::kernels::seal::BLOCK : 0;

@@ -107,6 +107,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
+    // --exp qsa_resolve_early=1: a batch window's sealed cache (QuarkKV's store in host memory) resolves on the selection's
+    // branch, right behind the top-k, so its copies from the host run beside the K/V projections and the query instead of
+    // after the branches join.  The resolve reads the selection, the steps, the sealed count and the host store and writes
+    // the cache and its map; nothing on the other branches touches those (they append to the dense ring), the seal step
+    // that moves them runs after the attention, and the attention waits for this branch's event.  The streamed pools'
+    // resolve stays behind the join: it copies into the pools the K/V appends write.
+    static const bool resolve_early = basalt::core::exp_flag("qsa_resolve_early", 0) != 0;
+    const bool sealed_cache = sealed && st.host.cache.page_table != nullptr;
+    const bool early_resolve = resolve_early && qsaf_wide && v_.batch_rec_ && sealed_cache;
     // The selection on branches of its own: the indexer key and its appends on one, the indexer query with its norm and
     // RoPE on another (before V, which only the attention waits for), then the scores and the top-k. They need neither
     // the query projection nor K/V, so they run beside them (the query projection takes the longest). The K/V appends
@@ -165,6 +174,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         if (v_.batch_rec_) {
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            if (early_resolve) kv_seal_cache_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, v_.qs_[2]);
         } else {
             {
                 PdlScope pb(pdl);   // after the indexer query post
@@ -318,7 +328,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         // QuarkKV in host memory: each slot's selected sealed blocks into its VRAM cache
-        if (sealed && st.host.cache.page_table != nullptr)
+        if (sealed_cache && !early_resolve)
             kv_seal_cache_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         stamp(l, 12);
         if (st.kv_k8v5) {
@@ -368,7 +378,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 13);
     // a seal step takes one 16-cell block of a sequence, so a window of more rows takes several (the others are empty)
-    for (int r = 0; sealed && r < (n + 15) / 16; ++r) {
+    // --exp seal_bounded=1: as many passes as the rows of one sequence need, not all sequences' rows: a segment holds at
+    // most kVerifySegMaxT rows, and every window seals what it made due (a backlog, were there one, goes a block a window)
+    static const bool seal_bounded = basalt::core::exp_flag("seal_bounded", 0) != 0;
+    const int seal_rows = seal_bounded ? std::min(n, (int) kVerifySegMaxT) : n;
+    for (int r = 0; sealed && r < (seal_rows + 15) / 16; ++r) {
         if (v_.batch_rec_) {
             const QsaSegTable segs{v_.d_qslots_[(size_t) qi], v_.d_qrows_, v_.d_qsegs_, (int) n, (int) v_.slots_.size()};
             kv_seal_step_seg(segs, st.host, v_.step_, s, v_.seal_scratch_b_, cs);

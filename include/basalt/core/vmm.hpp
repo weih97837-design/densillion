@@ -20,6 +20,9 @@ uint64_t host_granularity();
 /// Returns the padded mapping size for free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
 void free_host(uint8_t* ptr, uint64_t mapped);
+/// `map` for CUDA-pinned system memory: backs `[va, va + bytes)` of a reserved range (multiples of host_granularity),
+/// readable and writable by the CPU and the current device. Returns the handle for `unmap` (0 on failure).
+unsigned long long map_host(uint8_t* va, uint64_t bytes);
 /// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
 uint8_t* reserve(uint64_t bytes);
 void release_range(uint8_t* va, uint64_t bytes);

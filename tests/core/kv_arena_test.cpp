@@ -128,6 +128,33 @@ int main() {
             !one.unmap(2 * kGrid + 1, err) || one.mapped_bytes() != one.bytes_for(8 * kGrid))
             return fail("one mapping per call stays", err);
     }
+    // pinned system memory (set_host): backed and given back the same way, zeroed, one address for the CPU and the GPU,
+    // and no VRAM counted.  Without the driver's host virtual memory management it does not open.
+    {
+        basalt::core::KvArena h;
+        h.set_host();
+        const uint64_t base_bytes = basalt::core::KvArena::host_bytes();
+        if (!h.open({1464}, kPages, kPage, err)) std::printf("host arena skipped: %s\n", err.c_str());
+        else {
+            const uint8_t* at = h.array(0);
+            if (!h.map(10000, err) || h.cells() < 10000 || h.mapped_bytes() != 0 || h.grow_bytes(h.max_cells()) != 0 ||
+                basalt::core::KvArena::host_bytes() <= base_bytes)
+                return fail("host map", err);
+            const uint64_t used = 10000 / kPage * 1464;
+            for (uint64_t i = 0; i < used; ++i)
+                if (at[i] != 0) return fail("fresh host pages are zero");
+            if (cudaMemset(h.array(0), 0x33, (size_t) used) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)
+                return fail("device write to host pages");
+            if (!h.map(h.max_cells(), err) || h.array(0) != at || at[0] != 0x33 || at[used - 1] != 0x33)
+                return fail("host grow keeps", err);
+            std::vector<uint8_t> dev((size_t) used);
+            if (cudaMemcpy(dev.data(), at, dev.size(), cudaMemcpyDefault) != cudaSuccess || dev.back() != 0x33)
+                return fail("copy from host pages");
+            if (!h.releasable(0) || !h.unmap(0, err) || h.cells() != 0 || h.releasable(0) ||
+                basalt::core::KvArena::host_bytes() != base_bytes)
+                return fail("host unmap", err);
+        }
+    }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
               "on a grid");
     return 0;

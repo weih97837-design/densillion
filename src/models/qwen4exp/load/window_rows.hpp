@@ -1,10 +1,18 @@
 #pragma once
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <cstdint>
 
 namespace basalt::models::qwen4exp::generate {
+
+/// Past 64 rows the batch windows' graphs are captured, and a round's draft rows trimmed, in multiples of this
+/// (--exp batch_row_step=N, 1 to 64; 16 when not given).
+inline int batch_graph_step() {
+    static const int step = std::clamp((int) basalt::core::exp_flag("batch_row_step", 16), 1, 64);
+    return step;
+}
 
 /// Batch window row count for an auto-sized expert cache: every slot's whole draft window when every expert fits beside
 /// it, else the widest step that keeps every expert resident. When experts already spill at the minimum floor, keeps up

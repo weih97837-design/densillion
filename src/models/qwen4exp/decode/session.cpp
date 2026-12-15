@@ -84,7 +84,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it.
     if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+        for (int64_t j = 0; j < q_n; ++j) n += qsa_state_bytes(g, max_cells, j == 0, 0, q_lo + j);
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -123,8 +123,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
-    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    // (a layer's size is its own: its cache of sealed blocks may be)
+    std::vector<uint64_t> state_at((size_t) s.qsa_alloc + 1, 0);
+    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+        state_at[(size_t) j + 1] = state_at[(size_t) j] + qsa_state_bytes(g, max_cells, j == 0, 0, s.qsa_ord0 + j);
+    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? state_at.back() : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
@@ -135,8 +138,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     group.layers = s.qsa_alloc;
     qsa_set_kv_group(&group);
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0) {
+        if (qsa_state_init(g, max_cells, qp + state_at[(size_t) j], s.qsa_states[s.qsa_ord0 + j],
+                           j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0, s.qsa_ord0 + j) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -174,7 +177,11 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
     uint64_t n = 0;
     n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
-    if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false), SESSION_STATE_ALIGN);
+    if (g.n_qsa_layers() > 0) {
+        uint64_t q = 0;
+        for (int64_t j = 0; j < q_n; ++j) q += qsa_state_bytes(g, max_cells, false, 0, q_lo + j);
+        n += align_up(q, SESSION_STATE_ALIGN);
+    }
     n += align_up(ple_hist_bytes(), SESSION_STATE_ALIGN);
     return n + 4096;
 }
@@ -201,8 +208,10 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
-    const uint64_t rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
+    std::vector<uint64_t> state_at((size_t) s.qsa_alloc + 1, 0);
+    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+        state_at[(size_t) j + 1] = state_at[(size_t) j] + qsa_state_bytes(g, max_cells, false, 0, s.qsa_ord0 + j);
+    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? state_at.back() : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
@@ -210,7 +219,8 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     group.layers = s.qsa_alloc;
     qsa_set_kv_group(&group);
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope) == 0) {
+        if (qsa_state_init(g, max_cells, qp + state_at[(size_t) j], s.qsa_states[s.qsa_ord0 + j], rope, 0,
+                           s.qsa_ord0 + j) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -267,6 +277,7 @@ int64_t session_kv_cells(const SessionState& s) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.kv_arena == nullptr && st.kv_group == nullptr) return -1;   // not elastic
         if (st.kv_arena != nullptr) c = c < 0 ? st.kv_arena->cells() : std::min(c, st.kv_arena->cells());
+        if (st.kv_host != nullptr) c = c < 0 ? st.kv_host->cells() : std::min(c, st.kv_host->cells());
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
     return c;
@@ -302,7 +313,21 @@ bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
             if (!a->map(cells, err)) return false;
     for (KvArena* a : s.kv_extra)
         if (!a->map(cells, err)) return false;
+    return session_kv_host_map(s, cells, err);
+}
+
+bool session_kv_host_map(SessionState& s, int64_t cells, std::string& err) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host)
+            if (!a->map(cells, err)) return false;
     return true;
+}
+
+bool session_kv_host_releasable(const SessionState& s, int64_t cells) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host)
+            if (a->releasable(cells)) return true;
+    return false;
 }
 
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
@@ -317,6 +342,10 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
         }
     for (KvArena* a : s.kv_extra)
         if (!a->unmap(cells, err)) return false;
+    // (last: a host store never backs fewer cells than the arrays above were asked to keep)
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host)
+            if (!a->unmap(cells, err)) return false;
     return true;
 }
 

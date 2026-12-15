@@ -70,6 +70,7 @@ public:
         }
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                               o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
+        conversations->set_thin_checkpoints(o.conversation_cache_thin_checkpoints);
         if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
             basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
         if (o.conversation_cache_disk_mib > 0) {
@@ -87,6 +88,12 @@ public:
                 basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
             } else {
                 conversations->set_spill(true);
+                // a conversation the disk already covers is the cheapest to lose (disk_has alone also says yes for one
+                // too short to be written)
+                conversations->set_stored([this](const basalt::core::SavedConversation& s) {
+                    return (int64_t) s.live.ids.size() >= std::max<int64_t>(disk_min_tokens(), o.conversation_cache_min_tokens) &&
+                           disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec);
+                });
                 const auto st = disk.stats();
                 basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
                                   "(%.2f GiB), budget %lld MiB, indexed in %.0f ms", o.conversation_cache_dir.c_str(),

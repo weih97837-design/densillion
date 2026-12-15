@@ -49,10 +49,11 @@ int QfnSession::round_rows(int slots) const {
 }
 
 // the batch windows' row counts captured at the start (QfnEngine::warm_batch_graphs): every count up to
-// kBatchGraphDense, then multiples of kBatchGraphStep
+// kBatchGraphDense, then multiples of generate::batch_graph_step()
 int QfnSession::window_rows_class(int rows) const {
     if (!e_.batch_graphs_warm || rows <= QfnEngine::kBatchGraphDense) return rows;
-    return std::max(QfnEngine::kBatchGraphDense, rows / QfnEngine::kBatchGraphStep * QfnEngine::kBatchGraphStep);
+    const int step = generate::batch_graph_step();
+    return std::max(QfnEngine::kBatchGraphDense, rows / step * step);
 }
 
 std::pair<int, int> QfnSession::routed_experts() const {
@@ -184,6 +185,8 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     });
     const int nfull = std::min(count, MR - count);
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
+        // the drafting slots by slot id: the batch draft's graph is keyed by the set, whatever order acceptance put them in
+        sort_small(ord, nfull, [&](int x1, int x2) { return ss[x1]->b_ < ss[x2]->b_; });
         const cudaStream_t st = rt.ver.stream();
         // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];

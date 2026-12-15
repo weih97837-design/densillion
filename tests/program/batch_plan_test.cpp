@@ -215,6 +215,11 @@ int run_batch_plan_test() {
     check(batch_shares({{0.9, 0.2}, {0.5, 0.4, 0.3}}, 5) == Rows{2, 3}, "each row to the slot whose next draft is likeliest kept");
     check(batch_shares({{}, {}}, 8) == Rows{4, 4}, "without drafts the rows go round in turn");
     check(batch_shares({{0.5}, {0.5}}, 3) == Rows{2, 1}, "a tie goes to the earlier slot");
+    using basalt::program::serve::ranked_rows;
+    check(ranked_rows({{0.9, 0.8, 0.7}, {0.3, 0.1}}, 6) == Rows{4, 2}, "ranked rows: the likeliest drafts of any slot");
+    check(ranked_rows({{0.9}, {}}, 8) == Rows{2, 1}, "ranked rows: no slot past its drafts");
+    check(ranked_rows({{0.9}, {0.8}, {0.7}}, 2) == Rows{1, 1, 1}, "ranked rows: a row each when the budget is short");
+    check(ranked_rows({}, 8).empty(), "ranked rows: no drafting slot");
     bool whole = true;
     for (int n = 1; n <= 16; ++n) {
         Joint j((size_t) n);
