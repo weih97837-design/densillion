@@ -1063,8 +1063,11 @@ void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 void qsa_state_release(QsaState& st) {
     delete st.kv_arena;
     st.kv_arena = nullptr;
-    delete st.kv_host;
-    st.kv_host = nullptr;
+    if (st.kv_host != nullptr) {
+        delete st.kv_host;
+        st.kv_host = nullptr;
+        st.host = basalt::kernels::KvHostPools{};   // its store is gone
+    }
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
     if (st.host_pinned != nullptr) {
