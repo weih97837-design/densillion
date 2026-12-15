@@ -279,7 +279,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     int64_t sealed_keep = 0;
     if (st.kv_mode == 3 && image.format == l.format && image.v_scale.size() == sizeof(int32_t)) {
         int32_t old = 0;
-        image.v_scale.visit(0, sizeof old, [&](const uint8_t* p, size_t n, size_t at) { std::memcpy((uint8_t*) &old + at, p, n); return true; });
+        image.v_scale.read(&old, 0, sizeof old);
         // whole blocks of cells before both the old sealed count and the first changed cell
         const int64_t before = std::min<int64_t>(old, unchanged_tokens) - basalt::kernels::kKvSealSink;
         sealed_keep = before > 0 ? before / basalt::kernels::seal::BLOCK : 0;
