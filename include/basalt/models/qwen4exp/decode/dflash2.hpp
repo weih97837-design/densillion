@@ -229,8 +229,11 @@ private:
         std::vector<int> key;   // [out0, sess[0 .. count - 1]]
         cudaGraphExec_t exec = nullptr;
         bool tried = false;
+        uint64_t used = 0;   // the pass that last asked for it
     };
+    static constexpr size_t kBatchGraphs = 16;
     std::vector<BatchGraph> batch_graphs_;
+    uint64_t batch_graph_clock_ = 0;
 };
 
 }  // namespace basalt::core

@@ -1048,10 +1048,21 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         BatchGraph* bg = nullptr;
         for (BatchGraph& g : batch_graphs_)
             if (g.key == key) { bg = &g; break; }
-        if (bg == nullptr && batch_graphs_.size() < 16) {
+        // --exp df_graph_lru=1: the graphs go to the slot sets in use: a new set takes the place of the one unused longest,
+        // and is captured when it comes again.  Else the first sets seen keep the places.
+        static const bool lru = basalt::core::exp_flag("df_graph_lru", 0) != 0;
+        const bool seen = bg != nullptr;
+        if (bg == nullptr && batch_graphs_.size() < kBatchGraphs) {
             batch_graphs_.push_back(BatchGraph{key, nullptr, false});
             bg = &batch_graphs_.back();
+        } else if (bg == nullptr && lru) {
+            bg = &*std::min_element(batch_graphs_.begin(), batch_graphs_.end(),
+                                    [](const BatchGraph& a, const BatchGraph& b) { return a.used < b.used; });
+            // (a launch still in flight keeps the graph's memory until it has run)
+            if (bg->exec != nullptr) cudaGraphExecDestroy(bg->exec);
+            *bg = BatchGraph{key, nullptr, false};
         }
+        if (bg != nullptr) bg->used = ++batch_graph_clock_;
         if (bg != nullptr && bg->exec != nullptr) {
             const cudaError_t le = cudaGraphLaunch(bg->exec, s);
             if (le == cudaSuccess) launched = true;
@@ -1064,7 +1075,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             }
         } else if (!batch_warmed_) {
             batch_warmed_ = true;
-        } else if (bg != nullptr && !bg->tried) {
+        } else if (bg != nullptr && !bg->tried && (seen || !lru)) {
             bg->tried = true;
             size_t vfree = 0, vtot = 0;
             const bool room = basalt::core::gpu_mem_info(&vfree, &vtot) == cudaSuccess && vfree >= 450ull * 1048576ull;
