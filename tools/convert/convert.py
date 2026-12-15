@@ -23,9 +23,10 @@
 Inputs
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
   --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision sections are copied from BASE byte for byte
-                     (BASE's vocabulary must be the GGUF's); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A
-                     tensor with a section of its own (the Engram table) whose shard stops after its header is copied
-                     from BASE's section of the same tensor
+                     (BASE's vocabulary must be the GGUF's; an unused id may be [PADn] in one and <|reserved_token_n|> in
+                     the other); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A tensor with a section of its own
+                     (the Engram table) whose shard stops after its header is copied from BASE's section of the same
+                     tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
@@ -141,6 +142,7 @@ Every mode writes a version 2 file; its `hc8` section is computed from the file'
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
@@ -163,6 +165,8 @@ import qwen4moe_spec as Q4  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream, append_section, undo_append  # noqa: E402
 
 FINGERPRINT_BYTES = 64 << 20
+
+MTP_LAYER_SECTIONS = ("mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout")
 
 QWEN = A.for_architecture("qwen4exp")
 
@@ -324,6 +328,12 @@ def splice_dense_i8(a) -> None:
 
 
 def splice_head_i8(a) -> None:
+    """See _splice_head_i8; the drafter's staged section file is removed however it ends."""
+    with contextlib.ExitStack() as stack:
+        _splice_head_i8(a, stack)
+
+
+def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
     """--splice BASE --out PACK with any of --head-i8 --checkpoint DIR, --hc-fp8 --checkpoint DIR and
     --drafter DIR: BASE (a qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows
     rounded once from DIR's BF16 lm_head), the hc_fp8 section added (checkpoint.HcFp8) and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
@@ -365,10 +375,10 @@ def splice_head_i8(a) -> None:
             else int(kv.get("qwen4exp.vocab_size", 0))
         drafter = DF.dflash2_record(dsrc, json.loads(dcfg.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
                                     int(kv["qwen4exp.block_count"]))
-        dtmp = tempfile.NamedTemporaryFile(dir=out.parent, prefix=".dflash2-", suffix=".bin")
+        dtmp = stack.enter_context(DF.staged_file(out.parent, ".dflash2-"))
         DF.write_section(dsrc, drafter["tensors"], dtmp)
-        dtmp.flush()
         drafter["bytes"] = dtmp.tell()
+        dtmp.close()   # the job reads it by name
         meta["dflash2"] = drafter
     partial, w = S.stage_pack(out)
     job = Job(w)
@@ -791,6 +801,16 @@ def source_paths(given) -> list[Path]:
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
 
+def mtp_lost_matrices(base: ModelFile, base_meta: dict) -> list[str]:
+    """The MTP layer's hyper-connection matrices BASE holds only in hc_fp8 (a --one-copy pack strips them from mtp/dense),
+    which --sections-from does not copy: without them the MTP layer cannot run."""
+    fp8 = (base_meta.get("hc_fp8") or {}).get("tensors") or {}
+    if not fp8 or "mtp/dense.index" not in base.sections:
+        return []
+    have = {"mtp." + n for n in H._dense_rows(base.read("mtp/dense.index").decode("utf-8"))}
+    return sorted(n for n in fp8 if n.startswith("mtp.") and n not in have)
+
+
 def convert(a) -> None:
     out = Path(a.out)
     if out.exists() and not a.force:
@@ -945,10 +965,18 @@ def convert(a) -> None:
                     job.file(section, src, off, size)
                 own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                      "bytes": size, "offset": 0, "section": section}
+            mtp_lost = mtp_lost_matrices(base, base_meta) if base is not None and mtp_gguf is None else []
             if base is not None:
                 prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
+                if mtp_lost:
+                    print(f"note: {a.sections_from}'s MTP layer keeps its hyper-connection matrices only in hc_fp8 (a --one-copy "
+                          "pack), which is not copied: left out; mtp/draft_vocab is copied", flush=True)
                 for name in base.names():
-                    if name != "vision/text_vocab" and (name == "dfly" or name.startswith(prefixes)):
+                    if mtp_lost and name in MTP_LAYER_SECTIONS:
+                        continue
+                    # the block drafters (hy4flash's DFly 2, qwen4exp's DFlash 2) read the model's own hidden states and
+                    # tokens, so a pack of the same model takes them as they are
+                    if name != "vision/text_vocab" and (name in ("dfly", "dflash2") or name.startswith(prefixes)):
                         off, size = base.section(name)
                         job.file(name, a.sections_from, off, size)
                         if not dry and w.entries[-1][3] != base.sections[name][2]:
@@ -1021,10 +1049,13 @@ def convert(a) -> None:
                 **({"dspark": dspark_record(dspark)} if dspark else {}),
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
+                **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
             }
+            if mtp_lost:
+                meta["mtp"] = None   # the MTP layer was left out
             if mtp_gguf is not None:
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
-                               "sections": ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"],
+                               "sections": list(MTP_LAYER_SECTIONS),
                                "dense_shapes": {n: [int(d) for d in model.where[n][1].shape] for n in model.where if in_mtp(n)
                                                 and not S.is_expert(n)},
                                "experts": {"layers": m_experts.layers, "gate_type_id": m_experts.layout[0][1],
