@@ -162,6 +162,28 @@ void free_host(uint8_t* ptr, uint64_t mapped) {
     fns().address_free(p, mapped);
 }
 
+unsigned long long map_host(uint8_t* va, uint64_t bytes) {
+    const Fns& v = fns();
+    CUmemAllocationProp prop{};
+    size_t g = 0;
+    if (!bytes || !host_prop(prop, g)) return 0;
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    CUmemGenericAllocationHandle h = 0;
+    if (v.create(&h, (size_t) bytes, &prop, 0) != CUDA_SUCCESS) return 0;
+    if (v.map(p, (size_t) bytes, 0, h, 0) != CUDA_SUCCESS) {
+        v.release(h);
+        return 0;
+    }
+    const CUmemAccessDesc a[] = {{prop.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
+                                 {{CU_MEM_LOCATION_TYPE_DEVICE, current_device()}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+    if (v.set_access(p, (size_t) bytes, a, 2) != CUDA_SUCCESS) {
+        v.unmap(p, (size_t) bytes);
+        v.release(h);
+        return 0;
+    }
+    return (unsigned long long) h;
+}
+
 uint8_t* reserve(uint64_t bytes) {
     const Fns& v = fns();
     CUdeviceptr va = 0;

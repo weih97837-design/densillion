@@ -267,6 +267,7 @@ int64_t session_kv_cells(const SessionState& s) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.kv_arena == nullptr && st.kv_group == nullptr) return -1;   // not elastic
         if (st.kv_arena != nullptr) c = c < 0 ? st.kv_arena->cells() : std::min(c, st.kv_arena->cells());
+        if (st.kv_host != nullptr) c = c < 0 ? st.kv_host->cells() : std::min(c, st.kv_host->cells());
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
     return c;
@@ -302,7 +303,21 @@ bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
             if (!a->map(cells, err)) return false;
     for (KvArena* a : s.kv_extra)
         if (!a->map(cells, err)) return false;
+    return session_kv_host_map(s, cells, err);
+}
+
+bool session_kv_host_map(SessionState& s, int64_t cells, std::string& err) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host)
+            if (!a->map(cells, err)) return false;
     return true;
+}
+
+bool session_kv_host_releasable(const SessionState& s, int64_t cells) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host)
+            if (a->releasable(cells)) return true;
+    return false;
 }
 
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
@@ -317,6 +332,10 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
         }
     for (KvArena* a : s.kv_extra)
         if (!a->unmap(cells, err)) return false;
+    // (last: a host store never backs fewer cells than the arrays above were asked to keep)
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_host)
+            if (!a->unmap(cells, err)) return false;
     return true;
 }
 

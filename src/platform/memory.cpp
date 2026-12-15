@@ -456,11 +456,14 @@ uint64_t pinnable_memory() {
 
 namespace {
 std::atomic<uint64_t> g_ram_reserve{kDefaultRamReserveBytes};
+std::atomic<int64_t> g_ram_promised{0};
 }  // namespace
 
 uint64_t ram_reserve() { return g_ram_reserve.load(); }
 
 void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
+
+void ram_promise(int64_t bytes) { g_ram_promised += bytes; }
 
 uint64_t ram_budget(bool* known, bool pinned) {
     HostMemory m;
@@ -470,7 +473,7 @@ uint64_t ram_budget(bool* known, bool pinned) {
     const bool reading = read || os_available_memory() > 0;   // a pinnable 0 is a reading
     if (known) *known = reading;
     if (!reading) return UINT64_MAX;
-    const uint64_t reserve = ram_reserve();
+    const uint64_t reserve = ram_reserve() + (uint64_t) std::max<int64_t>(g_ram_promised.load(), 0);
     return avail > reserve ? avail - reserve : 0;
 }
 

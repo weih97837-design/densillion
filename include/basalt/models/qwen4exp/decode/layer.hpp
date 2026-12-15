@@ -282,6 +282,9 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    /// --exp kv_store_grow=1: the host store's own range in pinned RAM, backed with the sequence's cells (session_kv_map
+    /// and _unmap), instead of `host_pinned` for the whole context.
+    basalt::core::KvArena* kv_host = nullptr;
 };
 
 /// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats) is identical in every QSA layer.  `with_rope = false` sizes a

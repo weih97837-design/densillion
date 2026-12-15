@@ -1,6 +1,7 @@
 
 // src/models/qwen4exp/decode/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/capture_gate.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -568,11 +569,35 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
     return int8 ? (uint64_t) pages * s.page_size * basalt::kernels::kv_q8_bytes_per_cell(s) + 64
                 : (uint64_t) pages * s.n_head_kv * s.page_size * s.head_dim * 2 * 2;
 }
+// A host store's own growing range (--exp kv_store_grow): `page_bytes` a page of 4 cells, mapped and given back on a
+// grid of kHostStoreGrid cells. The floor is backed as the other elastic ranges are. Null where the driver cannot (the
+// store is then pinned whole).
+constexpr int64_t kHostStoreGrid = 16384;
+KvArena* open_host_store(uint64_t page_bytes, int64_t pages, int64_t page_cells, int64_t max_cells) {
+    std::string err;
+    KvArena* a = new KvArena();
+    a->set_host();
+    // one mapping made and given back: a driver that refuses is found here, not by a request
+    bool ok = a->open({page_bytes}, pages, page_cells, err) && a->map(page_cells, err) && a->unmap(0, err);
+    if (ok) {
+        a->set_extent_cells(kHostStoreGrid);
+        ok = g_kv_lazy || a->map(std::min(g_kv_elastic, max_cells), err);
+    }
+    if (!ok) {
+        basalt::log::warn("basalt", "QuarkKV's store does not grow with use, it is pinned whole: %s", err.c_str());
+        delete a;
+        return nullptr;
+    }
+    static std::once_flag told;
+    std::call_once(told, [] { basalt::log::warn("basalt", "experimental: --exp kv_store_grow, QuarkKV's blocks in RAM are "
+                                                        "pinned as sequences grow"); });
+    return a;
+}
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident_min() { return 20480; }
-uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes + KvArena::host_bytes(); }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
@@ -910,19 +935,26 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.host.ring_blocks = (int) p.slots - st.host.sink_blocks;
         if (basalt::kernels::kv_seal_host_store()) {
             const uint64_t bytes = basalt::kernels::kv_seal_store_bytes(s, st.quark, max_cells);
-            uint8_t* h = nullptr;
+            // a range that grows with the sequence, where the state is elastic (session_kv_map follows its cells)
+            if (elastic && seal_block % seal_pages == 0 && basalt::core::exp_flag("kv_store_grow", 0) != 0)
+                st.kv_host = open_host_store(seal_block / seal_pages, pages, s.page_size, max_cells);
             uint8_t* d = nullptr;
-            if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-                if (h != nullptr) cudaFreeHost(h);
-                basalt::log::error("basalt", "QuarkKV host store: cannot pin %.2f GiB of RAM for a layer (%.2f GiB pinned "
-                                   "so far) - lower the context or the slots", (double) bytes / 1073741824.0,
-                                   (double) g_kv_host_bytes / 1073741824.0);
-                qsa_state_release(st);
-                return 0;
+            if (st.kv_host != nullptr) {
+                d = st.kv_host->array(0);
+            } else {
+                uint8_t* h = nullptr;
+                if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+                    if (h != nullptr) cudaFreeHost(h);
+                    basalt::log::error("basalt", "QuarkKV host store: cannot pin %.2f GiB of RAM for a layer (%.2f GiB "
+                                       "pinned so far) - lower the context or the slots", (double) bytes / 1073741824.0,
+                                       (double) qsa_kv_host_bytes() / 1073741824.0);
+                    qsa_state_release(st);
+                    return 0;
+                }
+                st.host_pinned = h;
+                g_kv_host_bytes += bytes;
             }
-            st.host_pinned = h;
-            g_kv_host_bytes += bytes;
             st.host.store = d;
             st.host.store_stride = (int64_t) seal_block;
             const uint64_t floor = kv_seal_cache_slots();
@@ -1025,6 +1057,8 @@ void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 void qsa_state_release(QsaState& st) {
     delete st.kv_arena;
     st.kv_arena = nullptr;
+    delete st.kv_host;
+    st.kv_host = nullptr;
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
     if (st.host_pinned != nullptr) {
