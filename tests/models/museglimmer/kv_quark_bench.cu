@@ -75,7 +75,7 @@ constexpr int kLd = HD + 8;                       // a tile row in halves, padde
 constexpr int kTile = 2 * kKeys * kLd * 2;        // bytes of a stage of fp16 key and value tiles
 constexpr int kCbBytes = kCodebook * 4;
 constexpr int quark_smem(bool frag) { return (frag ? 0 : 2 * kTile) + 2 * kRaw + kCbBytes; }
-// what attn_mma.cu's one-row blocks take (its Cfg::smem), for the table
+// what attn_mma.cu's one-row blocks take (its Cfg::smem), for the table; its four-row blocks over an int8 cache take kSmemN4
 constexpr int kRawScales = 2 * kKeys * (HD / mg::kKvGroup) * 2;
 constexpr int kSmemF16 = 2 * kTile, kSmemI8 = 2 * (2 * kKeys * (HD + 16) + kRawScales);
 constexpr int kSmemN4 = 2 * kTile + 2 * (2 * kKeys * HD + kRawScales);
@@ -813,8 +813,9 @@ void bench(const Device& dv, int64_t keys, int rps, int runs, const float* dcb) 
     const int want = kLayers * kSegs;
     double best = 0, base_i8 = 0, base_n4 = 0;
 
-    // attn_decode over a batch window's segments, each layer's caches its own
-    const auto baseline = [&](mg::KvType type, const char* name, const std::vector<uint8_t>& pat, int smem) -> double {
+    // attn_decode over a batch window's segments, each layer's caches its own; with several rows a segment, its rows
+    // sharing their key tiles (four a block, `smem4` each) and then, for the A/B, every row reading its own
+    const auto baseline = [&](mg::KvType type, const char* name, const std::vector<uint8_t>& pat, int smem, int smem4) -> double {
         const int64_t cell = mg::kv_cell_bytes(type, KV, HD);
         Pool kv = make_pool(2 * want, (size_t) keys * (size_t) cell, pat, (size_t) cell, 2);
         if (kv.p.empty()) {
@@ -838,10 +839,16 @@ void bench(const Device& dv, int64_t keys, int rps, int runs, const float* dcb) 
                 c.cs = c.vcs = type == mg::KvType::F16 ? 0 : cell;
             }
         }
-        const Stat st = time_passes(runs, [&] {
+        const auto pass = [&] {
             for (int l = 0; l < kLayers; ++l) mg::attn_decode(layers[l], rows, nullptr);
-        });
-        line(dv, keys, rows, name, st, smem, 32, kv, 2);
+        };
+        const Stat st = time_passes(runs, pass);
+        line(dv, keys, rows, name, st, rps > 1 ? smem4 : smem, rps > 1 ? 128 : 32, kv, 2);
+        if (rps > 1) {
+            for (mg::Attn& a : layers) a.per_row = true;
+            const std::string own = std::string(name) + " RG1";
+            line(dv, keys, rows, own.c_str(), time_passes(runs, pass), smem, 32, kv, 2);
+        }
         kv.release();
         return st.med;
     };
@@ -866,7 +873,7 @@ void bench(const Device& dv, int64_t keys, int rps, int runs, const float* dcb) 
 
     std::mt19937 pg(7);
     const std::vector<uint8_t> f16 = random_f16(257, 0.5f, pg);
-    baseline(mg::KvType::F16, "attn_decode fp16", f16, kSmemF16);
+    baseline(mg::KvType::F16, "attn_decode fp16", f16, kSmemF16, kSmemF16);
     {   // the prototype with nothing sealed, over the same fp16 caches: what the copied tile loop itself costs
         Pool kv = make_pool(2 * want, (size_t) keys * KV * HD * 2, f16, (size_t) KV * HD * 2, 2);
         if (kv.p.empty()) missing(keys, rows, "prototype fp16, RG 1");
@@ -882,7 +889,7 @@ void bench(const Device& dv, int64_t keys, int rps, int runs, const float* dcb) 
             for (int i = 0; i < KV * HD; ++i) x[i] = (uint8_t) pg();
             for (int i = 0; i < KV * (HD / mg::kKvGroup); ++i) std::memcpy(x + KV * HD + 2 * i, &sc, 2);
         }
-        base_i8 = baseline(mg::KvType::I8, "attn_decode int8", pat, kSmemI8);
+        base_i8 = baseline(mg::KvType::I8, "attn_decode int8", pat, kSmemI8, kSmemN4);
     }
     {
         const int64_t cell = mg::kv_cell_bytes(mg::KvType::N4, KV, HD);
@@ -892,7 +899,7 @@ void bench(const Device& dv, int64_t keys, int rps, int runs, const float* dcb) 
             for (int i = 0; i < KV * HD / 2; ++i) x[i] = (uint8_t) pg();
             for (int i = 0; i < KV * (HD / mg::kKvGroup4); ++i) x[KV * HD / 2 + i] = (uint8_t) (0x28u | (pg() & 7u));   // E4M3 in [0.25, 0.5)
         }
-        base_n4 = baseline(mg::KvType::N4, "attn_decode nvfp4", pat, kSmemN4);
+        base_n4 = baseline(mg::KvType::N4, "attn_decode nvfp4", pat, kSmemN4, kSmemN4);
     }
     {
         const size_t blocks = (size_t) (keys - kSink) / kBlock + 1;
