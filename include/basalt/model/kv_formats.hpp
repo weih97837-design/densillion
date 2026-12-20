@@ -35,4 +35,8 @@ std::string kv_refusal(const KvFormats& formats, const std::string& value);
 /// carry; empty for a model that takes no --kv.
 std::string kv_formats_json(const KvFormats& formats);
 
+/// Built with DENSILLION_KV_TEST (the pre-releases): a model reads its K/V measurement switches. One file decides
+/// (kv_formats.cpp), so the two builds share the rest of their objects.
+bool kv_test_build();
+
 }  // namespace basalt::model

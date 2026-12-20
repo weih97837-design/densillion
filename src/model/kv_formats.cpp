@@ -40,4 +40,12 @@ std::string kv_formats_json(const KvFormats& formats) {
     return "{\"supported\":[" + supported + "],\"default\":\"" + kv_default(formats) + "\",\"experimental\":[" + experimental + "]}";
 }
 
+bool kv_test_build() {
+#ifdef DENSILLION_KV_TEST
+    return true;
+#else
+    return false;
+#endif
+}
+
 }  // namespace basalt::model
