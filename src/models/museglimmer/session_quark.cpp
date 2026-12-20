@@ -122,8 +122,9 @@ bool Session::quark_sim(int64_t pos, cudaStream_t st, std::string& err) {
         err = std::string("the QuarkKV simulation: ") + e.what();
         return false;
     }
+    if (!check(err)) return false;
     qs_.done = to;
-    return check(err);
+    return true;
 }
 
 void Session::quark_sim_save(std::vector<core::ConversationKv>& kv, int64_t positions) const {
