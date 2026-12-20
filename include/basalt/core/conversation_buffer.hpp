@@ -1,5 +1,7 @@
 #pragma once
 
+#include "basalt/platform/memory.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -7,10 +9,13 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
+
+class ConversationSegmentPool;
 
 // Snapshot-owned host storage. Appending never relocates existing payloads;
 // only the small segment directory can move. A copy of a buffer has segments of
@@ -57,9 +62,15 @@ public:
         for (const auto& segment : segments_) n += segment.chunk->capacity;
         return n;
     }
+    size_t full_segments() const {
+        size_t n = 0;
+        for (const auto& segment : segments_)
+            if (segment.size == segment.capacity() && segment.capacity() == segment_bytes) ++n;
+        return n;
+    }
     // Includes the old directory while reserve allocates its replacement.
     // Saturation makes an overflowing estimate fail admission before resize.
-    size_t allocation_peak(size_t n) const {
+    size_t allocation_peak(size_t n, bool compact_growth = false) const {
         size_t total = bytes();
         for (const auto& segment : segments_)   // a write copies a shared segment first
             if (segment.chunk.use_count() > 1 && !add(total, segment.chunk->capacity)) return SIZE_MAX;
@@ -69,7 +80,7 @@ public:
         const size_t full = extra / segment_bytes, tail = extra % segment_bytes;
         if (!add(total, full * segment_bytes)) return SIZE_MAX;
         if (tail && !add(total, segment_capacity(tail, full ? segment_bytes :
-                segments_.empty() ? 0 : segments_.back().chunk->capacity, size_ != 0))) return SIZE_MAX;
+                segments_.empty() ? 0 : segments_.back().capacity(), size_ != 0, compact_growth))) return SIZE_MAX;
         size_t count = segments_.size();
         if (!add(count, full + (tail != 0))) return SIZE_MAX;
         if (count > segments_.capacity() &&
@@ -78,7 +89,9 @@ public:
     }
     void resize(size_t n, uint8_t value = 0) { grow_or_shrink(n, &value); }
     /// The same without writing the new bytes: for a caller that overwrites every one of them (a read from a file).
-    void resize_for_overwrite(size_t n) { grow_or_shrink(n, nullptr); }
+    void resize_for_overwrite(size_t n, ConversationSegmentPool* pool = nullptr, bool compact_growth = false) {
+        grow_or_shrink(n, nullptr, pool, compact_growth);
+    }
     void pop_back() { resize(size_ - 1); }
 
     // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
@@ -127,7 +140,11 @@ private:
     struct Segment {
         std::shared_ptr<Chunk> chunk;
         size_t size = 0;   ///< this buffer's bytes of the chunk
+        size_t capacity() const { return chunk ? chunk->capacity : 0; }
     };
+    friend class ConversationSegmentPool;
+    // a recycled chunk of a compatible capacity from `pool`, or none (an empty chunk pointer)
+    static Segment take_segment(ConversationSegmentPool* pool, size_t capacity);
     static std::shared_ptr<Chunk> duplicate(const Segment& segment) {
         auto copy = std::make_shared<Chunk>(segment.chunk->capacity);
         std::memcpy(copy->data.get(), segment.chunk->data.get(), segment.size);
@@ -141,7 +158,7 @@ private:
         }
         segment.chunk = duplicate(segment);
     }
-    void grow_or_shrink(size_t n, const uint8_t* value) {
+    void grow_or_shrink(size_t n, const uint8_t* value, ConversationSegmentPool* pool = nullptr, bool compact_growth = false) {
         if (n > size_) {
             const bool growing = size_ != 0;
             const size_t spare = segments_.empty() ? 0 : segments_.back().chunk->capacity - segments_.back().size;
@@ -157,8 +174,11 @@ private:
             }
             while (size_ < n) {
                 const size_t count = std::min(segment_bytes, n - size_);
-                const size_t previous = segments_.empty() ? 0 : segments_.back().chunk->capacity;
-                Segment segment{std::make_shared<Chunk>(segment_capacity(count, previous, growing)), count};
+                const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
+                const size_t capacity = segment_capacity(count, previous, growing, compact_growth);
+                Segment segment = take_segment(pool, capacity);
+                if (!segment.chunk) segment.chunk = std::make_shared<Chunk>(capacity);
+                segment.size = count;
                 if (value) std::memset(segment.chunk->data.get(), *value, count);
                 segments_.push_back(std::move(segment));
                 size_ += count;
@@ -175,9 +195,14 @@ private:
     // A fresh capture allocates exactly its payload. Later appends reserve
     // geometrically growing segments, bounded by segment_bytes. Small chat turns then
     // extend the final allocation instead of adding one transfer per turn.
-    static size_t segment_capacity(size_t count, size_t previous, bool growing) {
+    static size_t segment_capacity(size_t count, size_t previous, bool growing, bool compact_growth = false) {
         if (!growing) return count;
-        return std::max(count, std::min(segment_bytes, std::max<size_t>(65536, std::min(previous, segment_bytes/2)*2)));
+        const size_t grown =
+            std::max(count, std::min(segment_bytes, std::max<size_t>(65536, std::min(previous, segment_bytes/2)*2)));
+        // Retained media-sized tails must not fund another media-sized reserve for a short append (with 256 KiB
+        // segments the geometric reserve is below this bound already).
+        if (compact_growth) return std::min(grown, std::max(count, std::min<size_t>(segment_bytes, 256 * 1024)));
+        return grown;
     }
     static bool add(size_t& n, size_t extra) {
         if (extra > SIZE_MAX - n) return false;
@@ -202,5 +227,101 @@ private:
     std::vector<Segment> segments_;
     size_t size_ = 0;
 };
+
+// Only completed full segments are interchangeable without changing the image's allocation or copy layout.  A chunk
+// another buffer still refers to (a parked conversation sharing it) is never taken: only this buffer's own ones are.
+class ConversationSegmentPool {
+public:
+    ConversationSegmentPool() = default;
+    ConversationSegmentPool(ConversationSegmentPool&&) noexcept = default;
+    ConversationSegmentPool& operator=(ConversationSegmentPool&&) noexcept = default;
+    size_t bytes() const {
+        size_t n = 0;
+        for (const auto& segment : free_) n += segment.capacity();
+        return n;
+    }
+    size_t reusable_bytes(const std::vector<size_t>& sizes) const {
+        std::vector<bool> used(free_.size());
+        size_t bytes = 0;
+        for (size_t n : sizes) {
+            for (size_t i = free_.size(); i-- > 0;) {
+                const size_t cap = free_[i].capacity();
+                if (used[i] || !compatible(cap, n)) continue;
+                used[i] = true;
+                bytes += n;
+                break;
+            }
+        }
+        return bytes;
+    }
+    // Keep compatible ready allocations for a replacement plan; discard only
+    // unmatched allocations so obsolete tails cannot occupy the shared cap.
+    std::vector<size_t> retain_for(const std::vector<size_t>& sizes) {
+        std::vector<bool> used(free_.size());
+        std::vector<size_t> missing;
+        for (size_t n : sizes) {
+            bool found = false;
+            for (size_t i = free_.size(); i-- > 0;) {
+                if (used[i] || !compatible(free_[i].capacity(), n)) continue;
+                used[i] = true;
+                found = true;
+                break;
+            }
+            if (!found) missing.push_back(n);
+        }
+        for (size_t i = free_.size(); i-- > 0;)
+            if (!used[i]) free_.erase(free_.begin() + (std::ptrdiff_t) i);
+        return missing;
+    }
+    void clear(bool reclaim_heap = true) {
+        const bool freed = !free_.empty();
+        std::vector<ConversationBuffer::Segment>().swap(free_);
+        if (freed && reclaim_heap) basalt::platform::release_free_heap();
+    }
+    void trim(size_t segments, bool reclaim_heap = true) {
+        if (segments == 0) clear(reclaim_heap);
+        else if (free_.size() > segments) {
+            free_.resize(segments);
+            if (reclaim_heap) basalt::platform::release_free_heap();
+        }
+    }
+
+    // Consumes a buffer that is no longer eligible for restore.
+    void recycle(ConversationBuffer& buffer, size_t limit_bytes, bool tails = false) {
+        size_t held = bytes();
+        for (auto& segment : buffer.segments_) {
+            if (held > limit_bytes || segment.capacity() > limit_bytes - held) continue;
+            if (!segment.chunk || segment.size != segment.capacity() ||
+                (!tails && segment.capacity() != ConversationBuffer::segment_bytes)) continue;
+            if (segment.chunk.use_count() != 1) continue;   // shared: another holder still reads it
+            std::atomic_thread_fence(std::memory_order_acquire);   // after another thread's last read of it
+            try {
+                held += segment.capacity();
+                free_.push_back(std::move(segment));
+            } catch (const std::bad_alloc&) {
+                break;  // recycling is optional
+            }
+        }
+        buffer = ConversationBuffer{};
+    }
+
+private:
+    friend class ConversationBuffer;
+    static bool compatible(size_t capacity, size_t need) {
+        return capacity >= need && capacity - need <= std::max<size_t>(65536, need / 8);
+    }
+    std::vector<ConversationBuffer::Segment> free_;
+};
+
+inline ConversationBuffer::Segment ConversationBuffer::take_segment(ConversationSegmentPool* pool, size_t capacity) {
+    if (!pool) return {};
+    for (size_t i = pool->free_.size(); i-- > 0;) {
+        if (!ConversationSegmentPool::compatible(pool->free_[i].capacity(), capacity)) continue;
+        Segment segment = std::move(pool->free_[i]);
+        pool->free_.erase(pool->free_.begin() + (std::ptrdiff_t) i);
+        return segment;
+    }
+    return {};
+}
 
 } // namespace basalt::core

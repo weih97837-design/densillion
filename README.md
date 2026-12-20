@@ -138,7 +138,7 @@ With the blocks in VRAM (`--no-kv-ram`) decoding is 3% to 5% faster; with long c
 
 - Windows 10 1903 or later, x64.
 - An NVIDIA Blackwell GPU (compute capability 12.0) and a driver for CUDA 13.
-- Python 3.12 or later.
+- Python 3.12 to 3.14 (`uv sync` fetches one if the machine has none).
 - Enough system RAM for the experts that do not fit in VRAM, and for QuarkKV's blocks: about 3.6 KB per token of
   `max-context`, for each slot, held from the start (8 slots of 262,144 tokens: about 7.6 GB). Without room for that and
   as much again free, the blocks stay in VRAM.
@@ -149,10 +149,11 @@ With the blocks in VRAM (`--no-kv-ram`) decoding is 3% to 5% faster; with long c
 
 1. Download `densillion-<version>-windows-x64.zip` from the [releases](https://github.com/weih97837-design/densillion/releases)
    and unpack it.
-2. Install the server's Python packages:
+2. Make the server's Python environment in the unpacked folder with [uv](https://docs.astral.sh/uv/getting-started/installation/)
+   (`.venv` with the packages `uv.lock` pins):
 
    ```powershell
-   pip install -r requirements.txt
+   uv sync
    ```
 
 3. Download the [Qwen4-35B-A3B model pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) with NVFP4 weights (the routed
@@ -222,6 +223,7 @@ keys. `max-context` goes up to 1,048,576, the model's native context.
 ## Building from source
 
 See [building](manual/building.md). Release builds include only the Qwen4 engine for Windows x64.
+Since the merge of upstream Basalt v0.10.0, the build also includes the Muse Glimmer 1.5 engine (`museglimmer`).
 
 ## Credits
 

@@ -14,7 +14,8 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate, forced_call, tool_choice_of  # noqa: E402
 from serve.handler import serve  # noqa: E402
-from serve.service import REASONING_WRAP_UP, Service  # noqa: E402
+from serve.service_core import REASONING_WRAP_UP  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -388,6 +389,22 @@ class Inkling2Forcing(unittest.TestCase):
         self.assertIn("choices", res, res)
         spec = samplings[0].get(GRAMMAR_KEY) or {}
         self.assertIsNot(spec.get("think"), False, spec)
+
+    def test_forced_tool_choice_with_effort_none_uses_one_pass_and_no_leaked_content(self):
+        named = {"type": "function", "function": {"name": "search"}}
+        for grammar in (False, True):
+            with self.subTest(grammar=grammar):
+                res, prompts, samplings = self.ask("", named, grammar=grammar, effort="none")
+                ch = res["choices"][0]
+                self.assertEqual(len(prompts), 1)
+                self.assertEqual(ch["finish_reason"], "tool_calls")
+                self.assertFalse(ch["message"].get("content"))
+                self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"]))
+                                  for c in ch["message"]["tool_calls"]], [("search", {"q": "2+2"})])
+                if grammar:
+                    gp = samplings[0].get("_gprompt")
+                    self.assertIsNotNone(gp)
+                    self.assertEqual(self.tok.decode(prompts[0][gp:]), self.dialect.forced_opening("search"))
 
     def test_end_turn_after_thinking_does_not_bypass_forcing(self):
         H, TH, E, ET = self.HEADER, self.THINK, self.END, self.END_TURN

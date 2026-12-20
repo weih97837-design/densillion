@@ -1,6 +1,7 @@
 // tests/program/prompt_parts_test.cpp - where a prompt read from token 0 places the chain's root (header-only, CPU).
 #include "program/serve/prompt_parts.hpp"
 
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/program/conv_cache.hpp"
 
 #include <cstdint>
@@ -26,6 +27,88 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 }  // namespace
 
 int run_prompt_parts_test() {
+    {
+        using basalt::program::serve::fold_turn_prefix;
+        using basalt::program::serve::folded_prompt_rows;
+        std::vector<int64_t> ids;
+        turn(ids, kUser, 40);
+        turn(ids, kReply, 4);
+        const int64_t last = (int64_t) ids.size() - 1;
+        const int64_t cut = basalt::program::serve::turn_boundary(ids, last + 1, 0, kTurn, kReply, true);
+        check(cut == 42 && fold_turn_prefix(0, cut, cut, 42, 8, true), "fresh turn at the model's short-read limit folds");
+        check(!fold_turn_prefix(0, cut, cut, 64, 1, true) && !fold_turn_prefix(0, cut, cut, 64, 8, false),
+              "a single slot with a queue or a lone request with spare slots keeps its admission read");
+        check(!fold_turn_prefix(0, cut, cut, 41, 8, true) && !fold_turn_prefix(0, cut, cut, 0, 8, true),
+              "a prefill part or disabled prefix folding stays on the admission path");
+        check(!fold_turn_prefix(0, 10, cut, 64, 8, true) && !fold_turn_prefix(10, cut, cut, 64, 8, true),
+              "an earlier checkpoint or a restored prefix keeps the turn on the admission path");
+        const auto stops = [&](int64_t checkpoint) {
+            std::vector<int64_t> ends;
+            for (int64_t p = 0; p < last;) {
+                const int rows = folded_prompt_rows(p, last - p, checkpoint, 8);
+                if (rows <= 0) break;
+                p += rows;
+                ends.push_back(p);
+            }
+            return ends;
+        };
+        check(stops(cut) == std::vector<int64_t>{8, 16, 24, 32, 40, 42, 47},
+              "a forced window ends exactly before the reply header, then the slot reads the header");
+        const std::vector<int64_t> full = {8, 16, 24, 32, 40, 47};
+        check(stops(40) == full && stops(last) == full && stops(-1) == full,
+              "an aligned turn, a final checkpoint and an uncached read keep the full windows");
+        // the slot's position walk (slot_window_begin's rows, slot_window_end's take at sl.p == pend_check): it
+        // reaches a checkpoint inside the read exactly - a non-final position too - and never an absent or
+        // past-the-read one; the sentinel -1 is no position
+        const auto reaches = [&](int64_t checkpoint) {
+            for (int64_t p = 0; p < last;) {
+                p += folded_prompt_rows(p, last - p, checkpoint, 8);
+                if (p == checkpoint) return true;
+            }
+            return false;
+        };
+        check(reaches(cut) && reaches(last) && !reaches(-1) && !reaches(last + 1),
+              "the slot takes the checkpoint when it reaches it, mid-read or at the last token, and never without one");
+    }
+    {
+        using Groups = std::vector<std::vector<size_t>>;
+        struct Slot { int64_t p, pend_check; std::vector<int> pend; };
+        std::vector<Slot> slots(8, Slot{8, 24, std::vector<int>(20)});
+        const auto limit = [&](Groups groups, int cap) {
+            basalt::program::serve::limit_turn_groups(groups, std::vector<int>(8, 8), cap,
+                                                      [&](size_t i) -> const Slot& { return slots[i]; });
+            return groups;
+        };
+        const Groups full = {{0, 1, 2, 3, 4, 5, 6, 7}};
+        check(limit(full, 32) == Groups{{0, 1, 2, 3}, {4, 5, 6, 7}} && limit(full, 64) == full,
+              "eight forced prefixes stay within the preferred rows or share a full resident window");
+        slots[0].pend_check = -1;
+        slots[1].pend_check = 28;
+        slots[2].pend_check = 8;
+        slots[3].pend_check = 4;
+        slots[4].pend.clear();
+        const Groups mixed = {{0, 1, 2, 3, 4}, {5, 6, 7}};
+        check(limit(mixed, 16) == Groups{{0, 1, 2, 3, 4}, {5, 6}, {7}} &&
+              limit(full, 16) == Groups{{0, 1, 2, 3, 4}, {5, 6}, {7}},
+              "headers, final checkpoints, uncached reads and decoders retain their group");
+        check(limit({{7, 2, 1, 5}}, 4) == Groups{{7}, {2, 1}, {5}},
+              "an oversized forced window runs alone without dropping or reordering slots");
+    }
+    {
+        struct Image { int64_t start; uint64_t hash; };
+        using basalt::program::serve::media_prefix_boundary;
+        std::vector<Image> imgs{{10, 100}, {30, 200}};
+        check(media_prefix_boundary(imgs, 0, 60) == 30, "media prefix stops before the last image, excluding its identity");
+        imgs.back().hash = 300;
+        check(media_prefix_boundary(imgs, 0, 60) == 30, "changing a same-sized final image leaves the cut unchanged");
+        check(media_prefix_boundary(imgs, 30, 60) == -1, "an already restored media prefix is not read again");
+        check(media_prefix_boundary(imgs, 40, 60) == -1, "a cut never moves behind the restored prefix or root");
+        check(media_prefix_boundary(imgs, 0, 30) == -1, "a media cut stays below the turn boundary");
+        imgs.resize(1);
+        check(media_prefix_boundary(imgs, 0, 60) == -1, "one image retains only the existing after-media checkpoint");
+        imgs.clear();
+        check(media_prefix_boundary(imgs, 0, 60) == -1, "text requests add no checkpoint");
+    }
     // Qwen: the turn token opens every turn, the reply's too
     std::vector<int64_t> chat;
     turn(chat, kSystem, 3000);
@@ -94,6 +177,7 @@ int run_prompt_parts_test() {
     struct FakeCk {
         std::vector<int32_t> ids;
         std::vector<int32_t> imgs;
+        bool anchor = false;
     };
     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
         return std::equal(a, a + n_ids, b);
@@ -150,6 +234,69 @@ int run_prompt_parts_test() {
               "the older turn end and the other branch stay in the chain, in order");
     }
     {
+        struct Image { int64_t start; };
+        using basalt::program::serve::media_end_boundary;
+        std::vector<Image> imgs{{10}, {30}};
+        std::vector<int32_t> ids(65, 1);
+        std::fill(ids.begin() + 30, ids.begin() + 40, 8);
+        check(media_end_boundary(imgs, ids, 8, -1) == 40, "after-media anchor is the exact final pad edge");
+        std::vector<int32_t> adj(65, 1);
+        std::fill(adj.begin() + 10, adj.begin() + 25, 8);
+        check(media_end_boundary(std::vector<Image>{{10}, {16}}, adj, 8, -1) == 25,
+              "adjacent images place the after-media anchor at the end of the final image");
+        check(media_end_boundary(imgs, ids, 7, -1) == -1, "a missing pad run creates no after-media anchor");
+        check(media_end_boundary(imgs, ids, 7, 8) == 40, "video pads use the same media edge");
+        check(media_end_boundary(std::vector<Image>{}, ids, 8, -1) == -1, "text has no media edge");
+        check(media_end_boundary(std::vector<Image>{{30}}, ids, 8, -1) == 40, "a single image retains its media edge");
+        check(media_end_boundary(std::vector<Image>{{-1}}, ids, 8, -1) == -1, "negative media starts are rejected");
+        check(media_end_boundary(std::vector<Image>{{65}}, ids, 8, -1) == -1, "media starts beyond the prompt are rejected");
+        auto ck = [](size_t n) { return FakeCk{std::vector<int32_t>(n, 1), {}}; };
+        std::vector<int32_t> live(70, 1);
+        std::vector<FakeCk> chain{ck(5), ck(10), ck(30), ck(40), ck(50), ck(60)}, kept;
+        basalt::program::serve::select_slot_checkpoints(chain, live, eq, kept, 40);
+        check(kept.size() == 4 && kept[1].ids.size() == 40 &&
+                  kept[2].ids.size() == 50 && kept[3].ids.size() == 60,
+              "slot admission retains the media end and two latest turn ends");
+        std::vector<FakeCk> text_chain{ck(5), ck(10), ck(30), ck(40), ck(50), ck(60)}, text_kept;
+        basalt::program::serve::select_slot_checkpoints(text_chain, live, eq, text_kept);
+        check(text_kept.size() == 3 && text_kept[1].ids.size() == 50,
+              "text admission retains its three-checkpoint policy");
+        check(basalt::program::serve::slot_checkpoint_victim(text_kept, -1) == 1,
+              "text turn rotation still replaces the oldest non-root checkpoint");
+        for (size_t end = 61; end < 70; ++end) {
+            size_t victim = basalt::program::serve::slot_checkpoint_victim(kept, 40);
+            check(victim < kept.size() && kept[victim].ids.size() >= 50,
+                  "question edits rotate turn ends without losing the media checkpoint");
+            kept.erase(kept.begin() + (std::ptrdiff_t) victim);
+            kept.push_back(ck(end));
+        }
+    }
+    {
+        const std::vector<int32_t> live(60, 1);
+        auto ck = [](size_t n) { return FakeCk{std::vector<int32_t>(n, 1), {}}; };
+        std::vector<FakeCk> checks{ck(5), ck(10), ck(30), ck(40), ck(50)}, kept;
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 30);
+        check(kept.size() == 4 && kept[0].ids.size() == 5 && kept[1].ids.size() == 30 &&
+                  kept[2].ids.size() == 40 && kept[3].ids.size() == 50,
+              "media admission keeps root, before-last, after-media and turn in the existing pool");
+        check(basalt::program::serve::slot_checkpoint_victim(kept, 30) == 2,
+              "a later turn rotates a leaf while preserving the media prefix");
+        kept.erase(kept.begin() + 2);
+        kept.push_back(ck(60));
+        check(basalt::program::serve::slot_checkpoint_victim(kept, 30) == 2,
+              "media prefix survives repeated turn rotation");
+        std::vector<FakeCk> text{ck(5), ck(10), ck(30), ck(40), ck(50)}, text_kept;
+        basalt::program::serve::select_slot_checkpoints(text, live, eq, text_kept);
+        check(text_kept.size() == 3 && text_kept[1].ids.size() == 40,
+              "text admission retains its unchanged three-checkpoint policy");
+        std::vector<FakeCk> both_src{ck(5), ck(10), ck(30), ck(40), ck(50), ck(60)}, both_kept;
+        basalt::program::serve::select_slot_checkpoints(both_src, std::vector<int32_t>(70, 1), eq, both_kept, 30, 40);
+        check(both_kept.size() == 5 && both_kept[1].ids.size() == 30 && both_kept[2].ids.size() == 40,
+              "both before-last and after-media checkpoints can be retained together");
+        check(basalt::program::serve::slot_checkpoint_victim(both_kept, 30, 40) == 3,
+              "turn rotation preserves both media boundaries");
+    }
+    {
         // a chain whose root is not first: the slot still takes it first
         const std::vector<int32_t> live = {1, 2, 3, 4, 5};
         std::vector<FakeCk> checks = {{{1, 2, 3}, {}}, {{1, 2}, {}}, {{1, 2, 3, 4}, {}}};
@@ -184,6 +331,7 @@ int run_prompt_parts_test() {
             std::vector<int32_t> ids;
             std::vector<int32_t> imgs;
             uint64_t used;
+            bool anchor = false;
         };
         std::vector<StampedCk> chain, slot;
         uint64_t clock = 0;
@@ -282,6 +430,33 @@ int run_prompt_parts_test() {
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
     }
     {
+        using basalt::program::serve::idle_tail;
+        struct Slot {
+            bool cached = true, active = false, partial = false, swapped = false, stop = false;
+            int64_t p = 5;
+            int32_t x = 6;
+            std::vector<int32_t> ids{1, 2, 3, 4, 5}, imgs, pend;
+        } sl;
+        std::vector<int32_t> ids{1, 2, 3, 4, 5, 6, 7};
+        bool held = true;
+        auto eligible = [&](int, const auto& prefix, const auto&) { return held && std::equal(prefix.begin(), prefix.end(), ids.begin()); };
+        const auto good = [&] { return idle_tail(sl, 0, 2, ids, 4, eligible); };
+        check(good(), "an idle reply can extend its checkpoint through the short-read limit");
+        check(!idle_tail(sl, 0, 2, ids, 3, eligible), "one row past the short-read limit keeps the original checkpoint");
+        for (bool* blocked : {&sl.active, &sl.partial, &sl.swapped, &sl.stop}) {
+            *blocked = true;
+            check(!good(), "a busy, partial, swapped or stopped slot never lends its end");
+            *blocked = false;
+        }
+        sl.x = 7; check(!good(), "a different next pick cannot borrow the shifted draft state"); sl.x = 6;
+        held = false; check(!good(), "a lost draft window cannot be borrowed"); held = true;
+        sl.ids.back() = 8; check(!good(), "an earlier divergence keeps the checkpoint"); sl.ids.back() = 5;
+        sl.imgs.push_back(1); check(!good(), "media stays on checkpoint restore"); sl.imgs.clear();
+        sl.pend.push_back(1); check(!good(), "deferred reads stay on checkpoint restore"); sl.pend.clear();
+        check(!idle_tail(sl, 0, 5, ids, 4, eligible), "a tie keeps the selected checkpoint");
+        ids.resize(5); check(!good(), "the prompt needs a token beyond the committed prefix");
+    }
+    {
         // another slot's start of a prompt: a decoding slot's turn checkpoint, the cells below it unchanged
         struct FakeSlot {
             bool active = false, cached = false, cvec = true;
@@ -364,6 +539,47 @@ int run_prompt_parts_test() {
               "slot 0's own chain gives no root for a solo-chain start");
         check(slot_root_checkpoint(*s.chain, s.at, s.at->ids, no_imgs, below, same) == 0,
               "from another slot: the root comes from that slot's chain");
+    }
+    {
+        // #2885: a user turn, then tool calls that send every reply back with its reasoning (exact continuations), then
+        // the next user turn, whose history the template renders without those replies' reasoning: it parts from the
+        // held ids right after the first reply's header, at the user turn's own turn end.  The slot keeps that turn end
+        // (the anchor) through any number of tool calls, and it counts as the session's turn for the slot pick.
+        using Ck = basalt::core::ConversationCheckpoint;
+        const auto ck = [](int n, Ck::Source source) {
+            Ck c;
+            c.source = source;
+            c.ids.assign((size_t) n, 1);
+            return c;
+        };
+        std::vector<Ck> slot{ck(100, Ck::kRoot), ck(200, Ck::kTurnEnd)};   // the system prompt; the user turn's end
+        basalt::program::serve::mark_turn_anchor(slot, 200);
+        check(slot[1].anchor && !slot[0].anchor, "the user turn's end is the chain's anchor, the root is not");
+        constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints + 1;   // with an anchor, one more
+        for (int t = 1; t <= 6; ++t) {   // tool calls: each request's turn end, the anchor left where it is
+            while (slot.size() >= most) slot.erase(slot.begin() + (std::ptrdiff_t) basalt::program::serve::slot_checkpoint_victim(slot));
+            slot.push_back(ck(200 + 300 * t, Ck::kTurnEnd));
+        }
+        check(slot.size() == 4 && slot[0].ids.size() == 100 && slot[1].ids.size() == 200 && slot[1].anchor &&
+                  slot[2].ids.size() == 1700 && slot[3].ids.size() == 2000,
+              "six tool calls later the slot still holds the root, the anchor and the two latest turn ends");
+        check(!basalt::core::conversation_keeps_latest_turn(slot, 200),
+              "the latest turn rule alone does not see the next user turn (turn ends past it)");
+        check(basalt::core::conversation_keeps_anchor(slot, 200) && basalt::core::conversation_keeps_anchor(slot, 203),
+              "the next user turn keeps the anchor, also when it shares a reply header's first tokens past it");
+        check(!basalt::core::conversation_keeps_anchor(slot, 100) && !basalt::core::conversation_keeps_anchor(slot, 199),
+              "a prompt that parts before the anchor (a shared system prompt) does not keep it");
+        std::vector<Ck> chain = std::move(slot), kept;
+        const std::vector<int32_t> live(2100, 1);
+        const auto same = [](const int32_t* a, size_t n_ids, const int32_t* b) { return std::equal(a, a + n_ids, b); };
+        basalt::program::serve::select_slot_checkpoints(chain, live, same, kept);
+        check(kept.size() == 4 && kept[1].ids.size() == 200 && kept[1].anchor,
+              "an admission keeps the anchor beside the root and the latest turn ends");
+        basalt::program::serve::mark_turn_anchor(kept, 2000);
+        check(!kept[1].anchor && kept[3].anchor, "the next run of tool calls starts at its own turn end");
+        std::vector<Ck> only{ck(100, Ck::kRoot), ck(200, Ck::kTurnEnd)};
+        only[1].anchor = true;
+        check(basalt::program::serve::slot_checkpoint_victim(only) == 1, "with nothing else left the anchor can go");
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

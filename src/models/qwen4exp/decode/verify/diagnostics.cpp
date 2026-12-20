@@ -107,14 +107,10 @@ std::string Verifier::dm_note() const {
     s += ", host flag " + std::to_string(rd(h_flag_));
     if (d->pdev >= 0) {
         const uint32_t w = rd(d->h_w + 0), done = rd(d->h_w + 16);
-        std::string st = "not launched";
-        if (d->peer_live) {
-            const OnDevice on(d->pdev);
-            const cudaError_t q = cudaStreamQuery(d->ps);
-            st = q == cudaErrorNotReady ? "running" : q == cudaSuccess ? "finished" : cudaGetErrorString(q);
-        }
+        // The watchdog needs this report before it releases GPU waits. Entering
+        // the driver here can block behind the very submission that stalled.
         s += "; peer card: rung for ring " + std::to_string(w & 0xffffu) + ((w >> 28) & 1u ? " (with entries)" : "") +
-             ", finished ring " + std::to_string(done) + ", its kernel " + st;
+             ", finished ring " + std::to_string(done);
         const std::string ab = basalt::kernels::dec_moe_peer_diag(d->h_w + 32);
         if (!ab.empty()) s += "; the peer window " + ab;
     }
@@ -163,7 +159,7 @@ void Verifier::diag(std::FILE* f) const {
                     "served %u, plan (A) %u, copies (B) %u, hand-off %u\n", current ? "" : " (last window, not the current stage)",
                  (long long) lb_, (long long) (le_ - 1), device_, last_t_, (long long) last_pos0_, cur_layer_ + 1, rd(h_seq_), rd(h_flag_),
                  rd(h_flagA_), rd(h_flagB_), rd(h_flag_ + 12));
-    if (dm_ != nullptr) std::fprintf(f, "  %s\n", dm_note().c_str() + 2);
+    if (tail_on()) std::fprintf(f, "  %s\n", dm_note().c_str() + 2);
 }
 
 }  // namespace basalt::core

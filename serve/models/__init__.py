@@ -4,6 +4,8 @@ The server picks one from the model file's architecture; a file of an unknown ar
 """
 from __future__ import annotations
 
+from serve import frontend
+
 
 CHAT_PROTOCOL_KEY = "tokenizer.chat_protocol"      # the pack's gguf_kv key naming the protocol its chat is written in
 PROTOCOL_PRETOKENIZERS = {"qwen4": "qwen4"}         # a pre-tokenizer only one chat protocol's models use -> that protocol
@@ -17,6 +19,7 @@ def chat_protocol(kv: dict) -> str | None:
 
 class Dialect:
     name = ""
+    uses_template_source = True             # template() reads the supplied Jinja source
     stop_texts: tuple[str, ...] = ()        # texts that end the model's turn
     reasoning_close = ""                    # closes thinking the model left open, or that repeats one token
     reasoning_wrap_up = ""                  # closes thinking that reached its budget: a short wrap-up, then the close
@@ -31,6 +34,7 @@ class Dialect:
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
+    vision_layers_key = ""                  # metadata for encoders stored with the text tensors instead of vision/mmproj
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
@@ -50,6 +54,11 @@ class Dialect:
         out["preserve_thinking"] = out.pop("preserve_reasoning")
         return out
 
+    def format_kwargs(self, response_format) -> dict:
+        """Template kwargs for a request's JSON response format (the chat path's shape; None for text): none, unless
+        the model's prompt states the schema."""
+        return {}
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):
@@ -66,10 +75,18 @@ class Dialect:
         server where it is."""
         raise NotImplementedError
 
+    def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
+        """Start a parser for a rendered prompt; some templates may have already opened the reasoning channel."""
+        return self.parser(thinking, tools, stream_tools=stream_tools)
+
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""
         raise NotImplementedError
+
+    def image_ids(self, tok, pad: int, rows: int) -> list[int]:
+        """The prompt ids for one picture in place of its pad: by default its run of `rows` pads."""
+        return [pad] * rows
 
     def video_text(self, times: list[float], rows: int) -> str:
         """The prompt text for a video in place of video_marker: per two-frame group its time (seconds) and its run of
@@ -100,6 +117,12 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch in ("hy4flash", "hy_v4_flash"):
         from serve.models.hy4flash import Hy4Flash
         return Hy4Flash()
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
+    if arch == "museglimmer":
+        from serve.models.museglimmer import MuseGlimmer
+        return MuseGlimmer()
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()

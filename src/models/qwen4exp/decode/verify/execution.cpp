@@ -113,8 +113,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    refresh_ar();
-    if (!capture(T, err) || !capture_commit(err)) return false;
+    if (!refresh_ar(err) || !capture(T, err) || !capture_commit(err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
     const Clock::time_point t0 = Clock::now();
@@ -141,9 +140,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     gm.mark(12);
-    gs_split_ = dm_ != nullptr && gs_mixl_ != nullptr;
+    const bool tail = tail_on();   // the graph launched below runs the device-planned tail
+    gs_split_ = tail && gs_mixl_ != nullptr;
     if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
-    if (dm_ != nullptr) {   // this window's residency, then the peer window ahead of CUDA0's
+    if (tail) {   // this window's residency, then the peer window ahead of CUDA0's
         if (!dm_begin(err, &gm)) return false;
     }
     ms_host += ms_since(t0);
@@ -167,21 +167,36 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     set_head_keep(head_keep());
     if (!hs_launch(T, err)) {
-        if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
+        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+        return false;
+    }
+    // --exp window_fill=N (a test's): N no-op memsets queued behind the window, as other work can fill the stream's
+    // hardware queue; a launch then blocks in the driver until the window moves (window_fill_test.py)
+    static const int fill = (int) basalt::core::exp_flag("window_fill", 0);
+    static void* fill_word = nullptr;
+    if (fill > 0 && fill_word == nullptr && cudaMalloc(&fill_word, 4) != cudaSuccess) {
+        fill_word = nullptr;
+        (void) cudaGetLastError();
+        err = "verify: the window_fill word could not be allocated";
+        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {
-        if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
+        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
-    // a sampled or penalized request's head sampling queued behind the window now, not after a sync
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    // a sampled or penalized request's head sampling is queued behind the window once the host has served its rings
+    // (run_end), not here: the window waits for this thread at its first ring, and a launch can block in the driver
+    // until the stream moves (its hardware queue full) - the window would wait for the host and the host for the window
+    const float phase_t = phase_.active() ? phase_.think_temperature : sampling_.temperature;
+    const bool sampled = phase_t > 0.0f && (!sampling_.greedy || phase_.active());
     const bool biased = sampling_.logit_bias != nullptr;
     const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
     // the draft probe: row t asks for the probability of the window's token t + 1
@@ -191,23 +206,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
-    if (early_sample) {
-        SamplerParams sp = sampling_;
-        sp.counter = (uint64_t) pos0;
-        if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
-            release_gpu_waits(5000);
-            (void) peer_released();
-            return false;
-        }
-        sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
-                            probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
-    }
     (void) cudaStreamQuery(cs_);
     if (taps_hook_) {
         const std::function<void()> f = std::move(taps_hook_);
         taps_hook_ = nullptr;
-        f();
+        if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
     }
     if (auto f = take_post_launch()) f();
     gm.mark(15);
@@ -233,7 +236,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         ar_handoff();
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
-    const bool ple_early = (ple_side_ || lb_ == 1) && do_ple;
+    const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;
     if (ple_early) {
         const Clock::time_point tp = Clock::now();
         if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
@@ -313,7 +316,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot();
         const int n = T;
         progress_at("verify window: the CPU experts of layer", l);
-        if (dm_ != nullptr) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
+        if (tail_on()) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
             sink_.ext_kind = R.kind;
             if (pool != nullptr)
@@ -351,7 +354,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (dm_ != nullptr && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        if (tail_on() && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) (l + 1);
@@ -368,7 +371,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         ms_pool += ms_since(b);
         ++fl_.k;
     }
-    if (dm_ != nullptr && dm_->warm != nullptr) warm_pool_->idle_stop();
+    if (tail_on() && dm_->warm != nullptr) warm_pool_->idle_stop();
     return 1;
 }
 
@@ -405,6 +408,17 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const int T = fl_.T;
     const int64_t pos0 = fl_.pos0;
     const bool sampled = fl_.sampled, biased = fl_.biased, early_sample = fl_.early_sample, probe = fl_.probe;
+    std::string head_err;   // a failed head pass still waits for the window below, as every other failure does
+    if (early_sample) {   // every ring is served: the picks' launches queue behind the window's tail, before the wait
+        progress_at("verify window: queueing the head's sampling", (int64_t) T);
+        SamplerParams sp = sampling_;
+        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
+        sp.counter = (uint64_t) pos0;
+        if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
+        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
+            sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
+                                probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+    }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
@@ -414,6 +428,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     gm.mark(-1);
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
+    if (!head_err.empty()) { err = head_err; return false; }
     if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {
         err = "verify: the peer's share of the head did not answer; the window is discarded; restart the engine";
         return false;
@@ -436,7 +451,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
                               (long long) pos0, h_pprev_[0], h_pprev_[1], h_tok_[0], bad, nf, first, dv[first], h_ple_[first]);
     }
     constexpr int64_t wstat_every = 200;   // windows per report
-    if (dm_ != nullptr && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every)) {
+    if (tail_on() && dm_->wstat != nullptr && (dm_->wstat_t += T, ++dm_->wstat_windows == wstat_every)) {
         // --wait-stats: the last wstat_every windows' counters
         std::vector<unsigned long long> w((size_t) kDmStatWords);
         basalt::core::device_copy(w.data(), dm_->wstat, w.size() * 8, cudaMemcpyDeviceToHost);
@@ -464,9 +479,10 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     }
     if (head_sampling_ && (sampled || hist_d_ != nullptr || biased) && !early_sample) {
         SamplerParams sp = sampling_;
+        if (phase_.active()) sp.temperature = phase_.think_temperature;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err))
+        if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(T, err))
             return false;
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
@@ -477,6 +493,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     }
     gm.mark(2);
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), T);
     gm.mark(3);
     ++windows;
     progress_at("decode");

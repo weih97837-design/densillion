@@ -34,7 +34,7 @@ class RecordingEng(Eng):
 
 def sidecar():
     v = Vision.__new__(Vision)
-    v.dir = EngineVision({}).dir
+    v._init_workdir("basalt-vision")
     v.lock, v.cache, v.cache_bytes, v.pinned, v.videos = threading.Lock(), {}, 0, {}, {}
 
     def enc(img, out):
@@ -48,6 +48,24 @@ def dynamic():
     v = EngineVision({})
     v.attach(Eng())
     return v
+
+
+def handed(v) -> list:
+    """The bytes the encoder is handed from here on, one entry an image, in order."""
+    seen = []
+    if isinstance(v, EngineVision):
+        class Reading(Eng):
+            def encode_images(self, jobs):
+                seen.extend(img.read_bytes() for img, _ in jobs)
+                return super().encode_images(jobs)
+        v.engine = Reading()
+    else:
+        def enc(img, out):
+            seen.append(img.read_bytes())
+            out.write_bytes(SVE)
+            return "OK 7 2 2 5"
+        v._enc = enc
+    return seen
 
 
 def key(name):
@@ -75,6 +93,28 @@ class VisionCache(unittest.TestCase):
                     yield v
                 finally:
                     shutil.rmtree(v.dir, ignore_errors=True)
+
+    def test_missing_workdir_is_replaced_before_the_next_encode(self):
+        for name, make in PATHS.items():
+            with self.subTest(path=name):
+                v = make()
+                self.addCleanup(lambda v=v: shutil.rmtree(v.dir, ignore_errors=True))
+                missing = v.dir
+                shutil.rmtree(missing)
+                path, tokens = v.encode(blobs(["first image"]))
+                self.assertEqual(tokens, [7])
+                self.assertNotEqual(v.dir, missing)
+                self.assertFalse(missing.exists())
+                self.assertEqual(Path(path).read_bytes(), SVE)
+
+    def test_closed_encoder_does_not_replace_its_workdir(self):
+        v = dynamic()
+        v.close()
+        missing = v.dir
+        with self.assertRaisesRegex(ValueError, "vision encoder has shut down"):
+            v.encode(blobs(["late image"]))
+        self.assertEqual(v.dir, missing)
+        self.assertFalse(missing.exists())
 
     def readable(self, v, names):
         combined, counts = v.encode(blobs(names))
@@ -253,6 +293,75 @@ class VisionCache(unittest.TestCase):
             self.assertEqual(list(v.dir.glob("req-*.sve")), [])   # the partial file was unlinked, not left behind
             self.assertEqual(v.pinned, {})
 
+    def test_engine_manifest_has_opaque_handles_and_lazy_verified_fallback(self):
+        class CachedEng(Eng):
+            info = {"media_cache": 1}
+
+            def encode_images(self, jobs, *, register=False):
+                self.assert_registered = register
+                return [line + f" media=epoch:{i}" for i, line in enumerate(super().encode_images(jobs))]
+
+        v = EngineVision({"media_cache": True})
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+        v.attach(CachedEng())
+        combined, counts = v.encode(blobs(["a", "b"]))
+        self.assertTrue(v.engine.assert_registered)
+        self.assertEqual(Path(combined).read_bytes(), b"SVM1\nepoch:0\nepoch:1\n")
+        self.assertEqual(counts, [7, 7])
+        for entry in v.cache.values():
+            entry[0].write_bytes(b"evil")
+        self.assertEqual(combined.legacy_path().read_bytes(), SVE * 2)
+        again, _ = v.encode(blobs(["b", "a"]))
+        self.assertIsInstance(again, Path)
+        self.assertEqual(again.read_bytes(), SVE * 2)
+
+    def test_engine_reattach_discards_handles_but_preserves_verified_bytes(self):
+        class CachedEng(Eng):
+            info = {"media_cache": 1}
+
+            def encode_images(self, jobs, *, register=False):
+                return [line + " media=old:1" for line in super().encode_images(jobs)]
+
+        v = EngineVision({"media_cache": True})
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+        v.attach(CachedEng())
+        old, _ = v.encode(blobs(["a"]))
+        self.assertEqual(Path(old).read_bytes(), b"SVM1\nold:1\n")
+        v.attach(Eng())
+        current, _ = v.encode(blobs(["a"]))
+        self.assertIsInstance(current, Path)
+        self.assertEqual(current.read_bytes(), SVE)
+        self.assertEqual(old.legacy_path().read_bytes(), SVE)
+
+    def test_old_engine_uses_verified_legacy_media(self):
+        v = EngineVision({"media_cache": True})
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+        v.attach(Eng())
+        combined, _ = v.encode(blobs(["a"]))
+        self.assertIsInstance(combined, Path)
+        self.assertEqual(combined.read_bytes(), SVE)
+
+    def test_memory_cache_retains_verified_publish_bytes_without_reading_disk(self):
+        for v in self.each_path():
+            v.media_cache, v._verified_blobs = True, {}
+            v.encode(blobs(["a"]))
+            (v.dir / f"{key('a')}.sve").write_bytes(b"evil")
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("cache hit read disk")):
+                combined, counts = v.encode(blobs(["a"]))
+            self.assertEqual(combined.read_bytes(), SVE)
+            self.assertEqual(counts, [7])
+
+    def test_memory_cache_is_evicted_and_forgotten_with_disk_entries(self):
+        for v in self.each_path():
+            v.media_cache, v._verified_blobs = True, {}
+            with mock.patch.object(vision, "VISION_CACHE_BYTES", 4 * len(SVE)):
+                v.encode(blobs([str(n) for n in range(10)]))
+            self.assertEqual(set(v._verified_blobs), set(v.cache))
+            self.assertLessEqual(sum(map(len, v._verified_blobs.values())), 4 * len(SVE))
+            for k in list(v.cache):
+                v._forget(k)
+            self.assertEqual(v._verified_blobs, {})
+
     def test_a_cached_file_swapped_after_the_hit_does_not_poison_the_request(self):
         # single-read provenance: the bytes verified at the hit are the bytes written to the combined file, so a
         # same-user process that swaps the cached .sve AFTER the verified read cannot change what the model receives.
@@ -288,6 +397,67 @@ class VisionCache(unittest.TestCase):
                 combined, counts = v.encode(v.read(["img"], allowed=True))   # the raw source takes the fast path
                 self.assertEqual(combined.read_bytes(), SVE)       # verified / re-encoded, never the tampered evil
                 self.assertEqual(counts, [7])
+
+    def test_a_lost_cached_answer_is_encoded_again_from_the_normalized_image(self):
+        # read() skips normalize for raw bytes it knows, so the encode gets them as they came. When their cached answer
+        # turns out to be gone, the encoder must be handed the normalized image again. Fail-before: `--vision dynamic`
+        # wrote the raw bytes under the normalized key, so the engine got a format it does not read, or a photo still
+        # turned, and cached what it made of that.
+        def deleted(v, sve):
+            sve.unlink()
+
+        def tampered(v, sve):
+            sve.write_bytes(b"evil")
+
+        def folder_gone(v, sve):
+            shutil.rmtree(v.dir)
+
+        def folder_replaced(v, sve):
+            shutil.rmtree(v.dir)
+            v.encode(blobs(["another image"]))              # a new work folder: the entry still names the old one
+
+        for lose in (deleted, tampered, folder_gone, folder_replaced):
+            for v in self.each_path():
+                with self.subTest(lost=lose.__name__):
+                    v.raw_keys = {}
+                    v.normalize = lambda raw: b"norm:" + raw
+                    seen = handed(v)
+                    with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+                        v.encode(v.read(["img"], allowed=True))
+                        lose(v, v.dir / f"{key('norm:img')}.sve")
+                        combined, counts = v.encode(v.read(["img"], allowed=True))
+                    self.assertEqual((seen[0], seen[-1], b"img" in seen), (b"norm:img", b"norm:img", False))
+                    self.assertEqual((combined.read_bytes(), counts), (SVE, [7]))
+
+    def test_an_answer_read_at_the_hit_holds_while_another_image_is_normalized(self):
+        # `--vision dynamic` normalizes outside its lock. The answer read at the hit is pinned from then on, and so is
+        # the key of an image that came normalized, so an eviction in that window leaves both; and were the file of
+        # the first lost there all the same, the bytes read are the ones used: the raw bytes they stood for never go
+        # to the engine in their place.
+        v = dynamic()
+        self.addCleanup(lambda: shutil.rmtree(v.dir, ignore_errors=True))
+        v.raw_keys = {}
+        v.normalize = lambda raw: raw if raw == b"c" else b"norm:" + raw    # "c" comes as the engine reads it
+        kept = []
+        with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+            v.encode(v.read(["a", "b", "c"], allowed=True))
+            images = v.read(["a", "b", "c"], allowed=True)  # "a" and "b" known: the raw bytes
+            with v.lock:
+                v._forget(key("norm:b"))                    # "b" has to be normalized again
+
+            def meanwhile(raw):
+                with v.lock, mock.patch.object(vision, "VISION_CACHE_BYTES", 0):
+                    v._evict()                              # another request ends: all that is not pinned goes
+                    kept.append((key("norm:a") in v.cache, key("c") in v.cache))
+                    v._forget(key("norm:a"))
+                return b"norm:" + raw
+            v.normalize = meanwhile
+            seen = handed(v)
+            combined, counts = v.encode(images)
+        self.assertEqual(kept, [(True, True)])
+        self.assertEqual(seen, [b"norm:b"])
+        self.assertEqual((combined.read_bytes(), counts), (SVE * 3, [7, 7, 7]))
+        self.assertEqual(v.pinned, {})
 
     def test_evict_survives_permission_error_on_locked_sve(self):
         real_unlink = Path.unlink
