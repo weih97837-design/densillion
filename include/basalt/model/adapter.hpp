@@ -209,8 +209,6 @@ public:
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
-    /// Between two prompt chunks (prefill_window_rows), the other slots' windows run for this much of the chunk's time (0.5: half).
-    virtual double prefill_window_share() const { return 0.5; }
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }

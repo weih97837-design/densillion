@@ -208,7 +208,6 @@ keys. `max-context` goes up to 1,048,576, the model's native context.
 | `no-kv-ram` | `true` keeps QuarkKV's compressed blocks in VRAM, as before v0.8.5: faster by a few percent, much more VRAM. |
 | `kv-ram-cache` | Blocks of 16 tokens a layer and conversation cached in VRAM (default 1024, about 60 MB a conversation). |
 | `kv-ram-grow` | **Experimental.** `true` lets that cache grow with a conversation, by a quarter of its blocks. Not measured yet. |
-| `prefill-between` | The chunk size, in tokens, of a prompt read while other requests decode. `0` reads the whole prompt at once. |
 | `conversation-cache-mib` | RAM for conversations that left the GPU. |
 | `conversation-cache-disk-mib`, `conversation-cache-dir` | SSD space and folder for conversations kept across restarts. `0` turns the SSD tier off. |
 

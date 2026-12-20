@@ -127,7 +127,7 @@ including text and any interleaved work. Reusing cached embeddings skips the enc
 <!-- flag rows: engine -->
 | Flag | Binary | Default | What it does |
 |---|---|---|---|
-| `--ple-delay-us U` | engine | 0 (Qwen4-35B-A3B: `ram` when RAM is at least twice the model file) | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
+| `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
 | `--diag-tier-ram N`, `--diag-tier-vram N` | CLI, serve | off | Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. |
 
 ### CPU expert pool measurements
@@ -189,7 +189,9 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
   block selection, beside the K/V projections.
 - `df_graph_lru=1`: the batched DFlash 2 pass's 16 captured graphs follow the slot sets in use (least recently used
   out), instead of staying with the first sets seen.
-- `batch_row_step=N`: past 64 rows, batch window graphs are captured and draft rows trimmed in multiples of N (16).
+- `kv_store_grow=1`: QuarkKV's coded store in pinned RAM is backed as each sequence grows and given back with its cells
+  (a reserved range per layer and slot, so its address never moves), not pinned whole at the start. Not run on a GPU.
+- `kv_cache_qN=B`: the VRAM block cache of QSA layer N (its ordinal) holds B blocks instead of `--kv-ram-cache`'s.
 - `draft_by_prob=1`: a batch round's draft rows go to the drafts likeliest kept across all slots, up to a slot's widest
   window; `2`: the same among the drafts the drafter's own length rule keeps.
 - `draft_stats=1`: log each batch window's rows, time, and drafts offered and accepted per slot.

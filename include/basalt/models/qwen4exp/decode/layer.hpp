@@ -285,8 +285,9 @@ struct QsaState {
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s
-/// `kv_mode_of`): 0 FP16, 1 INT8, 6 NVFP4, 7 K8V5.
+/// `kv_mode_of`): 0 FP16, 1 INT8, 6 NVFP4, 7 K8V5, 8 QuarkKV (`kQsaKvModeSeal`, kernels/qsa_seg.hpp).
 inline int qsa_kv_mode_code(const QsaState& st) {
+    if (st.quark != 0) return 8;   // --kv quark (kv_mode 3): sealed blocks beside the rotated FP16 sink and ring
     if (st.kv_k8v5) return 7;
     if (st.kv_q4) return 6;
     return st.kv_int8 ? 1 : 0;

@@ -35,8 +35,6 @@ public:
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
     int prefill_alone_min_rows() const override { return kAloneMinRows; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
-    // the share of a chunk's time the other slots' windows run for between two chunks (--prefill-between-share)
-    double prefill_window_share() const override { return e_.o.prefill_between_share; }
     int64_t prefill_between_min_rows() const override {
         const int w = prefill_window_rows();
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);

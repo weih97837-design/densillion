@@ -66,11 +66,6 @@ QuarkKV does not work with `kv-resident` (KV streaming) or with a layer split.
 
 ## Several requests at once
 
-| Setting | Type, values | Default | What it does |
-|---|---|---|---|
-| `prefill-between` | tokens, a multiple of 256 | 2048 (`0` = off) | While other slots decode, a new prompt is read in chunks of N tokens with their decode windows between, so no decoder waits longer than one chunk. |
-| `prefill-between-share` | 0.05 to 4 | 0.5 | How long the decode windows between two chunks run, as a share of a chunk's time. |
-
 Slots decode together in shared batch windows; each row gives the same tokens it would alone.
 
 ## Memory and experts

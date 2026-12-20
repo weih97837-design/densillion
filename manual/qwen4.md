@@ -45,7 +45,7 @@ The drafter is given a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the `
 
 `max-running` sets the slots. The slots decode together in shared batch
 windows instead of taking turns, and every row gives the same tokens it would alone. When a new request arrives while
-others decode, its prompt is read in chunks (`prefill-between`, 2,048 tokens by default) with the other slots' decode
+others decode, its prompt is read in chunks of 8,192 tokens with the other slots' decode
 windows run between the chunks, so a decoding request waits at most one chunk instead of the whole prompt.
 
 ## Images and video

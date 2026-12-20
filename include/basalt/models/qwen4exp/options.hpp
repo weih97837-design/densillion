@@ -38,7 +38,7 @@ struct Options : CommonOptions {
     /// room; --kv-ram-cache N: the blocks a layer and a sequence keeps in VRAM (0: none); --kv-ram-grow (experimental):
     /// that cache grows by a quarter of the sequence's sealed blocks
     bool kv_ram = true;
-    int64_t kv_ram_cache = 1024;
+    int64_t kv_ram_cache = model::flag_default::kv_ram_cache;
     bool kv_ram_grow = false;
     /// Per-stage CUDA-event timings inside the layer halves.  `--no-capture` only: an event recorded inside a
     /// stream capture is silently dropped, so the captured path cannot carry this.
@@ -142,15 +142,6 @@ struct Options : CommonOptions {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = model::flag_default::short_read;
-    /// --serve: while other slots decode, a prompt is read in chunks that end at multiples of N tokens (absolute
-    /// positions), and the decoding slots' windows run between the chunks, so no decoder waits longer than one chunk
-    /// (the shared engine's `between` reads, continuous.md). Each chunk gives its expert-cache loan back before the
-    /// windows run. A multiple of 256 (the prompt path's grid); 0 = off: the read owns the card and the slots wait for
-    /// the whole prompt. One card only (a layer split or a peer prompt split reads a whole part as a pipeline).
-    int64_t prefill_between = 2048;
-    /// --serve: the other slots' windows between two such chunks run for this share of a chunk's time (0.5: half, so
-    /// about a third of the card; 1: as long as the chunk).
-    double prefill_between_share = 0.5;
     /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.

@@ -93,10 +93,6 @@ When the card has free memory for the read's buffers, the read keeps them outsid
 decoding slots' experts where they are, so it does not change their replies. On a card without that room the read
 borrows the cache's last slots, and a reply decoding beside it can then differ by near-ties.
 
-In Densillion, on one card, such a prompt is read in chunks of 2,048 tokens (`--prefill-between N`, a multiple of 256; `0`
-reads the whole prompt with the slots waiting), and the decoding slots' windows run between the chunks for half a chunk's
-time (`--prefill-between-share F`), so none of them waits longer than one chunk.
-
 ## The console log
 
 Every line starts with `[server]`. Values are `key=value`. Start-up prints a legend, a line per model, `ready`, `loaded`, `kv`, `slots`.

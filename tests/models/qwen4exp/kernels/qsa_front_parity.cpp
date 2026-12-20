@@ -4,7 +4,8 @@
 // at every block phase, with and without a rotary offset, for every built-in shape; the new side as the decode graph
 // lays it out (on a branch after an event, programmatically) and on one stream. The state after a window of n rows
 // must equal the state after n windows of one row. A CPU double reference checks the projections, the normed indexer
-// queries and the pooled indexer keys (their unrotated columns). Then the two fronts' time a window.
+// queries and the pooled indexer keys (their unrotated columns, within the half unit their stored format, idx_key.hpp,
+// rounds them by). Then the two fronts' time a window.
 //   qsa_front_parity [iters]
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -13,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "idx_key_host.hpp"
 
 #include <cuda_runtime.h>
 
@@ -55,13 +57,26 @@ template <typename T> size_t ndiff_d(const T* a, const T* b, size_t n) {
 }
 float bf16f(uint16_t b) { uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; }
 uint16_t f2bf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t(u >> 16); }
+// half a unit in the last place of the stored key format (idx_key.hpp) at |v|: what storing a key can move it
+double key_half_ulp(double v) {
+#if defined(BASALT_IDX_FP8)
+    const int mant = 3, emin = -6;    // E4M3
+#else
+    const int mant = 10, emin = -14;  // binary16
+#endif
+    int e = 0;
+    if (v != 0.0) std::frexp(std::fabs(v), &e);
+    const int lead = v == 0.0 ? emin : std::max(e - 1, emin);
+    return std::ldexp(1.0, lead - mant - 1);
+}
 void report(const char* what, size_t d) {
     if (d) { std::printf("  %s: %zu differ\n", what, d); ++g_fail; }
 }
 
-// one layer's indexer state
+// one layer's indexer state (the pooled and spare keys in the stored format, idx_key.hpp)
 struct State {
-    float *tail, *dead, *pooled, *snap;
+    float *tail, *snap;
+    k::IdxKey *dead, *pooled;
     int32_t* bpos;
 };
 
@@ -92,7 +107,7 @@ void run_shape(int shape, int iters) {
     up(iknorm, hik); up(iqnorm, hiq);
     State st[3]{};   // old, new, new one row at a time
     for (State& x : st) {
-        x.tail = dalloc<float>(TS); x.dead = dalloc<float>(ID); x.pooled = dalloc<float>(pooled_n);
+        x.tail = dalloc<float>(TS); x.dead = dalloc<k::IdxKey>(ID); x.pooled = dalloc<k::IdxKey>(pooled_n);
         x.snap = dalloc<float>(TS); x.bpos = dalloc<int32_t>(1);
     }
     float* mixed = dalloc<float>((size_t) MT * N);
@@ -220,16 +235,22 @@ void run_shape(int shape, int iters) {
         if (d) std::printf("  state (%s): %zu values differ\n", tag, d);
         g_fail += d != 0;
     }
-    // CPU double: the pooled keys of every complete block and the dead row, their unrotated columns
+    // CPU double: the pooled keys of every complete block and the dead row, their unrotated columns; what is left of
+    // a key's error past the half unit its stored format rounds it by (key_half_ulp)
     double key_err = 0;
     {
-        const auto pooled = down(st[0].pooled, pooled_n), dead = down(st[0].dead, ID);
+        const auto pooled = idx_key_test::from_keys(down(st[0].pooled, pooled_n));
+        const auto dead = idx_key_test::from_keys(down(st[0].dead, ID));
         auto check = [&](const float* gpu, const double* mean) {
             double ms = 0, mx = 0;
             for (int d = 0; d < ID; ++d) ms += mean[d] * mean[d];
             const double scale = 1.0 / std::sqrt(ms / ID + 1e-6);
             for (int d = ROT; d < ID; ++d) mx = std::max(mx, std::fabs(mean[d] * scale * hik[d]));
-            for (int d = ROT; d < ID; ++d) key_err = std::max(key_err, std::fabs(gpu[d] - mean[d] * scale * hik[d]) / (mx + 1e-30));
+            for (int d = ROT; d < ID; ++d) {
+                const double ref = mean[d] * scale * hik[d];
+                const double off = std::max(0.0, std::fabs(gpu[d] - ref) - key_half_ulp(ref));
+                key_err = std::max(key_err, off / (mx + 1e-30));
+            }
         };
         std::vector<double> mean(ID);
         for (int d = 0; d < ID; ++d) mean[d] = cells[d];

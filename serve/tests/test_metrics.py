@@ -655,7 +655,9 @@ class PerGpu(unittest.TestCase):
             opened.append((path, fp))
             return fp
 
+        # the /proc readers (Windows reads GlobalMemoryStatusEx and GetSystemTimes instead)
         with mock.patch.object(os.path, "exists", lambda p: p == "/proc/cpuinfo"), \
+                mock.patch.object(telemetry.sys, "platform", "linux"), \
                 mock.patch.object(builtins, "open", fake_open):
             self.assertEqual(telemetry._cpu_name(), "Test CPU")
             fb = telemetry._CpuRamFallback()

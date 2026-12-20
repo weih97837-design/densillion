@@ -24,6 +24,7 @@
 
 namespace basalt::core {
 using namespace verify_detail;
+static_assert(basalt::kernels::kQsaKvModeSeal == 8, "qsa_kv_mode_code (decode/layer.hpp) gives 8 for a QuarkKV state");
 
 bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) {
     using namespace basalt::kernels;

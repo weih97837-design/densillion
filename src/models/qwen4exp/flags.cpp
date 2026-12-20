@@ -84,20 +84,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         }
         break;
     case Flag::short_read: o.short_read = value.number; break;
-    case Flag::prefill_between:
-        if (value.number < 0 || value.number % 256 != 0) {
-            basalt::log::error("basalt", "--prefill-between: 0 (off) or a multiple of 256 tokens");
-            { code = 2; return true; }
-        }
-        o.prefill_between = value.number;
-        break;
-    case Flag::prefill_between_share:
-        if (!(value.real >= 0.05 && value.real <= 4.0)) {
-            basalt::log::error("basalt", "--prefill-between-share: F must be in [0.05, 4.0]");
-            { code = 2; return true; }
-        }
-        o.prefill_between_share = value.real;
-        break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::draft_vocab: o.draft_vocab = text; break;

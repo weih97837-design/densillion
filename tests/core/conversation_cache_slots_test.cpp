@@ -760,7 +760,7 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(lf.locked == 0 && lf.skipped == (128 << 10) && cache.lock_skipped_bytes() == (256 << 10),
               "put_slot reports every skipped byte after a 0-byte lock refusal");
     }
-    {   // untiered prefault credits recyclable 16 MiB segments already held by the sole parked slot
+    {   // untiered prefault credits recyclable full segments (segment_bytes) already held by the sole parked slot
         constexpr size_t seg = ConversationBuffer::segment_bytes;
         ConversationCache off(0, 4);
         check(off.recyclable_slot_segments() == 0 && off.untiered_prefault_target(3) == 3,
@@ -773,7 +773,7 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         parked.recycle_segments = true;
         off.put_slot(std::move(parked), 1);
         check(off.recyclable_slot_segments() == 2,
-              "recyclable_slot_segments counts only full 16 MiB segments in the sole untiered slot");
+              "recyclable_slot_segments counts only full segments in the sole untiered slot");
         check(off.untiered_prefault_target(1) == 0 && off.untiered_prefault_target(2) == 0,
               "no extra segments prefaulted when the parked slot already covers the replacement");
         check(off.untiered_prefault_target(3) == 1,
