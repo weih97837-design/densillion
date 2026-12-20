@@ -126,16 +126,14 @@ jobs:
           merge-multiple: true
       # release.json lists the archives (name, size, SHA-256), the commit, the CUDA toolkit and the lowest driver; release.json.minisig
       # is its minisign signature (docs/release-manifest.md). The signing key is the secret BASALT_SIGN_KEY, the contents of a
-      # minisign secret key file made without a password. Without it a v* tag fails here, so no release goes out unsigned; any other
-      # ref (a test run on a branch) skips the signature and publishes no manifest.
-      # TODO: add the secret BASALT_SIGN_KEY, and pin the matching public key in docs/release-manifest.md.
+      # minisign secret key file made without a password. Densillion has no signing key yet: without it the release goes out
+      # with its archives and no manifest, as every release before v0.10.0 did.
       - name: Manifest
         env:
           SIGN_KEY: ${{ secrets.BASALT_SIGN_KEY }}
         run: |
           if [ -z "$SIGN_KEY" ]; then
-            if [[ "$TAG" == v* ]]; then echo "::error::the secret BASALT_SIGN_KEY is not set: release.json cannot be signed"; exit 1; fi
-            echo "BASALT_SIGN_KEY is not set; no manifest for $TAG"; exit 0
+            echo "::notice::BASALT_SIGN_KEY is not set; no manifest for $TAG"; exit 0
           fi
           commit=$(git rev-parse HEAD)
           python tools/release_manifest.py --tag "$TAG" --commit "$commit" --assets dist --meta meta --out release.json
