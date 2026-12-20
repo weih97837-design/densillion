@@ -182,8 +182,26 @@ public:
     int prefill_beside_rows() const override { return 1; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
+    // session_quark.cpp: a simulated conversation's cells are QuarkKV's, not another fp16 run's
+    std::string disk_identity_words() const override;
 
 private:
+    // ---- session_quark.cpp: a test build's BASALT_GLIMMER_QUARK_SIM (with --kv fp16 on one card): before a call's rows at
+    // `pos`, the global layers' cells from the sink to the block boundary `lag` behind pos take QuarkKV's numerics in place,
+    // each cell once. Off: no buffer, no launch.
+    struct QuarkSim {
+        bool on = false;
+        int64_t done = 0;                 // cells [sink, done) hold their simulated values
+        KvSim cells;                      // the global layers' caches
+        float *xk = nullptr, *xv = nullptr, *cb = nullptr;
+        uint8_t *ck = nullptr, *cv = nullptr;
+        int8_t* signs = nullptr;
+    };
+    bool quark_sim_init(std::string& err);
+    bool quark_sim(int64_t pos, cudaStream_t st, std::string& err);
+    void quark_sim_save(std::vector<core::ConversationKv>& kv, int64_t positions) const;
+    void quark_sim_restored(const std::vector<core::ConversationKv>& kv, int64_t positions);
+
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
@@ -260,6 +278,7 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    QuarkSim qs_;
 };
 
 }  // namespace basalt::models::museglimmer

@@ -27,7 +27,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
-# Pre-releases: --kv also takes the formats QuarkKV is measured against, and BASALT_QUARK_BITS / BASALT_QUARK_SIGNS work.
+# Pre-releases: --kv also takes the formats QuarkKV is measured against, and BASALT_QUARK_BITS / BASALT_QUARK_SIGNS and
+# BASALT_GLIMMER_QUARK_SIM work.
 option(DENSILLION_KV_TEST "K/V measurement build: the other --kv formats and QuarkKV's measurement switches" OFF)
 option(BASALT_IDX_FP8 "qwen4exp: the indexer's pooled keys stored as FP8 (E4M3), half the FP16 memory" ON)
 option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)

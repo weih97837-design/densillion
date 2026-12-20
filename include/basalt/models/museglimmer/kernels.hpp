@@ -190,6 +190,17 @@ struct AttnPrompt {
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
+/// A test build's QuarkKV simulation (session_quark.cpp): the fp16 cells of `n` global layers' caches (at most kTreeLayers)
+/// as float rows and back. Row block i = (l * n_kv + h) * blocks + b holds the 16 cells first + 16 b .. of layer l's head h,
+/// [16][kHeadDim], keys in `xk` and values in `xv`: the seal codec's blocks.
+struct KvSim {
+    SegKv c[kTreeLayers];
+    int n = 0, n_kv = 0;
+};
+void kv_sim_gather(const KvSim& s, int64_t first, int blocks, float* xk, float* xv, void* stream);
+/// The rows written back over the same cells, rounded to fp16.
+void kv_sim_scatter(const KvSim& s, int64_t first, int blocks, const float* xk, const float* xv, void* stream);
+
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// out[r] = rms(row tokens[r] of an NVFP4_PLANES table [n_rows][width]) (no weight): the code times its UE4M3 group scale
