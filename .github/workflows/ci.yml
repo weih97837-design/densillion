@@ -187,6 +187,16 @@ jobs:
       - name: Build
         run: cmake --build build -j "$(nproc)" -- -k 0
 
+      # the GPU microbenchmarks a tester takes from this build and runs on a device (the hosted runner has none)
+      - name: Upload GPU benchmarks
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gpu-bench-${{ matrix.os }}
+          path: build/**/museglimmer_kv_quark_bench.exe
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Every test carries a cpu or gpu label
         run: |
           export LC_ALL=C
