@@ -46,6 +46,7 @@ void Runtime::run_park_prefault() {
         const uint64_t wake = park_prefault_wake_.load();
         if (park_prefault_stop_.load()) return;
         if (auto job = park_prefault_job_.load()) {
+            size_t since_pause = 0;
             for (;;) {
                 const bool filled = job->fill_one([&](size_t bytes) {
                     park_prefault_inflight_.store(bytes);
@@ -57,8 +58,11 @@ void Runtime::run_park_prefault() {
                     basalt::log::info("basalt serve", "park KV: %zu MiB faulted ahead", job->filled_bytes() >> 20);
                     logged = true;
                 }
-                // Let foreground work run between batches of faults.
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                // Let foreground work run between batches of faults: a batch is 16 MiB however small a segment is.
+                if ((since_pause += basalt::core::ConversationBuffer::segment_bytes) >= (size_t{16} << 20)) {
+                    since_pause = 0;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
             }
         }
         park_prefault_wake_.wait(wake);

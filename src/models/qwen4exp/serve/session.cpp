@@ -664,7 +664,9 @@ size_t Session::cells_capture_bytes(int64_t positions, const basalt::core::Conve
             const auto& st = u.qsa_states[u.qsa_ord0 + j];
             size_t peak = 0;
             std::string err;
-            if (!basalt::core::conversation_kv_capture_bytes(reuse->kv[i], st, e_.g, positions, true, peak, err, reuse->unchanged_tokens > 0))
+            // the image is still retained by the cache, whose ledger holds one reference to each of its chunks: that one is
+            // no share the capture would copy first (it takes the image before it writes)
+            if (!basalt::core::conversation_kv_capture_bytes(reuse->kv[i], st, e_.g, positions, true, peak, err, reuse->unchanged_tokens > 0, 1))
                 return SIZE_MAX;
             const size_t fresh = basalt::core::conversation_kv_bytes(st, e_.g, positions, true);
             const size_t extra = peak > fresh ? peak - fresh : 0;

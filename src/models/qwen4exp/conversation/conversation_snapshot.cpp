@@ -234,14 +234,14 @@ void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size
 
 static bool capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, size_t& bytes, std::string& error, size_t* full_segments,
-                          bool compact_growth = false, std::vector<size_t>* segments = nullptr) {
+                          bool compact_growth = false, std::vector<size_t>* segments = nullptr, long held_refs = 0) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     bytes = 0;
     for (size_t i = 0; i < buffers.size(); ++i) {
-        const size_t n = buffers[i]->allocation_peak(sizes[i], compact_growth);
+        const size_t n = buffers[i]->allocation_peak(sizes[i], compact_growth, held_refs);
         if (n == SIZE_MAX || !conversation_detail::add(bytes, n)) {
             error = "conversation snapshot: segmented K/V allocation overflow";
             return false;
@@ -260,8 +260,9 @@ static bool capture_bytes(const ConversationKv& image, const QsaState& st, const
 }
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                                   int64_t upto, bool index, size_t& bytes, std::string& error, bool compact_growth) {
-    return capture_bytes(image, st, g, upto, index, bytes, error, nullptr, compact_growth);
+                                   int64_t upto, bool index, size_t& bytes, std::string& error, bool compact_growth,
+                                   long held_refs) {
+    return capture_bytes(image, st, g, upto, index, bytes, error, nullptr, compact_growth, nullptr, held_refs);
 }
 
 size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, size_t* full_segments, std::vector<size_t>* segments) {

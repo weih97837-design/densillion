@@ -70,10 +70,11 @@ public:
     }
     // Includes the old directory while reserve allocates its replacement.
     // Saturation makes an overflowing estimate fail admission before resize.
-    size_t allocation_peak(size_t n, bool compact_growth = false) const {
+    // `held_refs`: references to every chunk that are no other owner (the cache's ledger holding a retained image).
+    size_t allocation_peak(size_t n, bool compact_growth = false, long held_refs = 0) const {
         size_t total = bytes();
         for (const auto& segment : segments_)   // a write copies a shared segment first
-            if (segment.chunk.use_count() > 1 && !add(total, segment.chunk->capacity)) return SIZE_MAX;
+            if (segment.chunk.use_count() > 1 + held_refs && !add(total, segment.chunk->capacity)) return SIZE_MAX;
         if (n <= size_) return total;
         const size_t spare = segments_.empty() ? 0 : segments_.back().chunk->capacity - segments_.back().size;
         const size_t extra = n - size_ - std::min(n - size_, spare);
