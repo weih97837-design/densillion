@@ -56,11 +56,6 @@ def kv_room_error(message: str) -> KvRoomRefused:
     return KvRoomRefused(f"request exceeds the context window: {message}; requests are never truncated")
 
 
-def kv_room_error(message: str) -> ValueError:
-    """`message` is the engine's: the prompt's tokens and the KV pool's reason."""
-    return ValueError(f"request exceeds the context window: {message}; requests are never truncated")
-
-
 class PromptText:
     def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=()):
         self.tok = tokenizer
