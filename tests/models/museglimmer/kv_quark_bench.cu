@@ -918,7 +918,7 @@ void bench(const Device& dv, int64_t keys, int rps, int runs, const float* dcb) 
 int main(int argc, char** argv) {
     bool only_check = false;
     int runs = 20;
-    std::vector<int64_t> keys = {100000, 180000};
+    std::vector<int64_t> keys = {100000, 180000, 262144};   // 262144: the 12 x 256K target
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--check") only_check = true;
