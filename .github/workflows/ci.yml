@@ -196,6 +196,8 @@ jobs:
           path: |
             build/**/museglimmer_kv_quark_bench.exe
             build/**/museglimmer_attn_rowshare_parity.exe
+            build/**/seal_gpu_parity.exe
+            build/**/seal_read_parity.exe
           if-no-files-found: error
           retention-days: 14
 
