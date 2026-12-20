@@ -317,6 +317,33 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     return true;
 }
 
+// --spec-accept: each slot's acceptance from its window, then the widths of the slots' next windows (SlotAccept::plan):
+// every slot's at an epoch's first round or when the number running changes, else only those of the slots not planned yet
+// or after a probe, so a round's composition holds between; then the widest down to the next round's rows. The drafts
+// each slot asks for are its width's (batch_round.cpp).
+void Runtime::accept_plan(const std::vector<int>& act, const std::vector<size_t>& group, const std::vector<SlotWin>& wins, int n_next) {
+    const int most = slot_session(act[0]).max_window();
+    const bool all = accept_round_ % kAcceptEpoch == 0 || n_next != accept_slots_;
+    accept_slots_ = n_next;
+    for (const size_t i : group) {
+        const SlotWin& w = wins[i];
+        if (w.reading) continue;
+        SlotAccept& acc = bs[(size_t) act[i]].acc;
+        const int k = w.from_sfx ? 0 : w.from_grammar ? w.n_neural : w.T - 1;   // the drafter's drafts it verified
+        acc.observe(k, std::min(w.a, k), accept_round_);
+        if (w.fin == nullptr && (all || !acc.planned || acc.probe)) acc.plan(accept_round_, n_next, most);
+    }
+    // the slots that decode next round (a later group's not yet accepted: as planned), in slot order
+    std::vector<int> who, width;
+    for (size_t i = 0; i < act.size(); ++i)
+        if (wins[i].fin == nullptr && bs[(size_t) act[i]].pend.empty()) {
+            who.push_back(act[i]);
+            width.push_back(bs[(size_t) act[i]].acc.rows);
+        }
+    accept_trim(width, slot_session(act[0]).round_rows(n_next));
+    for (size_t j = 0; j < who.size(); ++j) bs[(size_t) who[j]].acc.rows = width[j];
+}
+
 // The tokens go out: the write itself is timed for the gap warning's emit.
 void Runtime::slot_window_emit(int b, SlotWin& w) {
     if (w.reading || w.emitted) return;
@@ -430,7 +457,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
-        if (w.solo || !w.drafting) {
+        // (a --spec-accept slot that does not draft next still shared its round: its time is not its window's)
+        if (w.solo || (!w.drafting && !(o.spec_accept && w.confident))) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);

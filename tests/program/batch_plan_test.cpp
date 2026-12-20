@@ -268,11 +268,85 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
         if (s != 1) return false;
     return true;
 }
+
+// --spec-accept: a slot's width from its own acceptance, the widths' set, the probes and the trim to a round's rows
+void accept_widths() {
+    using basalt::program::serve::SlotAccept;
+    using basalt::program::serve::accept_tokens;
+    using basalt::program::serve::accept_trim;
+    using basalt::program::serve::accept_width_below;
+    using basalt::program::serve::kAcceptProbeAfter;
+    using basalt::program::serve::kAcceptProbeRows;
+    using Rows = std::vector<int>;
+    check(std::fabs(accept_tokens(0.5, 3) - 1.75) < 1e-12 && accept_tokens(1.0, 16) == 16.0 && accept_tokens(0.3, 1) == 1.0,
+          "accept: a window of r rows commits 1 + p + ... + p^(r-1) tokens");
+    check(accept_width_below(16) == 8 && accept_width_below(12) == 8 && accept_width_below(3) == 2 && accept_width_below(2) == 1 &&
+              accept_width_below(1) == 1,
+          "accept: the width below is the largest power of two under it");
+    SlotAccept fresh;
+    fresh.plan(1, 12, 16);
+    check(fresh.planned && fresh.probe && fresh.rows == kAcceptProbeRows, "accept: a slot with no verified drafts probes");
+    SlotAccept one;
+    one.plan(1, 12, 1);
+    check(one.rows == 1 && !one.probe, "accept: no drafts with a one-row window");
+    // a probe that kept all three drafts: p = (3 + 2 x 0.75) / (3 + 2) = 0.9, eight rows among 12 slots
+    SlotAccept hi;
+    hi.observe(3, 3, 1);
+    hi.plan(2, 12, 16);
+    check(std::fabs(hi.rate() - 0.9) < 1e-12 && !hi.probe && hi.rows == 8, "accept: a kept probe widens the slot to 8 rows");
+    for (int r = 2; r <= 20; ++r) hi.observe(7, 7, r);
+    hi.plan(21, 12, 16);
+    check(hi.rate() > 0.99 && hi.rows == 16, "accept: drafts kept window after window take the whole window");
+    hi.plan(21, 2, 12);
+    check(hi.rows == 12, "accept: the widest width is the slot's own window");
+    // a probe that kept one draft of three: p = 0.625, one row among 12 slots, four among 2 (a slot's share of a round's
+    // base is larger with fewer slots)
+    SlotAccept lo;
+    lo.observe(3, 1, 1);
+    lo.plan(2, 12, 16);
+    check(std::fabs(lo.rate() - 0.625) < 1e-12 && lo.rows == 1, "accept: drafts that do not pay leave one row and no drafter");
+    lo.plan(2, 2, 16);
+    check(lo.rows == 4, "accept: the same slot among two slots drafts four");
+    lo.plan(1 + kAcceptProbeAfter - 1, 12, 16);
+    check(!lo.probe, "accept: no probe before kAcceptProbeAfter rounds without drafts");
+    lo.plan(1 + kAcceptProbeAfter, 12, 16);
+    check(lo.probe && lo.rows == kAcceptProbeRows, "accept: a slot that verified no drafts that long probes again");
+    // old counts fade a round at a time: a probe long after a miss reads almost only its own window
+    SlotAccept fade;
+    fade.observe(4, 0, 1);
+    fade.observe(4, 4, 101);
+    check(std::fabs(fade.rate() - 5.5 / 6.0) < 1e-4, "accept: counts fade between windows");
+    // every width any chance and slot count gives is one of 1, 2, 4, 8, 16: few compositions for the graphs
+    bool widths = true;
+    for (int n = 1; n <= 40 && widths; ++n)
+        for (int i = 0; i <= 100 && widths; ++i) {
+            SlotAccept a;
+            a.ok = 100.0 * i / 100.0;
+            a.miss = 100.0 - a.ok;
+            a.seen = 1;
+            a.plan(2, n, 16);
+            widths = a.rows == 1 || a.rows == 2 || a.rows == 4 || a.rows == 8 || a.rows == 16;
+        }
+    check(widths, "accept: widths are 1, 2, 4, 8 or 16 rows");
+    Rows t = {16, 16, 16, 16, 1};
+    accept_trim(t, 40);
+    check(t == Rows({8, 8, 8, 8, 1}), "accept: past the round's rows the widest step down a width, the later first");
+    t = {4, 1, 1};
+    accept_trim(t, 3);
+    check(t == Rows({1, 1, 1}), "accept: down to one row each");
+    t = {1, 1, 1};
+    accept_trim(t, 2);
+    check(t == Rows({1, 1, 1}), "accept: one row each stays when the slots outnumber the rows");
+    t = {8, 2, 1};
+    accept_trim(t, 64);
+    check(t == Rows({8, 2, 1}), "accept: widths within the round's rows stay");
+}
 }  // namespace
 
 int run_batch_plan_test() {
     prompt_windows();
     prompt_yield();
+    accept_widths();
     using basalt::program::serve::batch_groups;
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;

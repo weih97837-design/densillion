@@ -80,6 +80,15 @@ one row a slot without drafts, which is faster there, and those rounds skip the 
 slots run, a slot's drafter reads its context from its first drafted round on. A slot that drafts alone beside other
 slots drafts its path, not its tree: a batch window verifies a path.
 
+`--spec-accept` (experimental, off by default) sizes each slot's window by its own acceptance instead: the chance p that it
+keeps a draft after the one before (its drafts kept against the windows a rejected draft cut short, older windows fading),
+and a fixed cost of a round's base, its rows and a slot's drafter block. A slot takes 1, 2, 4, 8 or 16 rows, whichever
+gives the most expected tokens per row of its share of the round; a slot at one row does not draft. The widths change
+every 16 rounds, when the number of slots running changes, or after a probe window (a slot that verified no drafts for
+64 rounds verifies four rows once), so the batch windows' compositions repeat and replay from their graphs. Greedy
+or sampled, the tokens are the same as without it: each row draws at its own position's draw index and a draft is kept
+only when it is that draw.
+
 ## Drafter
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):

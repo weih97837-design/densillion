@@ -243,6 +243,10 @@ bool Runtime::batch_round() {
         if (s.full_draft_windows(slots)) return draft_cost_on();
         return s.measured_rounds() && s.routed_experts().first > 0;
     };
+    // --spec-accept: each slot's window from its own acceptance (batch_plan.hpp, SlotAccept)
+    const auto accept_on = [&](const basalt::model::ModelSession& s) {
+        return o.spec_accept && s.max_window() > 1 && !s.split_pipeline_capable();
+    };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
                                   std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots) {
         constexpr int kShortSpecCap = 16;
@@ -260,8 +264,26 @@ bool Runtime::batch_round() {
         // slot's widest window (1: every draft the drafter made competes; 2: only those its own length rule keeps). For
         // a round that fits one window; more rows keep the even split, which packs into whole windows.
         static const int by_prob = (int) basalt::core::exp_flag("draft_by_prob", 0);
-        if (by_prob > 0 && slot_session(slots_in[0]).full_draft_windows(total_act) && total_act > 1 &&
-            cap <= slot_session(slots_in[0]).batch_rows()) {
+        if (accept_on(slot_session(slots_in[0])) && total_act > 1) {
+            // each decoding slot its planned width, no wider than its drafts, the widest down to the round's rows; a slot
+            // reading its prompt takes its forced rows
+            const int most = std::max(1, slot_session(slots_in[0]).max_window());
+            std::vector<int> width;
+            for (const int b : slots_in) {
+                const BSlot& sl = bs[(size_t) b];
+                if (sl.pend.empty()) width.push_back(std::max(1, std::min(sl.acc.rows, sl.n_dr + 1)));
+            }
+            accept_trim(width, cap);
+            per_slot_cap = most;
+            for (int i = 0, d = 0; i < n_local; ++i) {
+                const int b = slots_in[(size_t) i];
+                const bool reading = !bs[(size_t) b].pend.empty();
+                wins[(size_t) i].confident = !reading;   // the window is its width's rows
+                slot_window_begin(b, wins[(size_t) i], reading ? most : width[(size_t) d++]);
+                rows[(size_t) i] = wins[(size_t) i].T;
+            }
+        } else if (by_prob > 0 && slot_session(slots_in[0]).full_draft_windows(total_act) && total_act > 1 &&
+                   cap <= slot_session(slots_in[0]).batch_rows()) {
             basalt::model::ModelSession& first = slot_session(slots_in[0]);
             const int most = std::max(1, first.max_window());
             std::vector<std::vector<double>> joint;   // the drafting slots', in slot order
@@ -625,6 +647,8 @@ bool Runtime::batch_round() {
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
+    const bool accept = n_act > 1 && accept_on(slot_session(act[0]));   // plan_windows took the slots' widths
+    if (accept) ++accept_round_;
     plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
@@ -774,15 +798,17 @@ bool Runtime::batch_round() {
         const int n_next = std::max(1, n_act - round_fin);
         const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
                                        slot_session(act[0]).max_window()) - 1;
+        if (accept) accept_plan(act, group, wins, n_next);
         for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
-            // batch_confident_shares leaves each
-            if (confident && wins[i].want > 0)
+            // batch_confident_shares leaves each; --spec-accept: the drafts of the slot's next width (none for one row)
+            if (accept) wins[i].want = wins[i].want > 0 ? bs[(size_t) act[i]].acc.rows - 1 : 0;
+            else if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
-            if (wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
+            if (!accept && wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));
@@ -790,7 +816,7 @@ bool Runtime::batch_round() {
                 dpos.push_back(sl.p);
                 // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
                 // window) the most a window takes
-                dn.push_back(full_windows && draft_cost_on() ? slot_session(act[i]).max_window() - 1 : wins[i].want);
+                dn.push_back(!accept && full_windows && draft_cost_on() ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
         // --exp draft_stats=1: each window's draft rows, per slot (slot:offered/accepted)

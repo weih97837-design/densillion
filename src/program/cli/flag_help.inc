@@ -138,6 +138,8 @@
 "                       of acceptance against a threshold adapted per request); 0 or 1 = no\n"
 "                       speculation (default: the pack's drafter decides, 8 with an MTP drafter\n"
 "                       and 6 with a DSpark or DFly2 one; 0 without a drafter)\n"
+"  --spec-accept        experimental: batch rounds size each slot's verify window (1, 2, 4, 8 or 16\n"
+"                       rows) by that slot's own recent acceptance; the output is unchanged\n"
 "  --drafter NAME       a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\n"
 "                       DFlash 2 block behind it, the default on one card or beside a peer when the pack has the section;\n"
 "                       not with a layer split), dflash2 (the plain block drafter, the default otherwise) or mtp\n"

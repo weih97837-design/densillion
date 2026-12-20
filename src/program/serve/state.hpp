@@ -497,6 +497,7 @@ public:
         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
+        SlotAccept acc;                ///< --spec-accept: its acceptance and the width of its windows (batch_plan.hpp)
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
@@ -562,10 +563,15 @@ public:
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
     int64_t dc_rounds_ = 0;
     DraftCost dcost{};       ///< a round's draft rows priced from the windows' calibrated cost model
+    int64_t accept_round_ = 0;   ///< --spec-accept: the multi-slot rounds so far (SlotAccept's clock)
+    int accept_slots_ = 0;       ///< and the slots its last plan was for
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
+    /// --spec-accept, after the accepts of a group (`group`: indexes into `act` and `wins`): its slots' acceptance, then
+    /// the widths of the slots' next windows among `n_next` running slots.
+    void accept_plan(const std::vector<int>& act, const std::vector<size_t>& group, const std::vector<SlotWin>& wins, int n_next);
     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
     /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.
     void slot_window_emit(int b, SlotWin& w);
