@@ -56,8 +56,8 @@ constexpr int kSink = 128, kLag = 208, kRing = 2304;
 constexpr int kBlock = 16, kCodebook = 1024, kWindow = 10;   // cells a block; the codebook; a window's bits
 constexpr int kKeyBits = 3, kValBits = 2;
 constexpr int kRecord = HD / 2 + 16;                         // the means, their scale and the patches
-constexpr int code_bytes(int b) { return HD * b / 8; }
-constexpr int block_bytes(int b) { return kBlock * code_bytes(b) + kBlock * 2 + kRecord; }
+__host__ __device__ constexpr int code_bytes(int b) { return HD * b / 8; }
+__host__ __device__ constexpr int block_bytes(int b) { return kBlock * code_bytes(b) + kBlock * 2 + kRecord; }
 constexpr int kKeyBlock = block_bytes(kKeyBits), kValBlock = block_bytes(kValBits);
 constexpr int kRaw = kKeyBlock + kValBlock;                  // one head's key block and value block
 constexpr int kStoreBlock = KV * kRaw;                       // a seal block: every head's key block, then every head's value block
