@@ -70,6 +70,7 @@ struct Shared {
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
+    int round_slots = 0;                                                 // the slots of the last batch round (round_begin)
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
@@ -106,6 +107,12 @@ public:
     /// and eight 5-8% below it). A lone slot keeps its own window.
     bool full_draft_windows(int slots) const override { return slots >= 2 && slots <= kFullWindowSlots; }
     static constexpr int kFullWindowSlots = 3;
+    /// A batch round's slots: a lone block drafts its tree for a lone slot's window only (draft_batch), as a window beside
+    /// other slots' verifies a path.
+    model::Result round_begin(int running) override {
+        sh_->round_slots = running;
+        return {};
+    }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
@@ -244,8 +251,8 @@ private:
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
-    // scratch's rows hold
-    model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    // scratch's rows hold; `tree` (a lone block): its best-first tree too, for a solo window (tree_window)
+    model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count, bool tree);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v);
 

@@ -131,6 +131,97 @@ inline int full_window_rows(int cap, int slots) {
     return even >= 2 && cap % n != 0 ? even + 1 : even;
 }
 
+/// --spec-accept: each slot's window in a batch round from its own recent acceptance. A slot's drafts are kept one after
+/// another with a chance p of its own (SlotAccept: the drafts it kept against the windows a rejected draft cut short,
+/// fading a round at a time), so a window of r rows commits E(r) = 1 + p + ... + p^(r-1) tokens. A round costs about
+/// kAcceptBaseRows rows (the weights read once, the launches) plus its rows, and a slot that drafts kAcceptDraftRows more
+/// (its drafter block): a slot takes the width of 1, 2, 4, 8 or 16 rows (or its widest window) with the most E(r) per row
+/// of its share, E(r) / (kAcceptBaseRows / slots + r + kAcceptDraftRows), one row and no drafter when no width pays. The
+/// costs are fixed, so the widths follow the drafts' outcomes alone. A slot's width changes only every kAcceptEpoch
+/// rounds, when the number of slots running changes, or after a probe, so a round's composition (its graph) repeats; a
+/// slot that verified no drafts for kAcceptProbeAfter rounds (or never) verifies one window of kAcceptProbeRows at its next
+/// plan. Which tokens come out does not depend on the widths: they only set how many drafts a window verifies.
+constexpr double kAcceptBaseRows = 16.0, kAcceptDraftRows = 3.0;
+constexpr double kAcceptFade = 0.9;                       // the counts' weight a round later
+constexpr double kAcceptPrior = 0.75, kAcceptPriorN = 2.0;   // a slot's chance before its drafts, worth this many drafts
+constexpr int kAcceptEpoch = 16, kAcceptProbeAfter = 64, kAcceptProbeRows = 4;
+
+/// The tokens a window of `rows` rows commits when each draft is kept with chance p once the one before it was.
+inline double accept_tokens(double p, int rows) {
+    double e = 0.0, t = 1.0;
+    for (int k = 0; k < rows; ++k, t *= p) e += t;
+    return e;
+}
+
+/// The width below `rows`: the largest power of two under it (1 for 2 rows or fewer).
+inline int accept_width_below(int rows) {
+    int w = 1;
+    while (w * 2 < rows) w *= 2;
+    return w;
+}
+
+/// A slot's acceptance and its planned width (--spec-accept). An admission's `BSlot{}` starts it over.
+struct SlotAccept {
+    double ok = 0.0, miss = 0.0;   ///< drafts kept, windows a rejected draft cut short (faded to the round `seen`)
+    int64_t seen = -1;             ///< the round of its last window that verified drafts (-1: none yet)
+    int rows = 1;                  ///< the width of its next windows
+    bool planned = false;          ///< `rows` was planned since the admission
+    bool probe = false;            ///< `rows` is a probe's: planned again after one window
+    /// A window that verified `drafts` of its drafts and kept the first `kept` of them, in round `round`.
+    void observe(int drafts, int kept, int64_t round) {
+        if (drafts < 1) return;
+        if (seen >= 0) {
+            const double f = std::pow(kAcceptFade, (double) std::max<int64_t>(0, round - seen));
+            ok *= f;
+            miss *= f;
+        }
+        kept = std::clamp(kept, 0, drafts);
+        ok += kept;
+        if (kept < drafts) miss += 1.0;
+        seen = round;
+    }
+    double rate() const { return (ok + kAcceptPriorN * kAcceptPrior) / (ok + miss + kAcceptPriorN); }
+    /// The width for round `round`'s next windows among `slots` running slots, at most `most` rows.
+    void plan(int64_t round, int slots, int most) {
+        planned = true;
+        probe = false;
+        rows = 1;
+        if (most < 2) return;
+        if (seen < 0 || round - seen >= kAcceptProbeAfter) {
+            probe = true;
+            rows = std::min(kAcceptProbeRows, most);
+            return;
+        }
+        const double p = rate(), share = kAcceptBaseRows / (double) std::max(1, slots);
+        double best = 1.0 / (share + 1.0);
+        for (int w = 2;; w *= 2) {
+            const int r = std::min(w, most);
+            const double v = accept_tokens(p, r) / (share + (double) r + kAcceptDraftRows);
+            if (v > best) {
+                best = v;
+                rows = r;
+            }
+            if (r == most) break;
+        }
+    }
+};
+
+/// The slots' widths down to `cap` rows in all: the widest steps down a width at a time (the later slot on a tie), down to
+/// one row each.
+inline void accept_trim(std::vector<int>& rows, int cap) {
+    int total = 0;
+    for (const int r : rows) total += r;
+    while (total > cap && !rows.empty()) {
+        size_t w = 0;
+        for (size_t i = 1; i < rows.size(); ++i)
+            if (rows[i] >= rows[w]) w = i;
+        if (rows[w] <= 1) break;
+        const int lo = accept_width_below(rows[w]);
+        total -= rows[w] - lo;
+        rows[w] = lo;
+    }
+}
+
 /// The row cap of one job of a split pipeline's continuation (`job_slots` of `total_slots` in flight). A full draft model
 /// gives its job the whole batch: its windows are split over the job's own slots (pipeline_share_slots), not over the
 /// round's. Other models share the batch's rows over the round's slots.

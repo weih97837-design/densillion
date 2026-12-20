@@ -15,13 +15,16 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         ss[(size_t) i] = dynamic_cast<Session*>(peers[i]);
         if (!ss[(size_t) i] || &ss[(size_t) i]->m_ != &m_) return {model::Status::Error, "museglimmer: a draft batch of sessions of another model"};
     }
-    return draft_blocks(ss.data(), anchors, pos, n, count);
+    // a lone block walks its tree only when its slot ran alone (its next window is a solo one, which verifies a tree; a
+    // batch window beside other slots verifies the path)
+    return draft_blocks(ss.data(), anchors, pos, n, count, count == 1 && sh_->round_slots <= 1);
 }
 
 // Session i's block after anchors[i], the token at pos[i]; no block (and no drafts) when n[i] < 1, its rings lack the row
-// before pos[i] or the context has no room for a block. Every block offers its B - 1 drafts, capped by the window and the
-// context (the policy picks the window from their chances).
-model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
+// before pos[i] or the context has no room for a block. A tree's block offers its B - 1 drafts, capped by the window and
+// the context; a path's block at most what its session asked (the policy picks the window from their chances).
+model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count, bool tree) {
+    tree = tree && count == 1;
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
@@ -65,17 +68,18 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
             seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
         }
-        // the drafts each block offers: a lone block every one the window and the context take (its tree walks all B - 1
-        // rows); a block of a batch round's pass at most what its session asked (its share of the next round's rows: the
-        // selector's walk picks draft j from the rows before it, so the first ones are those of the whole block)
+        // the drafts each block offers: a tree's block every one the window and the context take (its tree walks all B - 1
+        // rows); a path's block at most what its session asked (its share of the next round's rows: the selector's walk
+        // picks draft j from the rows before it, so the first ones are those of the whole block)
         int kd[kernels::kWindowSegsMax], h0[kernels::kWindowSegsMax + 1] = {};
         for (int k = 0; k < S; ++k) {
             const int i = act[a0 + (size_t) k];
             kd[k] = (int) std::min<int64_t>({(int64_t) B - 1, (int64_t) ss[i]->max_window() - 1, m_.context() - pos[i] - 1});
-            if (count > 1) kd[k] = std::min(kd[k], n[i]);
-            h0[k + 1] = h0[k] + (count == 1 ? B - 1 : kd[k]);
+            if (!tree) kd[k] = std::min(kd[k], n[i]);
+            h0[k + 1] = h0[k] + (tree ? B - 1 : kd[k]);
         }
-        // the head and the selector over the drafts' rows only: a lone block's rows 1 .. B - 1 in place, a pass's gathered
+        // the head and the selector over the drafts' rows only: a lone block's in place (a tree's rows 1 .. B - 1), a pass's
+        // gathered
         const int Rh = h0[S];
         {
             bk::PdlScope pdl(true, true);
@@ -114,7 +118,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             Session& x = *ss[act[a0 + (size_t) k]];
             DraftState& ds = *x.ds_;
             const int64_t row = h0[k];   // the block's first draft row among the head's rows
-            if (count == 1) {
+            if (tree) {
                 // spec::dflash2::draft_path's two steps (the path's walk over the selector's dots of every candidate pair,
                 // all computed first), the candidates' best-first tree for a solo window (tree_window) walked beside the
                 // path on the tree's stream (a batch window takes the path)
@@ -139,7 +143,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             ds.pending = kd[k];
-            if (count == 1) ds.tree_ready = true;
+            if (tree) ds.tree_ready = true;
         }
     }
     cudaEventRecord(sh.draft_done, s);

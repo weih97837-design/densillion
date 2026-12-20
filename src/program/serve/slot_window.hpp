@@ -37,7 +37,7 @@ struct SlotWin {
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
     bool emitted = false;    // the window's tokens are written (slot_window_emit)
-    bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
+    bool confident = false;   // a batch round's window of its limit's rows: batch_confident_shares' or --spec-accept's width
     bool ranked = false;      // --exp draft_by_prob: the window is its limit's rows (not its drafter's length rule's)
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
