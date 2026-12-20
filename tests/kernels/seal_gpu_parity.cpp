@@ -1,8 +1,8 @@
-// tests/models/qwen4exp/kernels/seal_gpu_parity.cpp
+// tests/kernels/seal_gpu_parity.cpp
 //
 // Standalone GPU parity test for the SEAL block codec.
 //
-//   * reference : basalt/models/qwen4exp/kernels/seal_codec.hpp  (scalar codec)
+//   * reference : basalt/kernels/seal_codec.hpp  (scalar codec)
 //   * under test: basalt::kernels::seal_encode_blocks / seal_decode_blocks
 //
 // For b = 2, 3, 4 the test builds 64 blocks of synthetic rows (per-block common
@@ -23,8 +23,8 @@
 #include <cstring>
 #include <vector>
 
-#include "basalt/models/qwen4exp/kernels/seal_codec.hpp"
-#include "basalt/models/qwen4exp/kernels/seal.hpp"
+#include "basalt/kernels/seal_codec.hpp"
+#include "basalt/kernels/seal.hpp"
 
 namespace {
 

@@ -1,5 +1,5 @@
-// tests/models/qwen4exp/kernels/seal_codec_test.cpp
-#include "basalt/models/qwen4exp/kernels/seal_codec.hpp"
+// tests/kernels/seal_codec_test.cpp
+#include "basalt/kernels/seal_codec.hpp"
 
 #include <algorithm>
 #include <cmath>
