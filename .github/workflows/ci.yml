@@ -147,7 +147,7 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+          cuda-version: ${{ env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -217,7 +217,7 @@ jobs:
   build-single-model:
     needs: changes
     # this fork builds qwen4exp only, which build-test covers (off, not removed, so upstream merges stay clean)
-    if: false
+    if: github.repository == 'jesdga95/basalt'
     strategy:
       fail-fast: false
       matrix:

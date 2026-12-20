@@ -51,7 +51,7 @@ jobs:
       # the same toolchain and cache keys as ci.yml, so a release build starts from main's compiler cache
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+          cuda-version: ${{ env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -83,7 +83,7 @@ jobs:
       # the toolkit this archive was built with, for release.json
       - name: Toolkit sidecar
         env:
-          CUDA: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+          CUDA: ${{ env.CUDA_VERSION }}
         run: |
           mkdir meta
           printf '{"cuda_version": "%s"}\n' "$CUDA" > "meta/${{ matrix.platform }}.json"
