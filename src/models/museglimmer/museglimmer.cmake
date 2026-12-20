@@ -60,6 +60,11 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_kv_nvfp4_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_kv_nvfp4_parity COMMAND museglimmer_kv_nvfp4_parity)
   set_tests_properties(museglimmer_kv_nvfp4_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the decode attention's rows of a segment sharing their key tiles: the bits of every row reading its own, every format
+  add_executable(museglimmer_attn_rowshare_parity tests/models/museglimmer/attn_rowshare_parity.cu)
+  target_link_libraries(museglimmer_attn_rowshare_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_attn_rowshare_parity COMMAND museglimmer_attn_rowshare_parity)
+  set_tests_properties(museglimmer_attn_rowshare_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # a prototype of the decode attention over trellis-coded keys and values against attn_decode's caches: as a test, its
   # check against the decoded values alone; run without --check it prints the timings (GPU, synthetic)
   add_executable(museglimmer_kv_quark_bench tests/models/museglimmer/kv_quark_bench.cu)

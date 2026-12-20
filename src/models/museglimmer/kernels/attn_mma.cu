@@ -3,10 +3,11 @@
 // stored. The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values
 // through ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT).
 //
-// A block takes one chunk of one row's keys for the query heads of one key/value head: one group of 16 rows, the heads
-// first (the rest padding), its result the chunk's unnormalized output with its max and sum. Keys stream in tiles of 16
-// on a fixed grid of positions, the cache rows of the next tile loading while the current one is computed. The softmax
-// is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
+// A block takes one chunk of the keys of a row group (attn_split.cuh row_group: up to kDecRows rows of one segment, a warp
+// a row) for the query heads of one key/value head: per row one group of 16 MMA rows, the heads first (the rest padding),
+// its result the chunk's unnormalized output with its max and sum. Keys stream in tiles of 16 on a fixed grid of
+// positions, each tile staged once for the group's rows, the cache rows of the next tile loading while the current one
+// is computed. The softmax is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -131,12 +132,15 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const int tid = threadIdx.x, lane = tid & 31, rg = tid >> 5;
     const int g = lane >> 2, t = lane & 3;
     const int W = sh.window;
-    // RG rows of one segment a block (a warp a row), chunk ch of each: the tiles of their keys' union [kmin, kmax] staged
-    // once, each warp computing its own row's tiles as a block of one row would
-    const int r0 = (blockIdx.y / sh.n_kv) * RG;
+    // a row group of up to RG rows of one segment a block (a warp a row), chunk ch of each: the tiles of their keys' union
+    // [kmin, kmax] staged once, each warp computing its own row's tiles as a block of one row would (the union's keys
+    // outside its row's are masked out of its scores). A format whose tiles differ by row (a sealed range ending at a
+    // row's own position) gathers those ends in this loop as well.
+    const RowGroup grp = row_group(a.kv.at, rows, RG, (int) (blockIdx.y / sh.n_kv));
+    const int r0 = grp.r0;
     const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
-    for (int j = 0; j < RG && r0 + j < rows; ++j) {
+    for (int j = 0; j < RG && j < grp.n; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
         if (ch >= sp.chunks) continue;
         const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
@@ -144,10 +148,10 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         if (j == rg) wlo = lo, whi = hi;
     }
     if (kmax < 0) return;
-    const int r = r0 + rg < rows ? r0 + rg : r0;
-    const bool wact = r0 + rg < rows && whi >= 0;   // this warp's row has this chunk
+    const int r = rg < grp.n ? r0 + rg : r0;
+    const bool wact = rg < grp.n && whi >= 0;   // this warp's row has this chunk
     const int wt0 = wlo / kKeys, wt1 = whi / kKeys;   // and these tiles of it
-    const SegKv cache = a.kv.c[a.kv.at.n > 0 ? bk::seg_of(a.kv.at, r) : 0];
+    const SegKv cache = a.kv.c[grp.seg];
     // this thread's rows g and g + 8 of the group: (query head, row) and their keys [rlo, rhi]; a padding row reads a
     // real one and is not stored
     int rlo[2], rhi[2], rrow[2], rhead[2];
@@ -447,9 +451,11 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
-    const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
-    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
+    // the rows of each segment share their tiles, kDecRows a block (row_group), wherever a segment holds more than one;
+    // a tree's rows each read their own keys (a row reads the window's keys from its own ancestors' cells, so the rows'
+    // tiles differ), and so does every row under per_row
+    const int rg = !d.tree && !d.per_row && seg_rows_max(d.kv.at, rows) > 1 ? kDecRows : 1;
+    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) (row_groups(d.kv.at, rows, rg) * d.sh.n_kv));
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);
     check("attn_chunks");

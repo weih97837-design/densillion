@@ -138,8 +138,8 @@ void attn_prep(const Prep& p, int rows, void* stream);
 
 /// Attention of each row over its conversation's cells: a window layer's positions (pos - window, pos], a global
 /// layer's [0, pos]; scores q . k (the scale is in q), softmax in fp32; the output times sigmoid(gate). The keys are
-/// split in chunks by the row's own key count (so a row's bits do not depend on the other rows), each chunk a block, the
-/// chunks merged by a second kernel. `max_keys` bounds every row's key count (the launch's grid; a captured window passes
+/// split in chunks by the row's own key count (so a row's bits do not depend on the other rows), each chunk a block (the
+/// same chunk of a few rows of one segment, their key tiles read once), the chunks merged by a second kernel. `max_keys` bounds every row's key count (the launch's grid; a captured window passes
 /// a bound that holds for every replay).
 struct Attn {
     const float* q = nullptr;            ///< [rows][n_head][hd], prepared
@@ -153,6 +153,9 @@ struct Attn {
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
+    /// The rows of a segment share each key tile's reads; true (a parity test's reference, a benchmark's A/B): every row
+    /// reads its own keys. The bits are the same either way.
+    bool per_row = false;
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
