@@ -74,7 +74,7 @@ size_t Session::cells_bytes(int64_t positions) const {
     size_t n = 0;
     for (int l = 0; l < g_.n_layers; ++l)
         if (!g_.swa[(size_t) l]) n += 2 * (size_t) positions * cell_bytes();
-    return n;
+    return n + (qs_.on ? (size_t) positions : 0);   // (a simulated conversation's byte a cell, quark_sim_save)
 }
 
 // A global layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
@@ -108,6 +108,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
             return {model::Status::Error, "museglimmer: reading a cache back failed"};
         kv.push_back(std::move(k));
     }
+    quark_sim_save(kv, positions);
     return {};
 }
 
@@ -137,6 +138,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }
+    quark_sim_restored(kv, positions);
     return {};
 }
 

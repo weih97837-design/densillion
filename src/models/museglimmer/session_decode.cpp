@@ -9,14 +9,17 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
-    if (model::Result t; tree_window(r, t)) return t;
     std::string err;
+    if (!quark_sim(r.pos, stream_, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (model::Result t; tree_window(r, t)) return t;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
         const int n = std::min(kRows, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
+        // (a window of more rows than a verify window holds no drafts: its earlier rows are committed)
+        if (t0 > 0 && !quark_sim(r.pos + t0, stream_, err)) return {model::Status::Error, "museglimmer: " + err};
         if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "museglimmer: " + err};
         draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
@@ -135,7 +138,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = b.message;
         return false;
     }
-    return true;
+    return quark_sim(r.pos, stream_, err);   // on this session's stream, which the leader syncs before the window
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {

@@ -223,6 +223,7 @@ bool Session::init(std::string& err) {
         m_.shared() = sh_;
     }
     x_ = sh_.get();
+    if (!quark_sim_init(err)) return false;   // (a test build's switch; off: nothing)
     return !m_.cut().split() || split_init(err);
 }
 
