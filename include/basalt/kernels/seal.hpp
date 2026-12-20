@@ -17,4 +17,11 @@ void seal_set_encoder(int tries, bool patches);
 void seal_decode_blocks(const uint8_t* in, int n_blocks, int b, const float* cb, const int8_t* signs, float* out,
                         void* stream);
 
+// The encoder and the decoder at a head dimension of 128 (the seal128 codec): rows of 128 floats, blocks of
+// seal128::block_bytes(b).
+void seal128_encode_blocks(const float* x, int n_blocks, int b, const float* cb, const int8_t* signs, uint8_t* out,
+                           void* stream, const int32_t* gates = nullptr, int blocks_per_gate = 1, bool unbiased = false);
+void seal128_decode_blocks(const uint8_t* in, int n_blocks, int b, const float* cb, const int8_t* signs, float* out,
+                           void* stream);
+
 }  // namespace basalt::kernels
