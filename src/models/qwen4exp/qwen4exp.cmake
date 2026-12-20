@@ -35,7 +35,6 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/kv_k8v5.cu
   src/models/qwen4exp/kernels/kv_stream.cu
   src/models/qwen4exp/kernels/kv_q4.cu
-  src/models/qwen4exp/kernels/seal.cu
   src/models/qwen4exp/kernels/kv_seal.cu
   src/models/qwen4exp/kernels/fused_gr.cu
   src/models/qwen4exp/kernels/cvec.cu

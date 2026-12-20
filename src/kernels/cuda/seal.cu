@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/seal.cu
+// src/kernels/cuda/seal.cu
 //
 // Device implementation of the SEAL block codec.  The output of
 // seal_encode_blocks() is byte identical to
@@ -9,8 +9,8 @@
 //
 // and seal_decode_blocks() is the inverse (decode_block + seal::unrotate).
 
-#include "basalt/models/qwen4exp/kernels/seal.hpp"
-#include "basalt/models/qwen4exp/kernels/seal_codec.hpp"
+#include "basalt/kernels/seal.hpp"
+#include "basalt/kernels/seal_codec.hpp"
 
 #include <cuda_runtime.h>
 

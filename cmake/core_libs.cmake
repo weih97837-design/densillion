@@ -130,6 +130,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
+                        src/kernels/cuda/seal.cu
                         src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
@@ -269,7 +270,7 @@ if(BUILD_TESTING)
   target_link_libraries(layout_check_test PRIVATE model_qwen4exp_engine core)
   basalt_cpu_test(NAME layout_check_test COMMAND layout_check_test)
   # the QuarkKV block codec, host reference (header only)
-  add_executable(seal_codec_test tests/models/qwen4exp/kernels/seal_codec_test.cpp)
+  add_executable(seal_codec_test tests/kernels/seal_codec_test.cpp)
   target_include_directories(seal_codec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME seal_codec_test COMMAND seal_codec_test)
   # the top-k experiment's weights (header only): the model's own picks keep theirs, the extra ones come in at lambda

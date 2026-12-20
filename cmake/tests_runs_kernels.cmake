@@ -775,9 +775,9 @@ target_include_directories(kv_k8v5_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_k8v5_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_k8v5_parity COMMAND kv_k8v5_parity)
 # the QuarkKV encoder and decoder vs the host codec, byte for byte (GPU, synthetic, no model).
-add_executable(seal_gpu_parity tests/models/qwen4exp/kernels/seal_gpu_parity.cpp)
+add_executable(seal_gpu_parity tests/kernels/seal_gpu_parity.cpp)
 target_include_directories(seal_gpu_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(seal_gpu_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+target_link_libraries(seal_gpu_parity PRIVATE kernels ${_gpu_runtime_target})
 target_compile_options(seal_gpu_parity PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-ffp-contract=off>)
 basalt_gpu_test(NAME seal_gpu_parity COMMAND seal_gpu_parity)
 # Q4_0 block quantization used by K8V4 V versus a host reference (GPU, synthetic, no model).
