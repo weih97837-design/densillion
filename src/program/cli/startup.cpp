@@ -175,7 +175,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving loads every
     // kernel up front.  A model that reads no prompt beside the windows still has several threads on the card (a slot's
     // thread recaptures its windows while another launches a kernel for the first time), and that synchronize ends the
-    // capture invalidated (REPORT_C2B_7: cuCtxSynchronize -> STREAM_CAPTURE_UNSUPPORTED on qwen4exp, 8 slots).  An
+    // capture invalidated (REPORT_C2B_7: cuCtxSynchronize -> STREAM_CAPTURE_UNSUPPORTED with 8 slots).  An
     // explicit CUDA_MODULE_LOADING wins.
     if (o.serve && o.batch >= 2 && !module_loading_set)
         basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
