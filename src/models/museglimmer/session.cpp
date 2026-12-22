@@ -57,7 +57,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions) {
     const Geometry& g = pack.geo;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -70,7 +70,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
         lay_shared(s, g, window_rows(sessions), sessions > 1, count);
         if (sessions > 1) lay_shared(s, g, kRows, false, count);   // the side scratch
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, PromptPath::stage_cells(kv, context)));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;

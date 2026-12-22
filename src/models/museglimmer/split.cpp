@@ -63,14 +63,14 @@ constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what
 // weights are not on the card: the tower is staged in RAM), the head's scratch and the side scratch beyond a later
 // card's, every session's own buffers and fixed region, and the image encoder's room beyond the prompt path's buffers it
 // borrows.
-uint64_t main_fixed_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool vision, bool draft) {
+uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision, bool draft) {
     const Geometry& g = pack.geo;
     uint64_t n = 0;
     for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
         if (const TensorRef* r = pack.find(t)) n += r->bytes;
     if (draft) n += drafter_card_bytes(pack);
     n += (uint64_t) g.n_embd * 4;   // the final norm's factors
-    const uint64_t all = attach_bytes(pack, context, kv, sessions), later = later_card_bytes(g, sessions);
+    const uint64_t all = attach_bytes(pack, 0, kv, sessions), later = later_card_bytes(g, sessions);
     n += all > later ? all - later : 0;
     n += (uint64_t) std::max(sessions, 1) * (kSessionOwn + pool_fixed_bytes(g, draft));
     return n + vision_room(pack, vision);
@@ -90,7 +90,7 @@ uint64_t main_reserve(const model::LoadRequest& req) {
 
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
     const int n = std::max(flags_.sessions, 1);
-    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, split_want_, kv_, n, flags_.vision, flags_.draft && pack_.geo.draft.layers > 0),
+    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, kv_, n, flags_.vision, flags_.draft && pack_.geo.draft.layers > 0),
                          card_fixed_bytes(pack_.geo, split_want_, n), main_reserve(flags_));
 }
 
@@ -137,10 +137,10 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
         // on one device (--diag-gpu-same) every card's part comes out of the same free memory
         uint64_t taken = 0;
         for (int k = 0; k < c; ++k)
-            if (device_of(k) == device_of(c)) taken += floor_shapes_[(size_t) k].plan.conv(want) + (k == 0 ? shared_bytes(g, want, kv_, n_sess) : later_card_bytes(g, n_sess));
+            if (device_of(k) == device_of(c)) taken += floor_shapes_[(size_t) k].plan.conv(want) + (k == 0 ? shared_bytes(g, 0, kv_, n_sess) : later_card_bytes(g, n_sess));
         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), gran, cut_.begin(c), cut_.end(c), c == 0);
         shape.label = "CUDA" + std::to_string(device_of(c));
-        const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess) + kSessionOwn : later_card_bytes(g, n_sess) + kCardSlack;
+        const uint64_t own = c == 0 ? shared_bytes(g, 0, kv_, n_sess) + kSessionOwn : later_card_bytes(g, n_sess) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
         if (need > free_b) {
             const std::string& label = flags_.gpus.cards[(size_t) c].label;
@@ -171,7 +171,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     model::GpuCards cards = ask.req.gpus;
     for (size_t i = 0; i < cards.cards.size() && i < ask.cards.size(); ++i) cards.cards[i].free = ask.cards[i].free;
     const uint64_t reserve = main_reserve(ask.req);
-    const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, want, kv, n, ask.req.vision, ask.req.draft && g.draft.layers > 0),
+    const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, kv, n, ask.req.vision, ask.req.draft && g.draft.layers > 0),
                                                 card_fixed_bytes(g, want, n), reserve);
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
@@ -191,7 +191,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = (i == 0 ? reserve + vision_room(pack, ask.req.vision) : 0) + kSplitMargin;
-        const uint64_t ws = i == 0 ? shared_bytes(g, want, kv, n) : later_card_bytes(g, n);
+        const uint64_t ws = i == 0 ? shared_bytes(g, 0, kv, n) : later_card_bytes(g, n);
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
     }

@@ -35,10 +35,19 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g) {
+int64_t PromptPath::stage_cells(KvType kv, int64_t context) {
+    // Bound the shared workspace independently of the model's maximum context.
+    constexpr int64_t kMaxStageCells = 128 * 1024;
+    return kv == KvType::F16 || kv == KvType::Quark ? 0 : std::min(context, kMaxStageCells);
+}
+
+void PromptPath::layout(Carve& c, const Geometry& g, int64_t stage_cells) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     io_ = c.take<int32_t>(2 * C);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
+    // Attention can borrow the projection output planes until their next write.
+    const size_t plane = std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
+    stage_bytes_ = plane * sizeof(float);
+    x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
@@ -48,10 +57,10 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
     if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
 }
 
-uint64_t PromptPath::bytes(const Geometry& g) {
+uint64_t PromptPath::bytes(const Geometry& g, int64_t stage_cells) {
     PromptPath p;
     Carve c;
-    p.layout(c, g);
+    p.layout(c, g, stage_cells);
     return c.at;
 }
 
@@ -122,8 +131,9 @@ void PromptPath::park() {
 
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
+    const int64_t cells = m_->cut().split() ? 0 : stage_cells(m_->kv_type(), m_->context());
     Carve c;
-    layout(c, m_->geo());
+    layout(c, m_->geo(), cells);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -131,7 +141,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo());
+    layout(c, m_->geo(), cells);
     cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
@@ -219,6 +229,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
+        if (s.window == 0 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
+            a.stage_k = tmp_;
+            a.stage_v = mlp_;
+            a.stage_bytes = stage_bytes_;
+        }
         attn_prompt(a, rows, st);
         fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
         fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
