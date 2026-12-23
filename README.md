@@ -1,6 +1,10 @@
 <h1 align="center"><img src="assets/densillion-logo.png" alt="Densillion" width="520"></h1>
 
-<p align="center">An inference engine made for <b>Qwen4-35B-A3B</b> on <b>NVIDIA Blackwell</b> GPUs, built around the <b>QuarkKV</b> compressed KV cache.</p>
+<p align="center"><b>Densillion v0.10.0 — Native QuarkKV inference for NVIDIA Blackwell</b></p>
+
+## v0.10.0 development status
+
+This branch prepares the v0.10.0 release. QuarkKV is the native Qwen4 KV backend: use `--kv quark` or omit the flag; JSON configuration uses `"kv": "quark"`. The existing RAM-backed compressed-block cache and batch decode are distinct from legacy `--kv-resident` streaming, which remains unsupported for QuarkKV. Release validation is pending. All benchmark results below retain their original measured versions.
 
 > [!IMPORTANT]
 > **Densillion is for Windows with Qwen4 only, on one GPU.** It supports Windows x64, the Qwen4-35B-A3B model and an NVIDIA
