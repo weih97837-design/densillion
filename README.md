@@ -1,236 +1,88 @@
 <h1 align="center"><img src="assets/densillion-logo.png" alt="Densillion" width="520"></h1>
 
-<p align="center">An inference engine made for <b>Qwen4-35B-A3B</b> on <b>NVIDIA Blackwell</b> GPUs, built around the <b>QuarkKV</b> compressed KV cache.</p>
+Densillion runs **Muse Glimmer 1.5 30B** and **Qwen4-35B-A3B** locally on Windows x64 with an NVIDIA Blackwell GPU.
+The server includes browser chat and monitoring, plus OpenAI- and Anthropic-compatible APIs.
 
-> [!IMPORTANT]
-> **Densillion is for Windows with Qwen4 only, on one GPU.** It supports Windows x64, the Qwen4-35B-A3B model and an NVIDIA
-> Blackwell GPU. Multiple GPUs are not supported. It runs no other model, and there is no Linux or macOS version. The source tree still holds code, and `docs/` still
-> holds pages, for other models and platforms from the project it was forked from: none of that is in the releases,
-> tested or supported here. Use the [manual](manual/running.md) instead. The code keeps the upstream project's name,
-> `basalt` (namespaces, `include/basalt`), and its history, so that fixes from upstream can still be merged.
+**[Download v0.10.0 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v0.10.0/densillion-v0.10.0-windows-x64.zip)** ·
+[Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v0.10.0)
 
-Densillion runs Qwen4-35B-A3B on one NVIDIA Blackwell GPU (compute capability 12.0, such as the RTX 5090) under Windows x64.
-The experts that do not fit in VRAM stay in system RAM, and so do QuarkKV's compressed KV blocks. The server speaks the
-OpenAI and Anthropic APIs and has a web page that shows requests, slots, hardware and logs.
+## Supported models in v0.10.0
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/quarkkv-logo-dark.png">
-    <img src="assets/quarkkv-logo.png" alt="QuarkKV" width="380">
-  </picture>
-</p>
+| Model | Model package | GPU and system memory | Default KV cache |
+| --- | --- | --- | --- |
+| **Muse Glimmer 1.5 30B** | [NVFP4 Basalt pack](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) | The dense model needs enough VRAM for its weights and runtime memory. | FP16. Add `--kv quark` for native QuarkKV. |
+| **Qwen4-35B-A3B** | [NVFP4 Basalt pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) | Routed experts that exceed GPU capacity can use system RAM. The model also needs SSD space for the pack. | QuarkKV. Compressed blocks use pinned system RAM when available. |
 
-## QuarkKV against an NVFP4 KV cache (measured with v0.8.3)
+## Install on Windows
 
-Both columns are formats of the **KV cache**; the model weights are NVFP4 either way. Measured on an RTX 5090 with
-40,000-token documents, one English and one Chinese, with v0.8.3; what changed since is below the table.
-
-| | NVFP4 KV | QuarkKV |
-|---|---:|---:|
-| Bits per stored value, scales included | 4.5 | keys 3.3, values 2.3 |
-| VRAM per token of context | 6.4 KB | **4.5 KB** (30% less) |
-| Prompt reading | 19,300 tokens/s | **20,000 tokens/s** (4% faster) |
-| Decoding | **about 5% faster** | |
-| Same next token as the reference, continuing the text (English / Chinese) | 94.6% / 90.4% | **95.3% / 91.4%** |
-| The same, on passages repeated from far back (English / Chinese) | 99.6% / 99.6% | 99.7% / 99.5% |
-| KL divergence from the reference, continuing the text (English / Chinese) | 0.024 / 0.037 | **0.019 / 0.032** |
-| The same, on passages repeated from far back (English / Chinese) | **0.0034 / 0.0078** | 0.0035 / 0.0097 |
-
-The reference is the engine on QuarkKV's own path with nothing compressed, every key and value in FP16. A lower KL
-divergence is closer to it. About 4,000 positions are scored in each case. QuarkKV is closer on continuing the text; on
-repeated passages NVFP4 is as close or closer, within what these measurements can tell apart. QuarkKV's main gain is
-the memory. The NVFP4 column also carries
-whatever differs between its kernels and the reference's. A release offers QuarkKV only; the NVFP4 column and the
-reference were measured with a test build.
-
-Since then:
-
-- **v0.8.4**: the indexer's keys are FP8, so the KV and its keys take about 4.2 KB a token. Quality on the same
-  documents is within noise of v0.8.3.
-- **v0.8.5**: the compressed blocks are in system RAM by default (below). VRAM keeps about 1.2 KB a token (the
-  indexer's keys and the position tables) and a cache of the most used blocks. The output is the same.
-
-### Finding facts in documents of up to about 980K tokens
-
-A retrieval test against FP16 and NVFP4 KV caches, on an RTX 5090 with the v0.8.4 engine (a test build, since a
-release offers QuarkKV only), one slot with 1,048,576 tokens of context. Each document is a Chinese work log with the
-facts hidden among thousands of records of the same form. It asks 31 questions: direct lookups, values changed or
-reverted later, three-step lookups, lists, 32-character strings to copy, and facts that are not in the document. There
-are three documents per length, so 93 questions.
-
-| Correct answers, of 93 | FP16 KV | NVFP4 KV | QuarkKV |
-|---|---:|---:|---:|
-| 120K tokens | 90 | 89 | 90 |
-| 250K tokens | 87 | 88 | 87 |
-| 500K tokens | 89 | 89 | 88 |
-| 980K tokens | 75 | 77 | 73 |
-| Peak VRAM of the run | 31.0 GiB | 29.3 GiB | **26.7 GiB** |
-| Prompt reading at 980K | **58.7 s** | 70.2 s | 67.2 s |
-
-The differences between the three are too small for this test to tell apart. All three lose answers at 980K, FP16
-included, mostly on the three-step lookups and on the facts that are not there, where the model often makes up a code
-instead of saying it found none. With FP16, only about half of the experts that the other two runs hold in VRAM still
-fit there. These runs had the model's thinking off.
-
-### Reasoning over long documents
-
-Does reasoning get worse as the document grows? Measured with v0.8.5-r3 on QuarkKV, thinking on. Each question needs
-several steps: adding up stock movements, ordering events dated against each other, applying a rule with an exception
-and an amendment, following a value through a chain of changes. The same questions and clues are put into documents of
-three lengths, so only the filler differs. There are 50 questions per length, ten per document, asked one after another
-in one conversation.
-
-| | 8K tokens | 250K tokens | 980K tokens |
-|---|---:|---:|---:|
-| Correct answers, of 50 | 48 | 50 | 48 |
-
-No loss shows at this level of difficulty. The questions are close to the ceiling already at 8K, so this says nothing
-about harder reasoning.
-
-### Eight long conversations at once
-
-Eight conversations of about 250K tokens each, decoding together, with v0.8.5-r3 on an RTX 5090. The prompts are read
-first, so the speeds below are of decoding alone, the median of three rounds:
-
-| QuarkKV's blocks | Decode, all eight | The KV's VRAM ceiling |
-|---|---:|---:|
-| In VRAM (`--no-kv-ram`) | **963 tokens/s** | 9.0 GiB |
-| In system RAM, 1,024-block cache (the default) | 848 tokens/s (12% slower) | **2.9 GiB** |
-| In system RAM, 4,096-block cache (`--kv-ram-cache 4096`) | 876 tokens/s (9% slower) | 5.4 GiB |
-
-With the default cache, 75% of the blocks the model asked for were already in VRAM, from 59% to 84% by layer. In this
-test the model rewrites its document in order, so it keeps reaching blocks it has not used lately, which is hard on a
-cache.
-
-## What it does
-
-- **QuarkKV compressed KV cache.** Keys are stored at 3 bits a value and values at 2, about 4.5 KB a token against 6.4 KB
-  for NVFP4: about 30% less memory for the same context. In our tests it found eight labels hidden across a prompt of
-  500,000 tokens, and answered a set of 20 questions as v0.8.1 did.
-- **QuarkKV in system RAM.** The compressed blocks are kept in pinned system RAM and read over PCIe, with a cache of
-  each conversation's most used blocks in VRAM. On an RTX 5090 with eight 256K-token slots, the KV's VRAM ceiling went
-  from 9.0 GiB to 2.9 GiB, with the same output. It cost 1% to 5% of speed in conversations of up to 180K tokens, and
-  12% with eight of about 250K each (above). `--no-kv-ram` keeps the blocks in VRAM.
-- **Batch decode on a compressed KV.** Up to eight requests decode together in shared batch windows. Each request gets
-  the same tokens it would get alone.
-- **Prompt reads that leave decoding running.** A new long prompt is read in chunks (2,048 tokens by default), and
-  the requests already decoding run between the chunks, so they pause for one chunk at most instead of the whole
-  prompt.
-- **A conversation cache on three tiers.** A conversation stays in VRAM while it runs, moves to RAM when the GPU needs
-  room, and goes to the SSD when the server stops. After a restart, the next turn of a 30K-token conversation is read
-  back from the SSD in well under 100 ms instead of being read again.
-- **Coming back to a conversation.** Switching back to an earlier conversation reuses its cache, even after other
-  conversations ran in between.
-
-## Speed
-
-Measured on an RTX 5090 with QuarkKV in system RAM (v0.8.5's default), 40K tokens of context:
-
-| | |
-|---|---:|
-| Prompt reading | about 21,000 tokens/s |
-| Decode, one request | about 410 tokens/s |
-
-With the blocks in VRAM (`--no-kv-ram`) decoding is 3% to 5% faster; with long conversations the difference is larger
-([eight of about 250K tokens](#eight-long-conversations-at-once)).
-
-## Requirements
-
-- Windows 10 1903 or later, x64.
-- An NVIDIA Blackwell GPU (compute capability 12.0) and a driver for CUDA 13.
-- Python 3.12 or later.
-- Enough system RAM for the experts that do not fit in VRAM, and for QuarkKV's blocks: about 3.6 KB per token of
-  `max-context`, for each slot, held from the start (8 slots of 262,144 tokens: about 7.6 GB). Without room for that and
-  as much again free, the blocks stay in VRAM.
-- The engine also keeps in RAM a second copy of some experts the GPU holds, to lend their VRAM to prompt reading and
-  the KV: at most half of the experts' size (8 GiB for this model), on top of the experts that do not fit in VRAM.
-
-## Quick start
-
-1. Download `densillion-<version>-windows-x64.zip` from the [releases](https://github.com/weih97837-design/densillion/releases)
-   and unpack it.
-2. Install the server's Python packages:
+1. Use Windows 10 version 1903 or later on x64, one NVIDIA Blackwell GPU with compute capability 12.0, and a CUDA 13-compatible NVIDIA driver. Make the CUDA 13 cuBLAS libraries available on `PATH` or beside `densillion.exe`.
+2. Unzip the Windows release. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run the following in the extracted folder to set up Python and create the model directory. The server uses Python 3.12 through 3.14. uv can install a compatible interpreter.
 
    ```powershell
-   pip install -r requirements.txt
+   uv sync --locked
+   New-Item -ItemType Directory -Force models
    ```
 
-3. Download the [Qwen4-35B-A3B model pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) with NVFP4 weights (the routed
-   experts in NVFP4) into a `models` folder.
-4. Write `densillion_config.json`, with `model` set to the pack file you downloaded:
+3. Download the model you want to serve into the new `models` folder. The ZIP contains the server and tools. Model weights come from the separate downloads below.
 
-   ```json
-   {
-     "version": 2,
-     "models": [{
-       "alias": "qwen4-35b-a3b",
-       "model": "models/<the model pack file>",
-       "gpu": "0",
-       "kv": "quark",
-       "max-context": 262144,
-       "max-running": 8
-     }],
-     "engine": {
-       "conversation-cache-mib": 2048,
-       "conversation-cache-disk-mib": 20000,
-       "conversation-cache-dir": "cache"
-     },
-     "server": { "port": 8080 }
-   }
-   ```
+### Start Muse Glimmer 1.5
 
-   Coming from v0.8.1: `"kv": "c2b"` (and `nvfp4` or any other format) is no longer accepted. Change it to `"quark"` or
-   remove the line. Conversations that C2B saved to disk are read again once.
+Save [Muse-Glimmer-1.5-30B-NVFP4.basalt](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt/blob/main/Muse-Glimmer-1.5-30B-NVFP4.basalt) under `models` and run the command below.
 
-5. Start the server:
+```powershell
+.\bin\densillion.exe serve .\models\Muse-Glimmer-1.5-30B-NVFP4.basalt --max-context 8192 --max-running 1
+```
 
-   ```powershell
-   bin\densillion.exe serve --config densillion_config.json
-   ```
+This starts one slot with an 8,192-token context and the default FP16 KV cache. Add `--kv quark` to compress older global-attention KV blocks. Add `--vision dynamic` to enable image inputs when using a pack with a vision projector.
 
-The server listens on 127.0.0.1. Open `http://127.0.0.1:8080` for the web page (monitoring and a simple chat), or
-point any OpenAI- or Anthropic-compatible client at it.
+### Start Qwen4-35B-A3B
 
-### Slots and context length
+Save [Qwen4-35B-A3B-NVFP4.basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/blob/main/Qwen4-35B-A3B-NVFP4.basalt) under `models` and run the command below.
 
-The KV cache grows with the total context over all slots (`max-running` × `max-context`), so pick the two to suit your
-work, your card and your RAM: the compressed blocks take system RAM, and VRAM keeps a cache of them and the indexer's
-keys. `max-context` goes up to 1,048,576, the model's native context.
+```powershell
+.\bin\densillion.exe serve .\models\Qwen4-35B-A3B-NVFP4.basalt --max-context 8192 --max-running 1
+```
 
-### Settings worth knowing
+Qwen4 starts with QuarkKV. Increase `--max-context` or `--max-running` as memory allows. Each running slot can use the configured context length, so raising both can substantially increase memory use.
 
-| Setting | What it does |
-|---|---|
-| `kv` | The KV cache format. A release has one, `quark` (QuarkKV): write it or leave `kv` out. |
-| `max-context` | The longest conversation a slot holds, in tokens. |
-| `max-running` | How many requests decode at once (the slots). |
-| `no-kv-ram` | `true` keeps QuarkKV's compressed blocks in VRAM, as before v0.8.5: faster by a few percent, much more VRAM. |
-| `kv-ram-cache` | Blocks of 16 tokens a layer and conversation cached in VRAM (default 1024, about 60 MB a conversation). |
-| `kv-ram-grow` | **Experimental.** `true` lets that cache grow with a conversation, by a quarter of its blocks. Not measured yet. |
-| `prefill-between` | The chunk size, in tokens, of a prompt read while other requests decode. `0` reads the whole prompt at once. |
-| `conversation-cache-mib` | RAM for conversations that left the GPU. |
-| `conversation-cache-disk-mib`, `conversation-cache-dir` | SSD space and folder for conversations kept across restarts. `0` turns the SSD tier off. |
+## Use the server
 
-## Manual
+Open [the local dashboard](http://127.0.0.1:8080/) for chat, active slots, request history, hardware and logs. The server listens on `127.0.0.1:8080` by default.
 
-- [Running the server](manual/running.md)
-- [Configuration](manual/configuration.md)
-- [Qwen4-35B-A3B](manual/qwen4.md)
-- [The KV cache and the conversation cache](manual/cache.md)
-- [Building from source](manual/building.md)
+| Client or task | Address or route |
+| --- | --- |
+| OpenAI-compatible client base URL | `http://127.0.0.1:8080/v1` |
+| Anthropic-compatible client base URL | `http://127.0.0.1:8080` |
+| List available model IDs | `GET /v1/models` |
+| Chat Completions | `POST /v1/chat/completions` |
+| Messages | `POST /v1/messages` |
+| Server status and metrics | `GET /health` and `GET /metrics` |
 
-## Building from source
+To save launch options, put them in `densillion_config.json` and start with `.\bin\densillion.exe serve --config densillion_config.json`. Model paths in the file are relative to the file's directory. [Configuration reference](https://github.com/weih97837-design/densillion/blob/v0.10.0/manual/configuration.md)
 
-See [building](manual/building.md). Release builds include only the Qwen4 engine for Windows x64.
+## QuarkKV and memory
 
-## Credits
+QuarkKV compresses the attention cache as conversations grow. KV format and storage depend on the loaded model.
 
-Densillion is a fork of an MIT-licensed project; the original copyright notice is kept in [LICENSE](LICENSE). It also
-adapts code from [Strata](https://github.com/Niko1221/Strata) (MIT), [Infernix](https://github.com/Wallawalla47/Infernix)
-(Apache-2.0), [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) and
-[NInfer](https://github.com/Neroued/ninfer) (Apache-2.0); their licences are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-The model is [Qwen](https://huggingface.co/Qwen)'s Qwen4-35B-A3B, under the licence on its card.
+- **Muse Glimmer 1.5** also accepts FP8, INT8 and NVFP4 KV. With QuarkKV, older global-attention keys and values use K3V2 blocks. The first 128 tokens, recent tokens and sliding-window layers stay in FP16. Sealed blocks stay in VRAM by default. To move them into pinned system RAM with a GPU cache of 256 recent sealed blocks per layer, use `--kv quark --kv-ram --kv-ram-cache 256`. The weights and FP16 KV still need GPU memory.
+- **Qwen4-35B-A3B** uses QuarkKV in the release build. When enough system RAM is available, compressed blocks are stored in pinned RAM with a GPU block cache. Add `--no-kv-ram` to keep them in VRAM.
+- **Both models** support batch decoding. QuarkKV uses one GPU. The conversation cache can park state in RAM or on SSD for reuse across requests and restarts.
 
-## License
+See the [KV and conversation cache guide](https://github.com/weih97837-design/densillion/blob/v0.10.0/manual/cache.md) for memory budgets and storage behaviour. Earlier throughput and long-context results cover Qwen4 on the versions and hardware listed with those measurements. [Historical Qwen4 results](https://github.com/weih97837-design/densillion/blob/5c7f4c2d85c14e74a614bd99449972ff8e0a7141/README.md#quarkkv-against-an-nvfp4-kv-cache-measured-with-v083)
 
-MIT, see [LICENSE](LICENSE).
+## Documentation for v0.10.0
+
+| Topic | Guide |
+| --- | --- |
+| Muse Glimmer 1.5 | [Model pack, KV modes and RAM cache](https://github.com/weih97837-design/densillion/blob/v0.10.0/manual/museglimmer.md) |
+| Qwen4-35B-A3B | [Model pack, long context, drafting and media](https://github.com/weih97837-design/densillion/blob/v0.10.0/manual/qwen4.md) |
+| Server options | [Model aliases, slots, vision and network settings](https://github.com/weih97837-design/densillion/blob/v0.10.0/manual/configuration.md) |
+| Build from source | [v0.10.0 source tree](https://github.com/weih97837-design/densillion/tree/v0.10.0) · [Build instructions](https://github.com/weih97837-design/densillion/blob/v0.10.0/manual/building.md) |
+
+## License and credits
+
+Densillion is based on Basalt and is distributed under the [MIT license](LICENSE). It incorporates code from Strata,
+Infernix, ggml and llama.cpp, and NInfer. [Third-party notices](THIRD_PARTY_LICENSES)
+
+The model packs have separate licenses on their model cards. [Muse Glimmer 1.5](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) ·
+[Qwen4-35B-A3B](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)
