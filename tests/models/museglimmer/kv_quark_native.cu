@@ -8,7 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <random>\n#include <memory>
+#include <memory>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -107,6 +108,11 @@ bool check_attention() {
     mg::SegKv native{dev.upload(dk), dev.upload(dv), kCap, 0, 0, dev.upload(std::vector<mg::QuarkStore>{gpu})};
     mg::SegKv offload = native;
     offload.quark = dev.upload(std::vector<mg::QuarkStore>{ram});
+    // A second conversation uses a different code image and dense tail.
+    prepare(k, dk, compressed, cb, signs, false, rng);
+    prepare(v, dv, compressed, cb, signs, true, rng);
+    gpu.blocks = dev.upload(compressed);
+    const mg::SegKv second{dev.upload(dk), dev.upload(dv), kCap, 0, 0, dev.upload(std::vector<mg::QuarkStore>{gpu})};
     const size_t elems = (size_t) kRows * kHeads * kHd;
     std::vector<float> q(elems), gate(elems, 1.f);
     std::normal_distribution<float> normal(0.f, 0.07f);
@@ -125,25 +131,28 @@ bool check_attention() {
     a.scratch = dev.alloc<float>(mg::attn_scratch_floats(kRows, kHeads, kHd));
     auto* out = dev.alloc<uint16_t>(elems);
     a.act = out;
-    auto decode = [&](mg::SegKv c, mg::KvType fmt, bool segmented) {
+    auto decode = [&](mg::SegKv c, mg::KvType fmt, const mg::SegKv* other = nullptr) {
         a.kv = {};
         a.kv.c[0] = c;
         a.kv_type = fmt;
-        if (segmented) {
+        if (other) {
             a.kv.at.n = 2;
             a.kv.at.row0[1] = kRows / 2;
             a.kv.at.row0[2] = kRows;
-            a.kv.c[1] = c;
+            a.kv.c[1] = *other;
         }
         mg::attn_decode(a, kRows, nullptr);
         std::vector<uint16_t> result(elems);
         check(cudaMemcpy(result.data(), out, elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
         return result;
     };
-    const auto q_gpu = decode(native, mg::KvType::Quark, false);
-    const auto q_host = decode(offload, mg::KvType::Quark, false);
-    const auto q_batch = decode(native, mg::KvType::Quark, true);
-    const auto fp16 = decode(ref, mg::KvType::F16, false);
+    const auto q_gpu = decode(native, mg::KvType::Quark);
+    const auto q_host = decode(offload, mg::KvType::Quark);
+    const auto q_second = decode(second, mg::KvType::Quark);
+    const auto q_batch = decode(native, mg::KvType::Quark, &second);
+    const auto fp16 = decode(ref, mg::KvType::F16);
+    const bool same_batch = std::equal(q_batch.begin(), q_batch.begin() + elems / 2, q_gpu.begin()) &&
+                            std::equal(q_batch.begin() + elems / 2, q_batch.end(), q_second.begin() + elems / 2);
 
     mg::AttnPrompt p;
     p.q = a.q;
@@ -171,9 +180,9 @@ bool check_attention() {
         if (!std::isfinite(e)) return false;
         decode_max = std::max(decode_max, e);
     }
-    std::printf("native QuarkKV: decode max abs %.6g, prompt max abs %.6g, RAM exact %d, segmented exact %d\\n",
-                decode_max, prompt_max, int(q_gpu == q_host), int(q_gpu == q_batch));
-    return q_gpu == q_host && q_gpu == q_batch && decode_max < 0.001f && prompt_max < 0.001f;
+    std::printf("native QuarkKV: decode max abs %.6g, prompt max abs %.6g, RAM exact %d, segmented exact %d\n",
+                decode_max, prompt_max, int(q_gpu == q_host), int(same_batch));
+    return q_gpu == q_host && same_batch && decode_max < 0.001f && prompt_max < 0.001f;
 }
 
 }  // namespace
@@ -186,7 +195,7 @@ int main() {
     try {
         return check_attention() ? 0 : 1;
     } catch (const std::exception& e) {
-        std::printf("native QuarkKV: %s\\n", e.what());
+        std::printf("native QuarkKV: %s\n", e.what());
         return 1;
     }
 }

@@ -64,6 +64,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    if (m_.kv_type() == KvType::Quark && pos > 0 && quark_seal_end(pos) < quark_.dense_from)
+        return {model::Status::Error, "museglimmer: the QuarkKV FP16 tail cannot be rewound that far"};
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     stale_ = false;
     draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
@@ -147,7 +149,8 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
-    if (positions > kQuarkSink + kQuarkLag) {
+    if (positions > kQuarkSink + kQuarkLag && quark_.host_bytes) {
+        const core::OnDevice on(m_.device());
         std::string err;
         if (!quark_host_back(err)) return {model::Status::Refused, "museglimmer: " + err};
     }
@@ -167,6 +170,7 @@ void Session::kv_trim(int64_t positions) {
         cudaStreamSynchronize(stream_);
         split_sync();
         quark_host_trim();
+        quark_.dense_from = kQuarkSink;
         graphs_.clear();
         direct_.clear();
         split_graphs_.clear();
@@ -189,7 +193,12 @@ std::string Session::kv_pool_line() const {
     char line[200];
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)", (double) free / 1048576.0,
                   (double) budget / 1048576.0, (long long) pooled_[0].backed(), (double) backing / 1048576.0);
-    return line;
+    std::string result = line;
+    if (m_.kv_type() == KvType::Quark) {
+        result += ", QuarkKV sealed_blocks=" + std::to_string(quark_blocks(quark_.done));
+        result += " ram_bytes=" + std::to_string(quark_.host ? quark_.host_bytes : 0);
+    }
+    return result;
 }
 
 std::vector<Session::CardKv> Session::kv_by_card() const {

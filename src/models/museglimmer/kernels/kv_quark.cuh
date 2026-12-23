@@ -15,7 +15,7 @@ __device__ __forceinline__ void quark_row4(const SegKv& cache, int cell, int hea
                                            bool valid, int lane, __half (&out)[4]) {
     namespace sc = quark_codec;
     constexpr int fmt = sc::QUARK_K3V2;
-    static_assert(sc::D == kHeadDim && sc::BLOCK == kQuarkBlock);
+    static_assert(sc::D == kHeadDim && sc::BLOCK == kQuarkBlock && !sc::PATCHING);
     const int d = lane * 4;
     if (!valid) {
 #pragma unroll

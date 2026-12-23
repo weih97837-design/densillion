@@ -262,7 +262,6 @@ inline Cut plan_cut(const std::vector<int64_t>& checks, int64_t tokens) {
 inline uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cells, int64_t stored_rows, int64_t cells,
                        int64_t rows) {
     if (kind == kPooled) return stored_rows > 0 && rows > 0 ? stored / (uint64_t) stored_rows * (uint64_t) rows : 0;
-    if (stored_cells == cells) return stored;
     if (stored_cells <= 0) return 0;
     return stored / (uint64_t) stored_cells * (uint64_t) cells;
 }

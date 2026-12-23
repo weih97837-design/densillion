@@ -8,6 +8,9 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/conversation_store.hpp"
+#include "basalt/platform/system.hpp"
+#include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -15,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -70,9 +74,48 @@ bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t 
     return s.running_restored(pos, bytes.data()).ok();
 }
 
-int32_t token_at(int64_t i) { return 1000 + (int32_t) ((i * 7919) % 100000); }
+bool disk_restore(model::ModelSession& s, const std::vector<core::ConversationKv>& kv,
+                  const std::vector<uint8_t>& state, const std::vector<int32_t>& prompt,
+                  const std::vector<int32_t>& lead) {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("basalt-glimmer-quark-" + std::to_string((long long) platform::process_id()));
+    const auto utf8 = path.u8string();
+    const std::string dir(utf8.begin(), utf8.end());
+    constexpr uint64_t budget = 1ull << 30, identity = 0x514701;
+    core::SavedConversation image;
+    image.cvec = false;
+    image.live.ids = prompt;
+    image.live.ids.insert(image.live.ids.end(), lead.begin(), lead.end() - 1);
+    image.live.state_a = state;
+    image.kv = kv;
+    std::vector<int32_t> next = image.live.ids;
+    next.push_back(lead.back());
+    std::string err;
+    {
+        core::ConversationStore disk;
+        if (!disk.open(dir, identity, budget, err) || !disk.put(std::move(image), budget)) return false;
+        disk.flush();
+    }
+    core::SavedConversation loaded;
+    bool ok = false;
+    {
+        core::ConversationStore disk;
+        if (!disk.open(dir, identity, budget, err)) return false;
+        const auto m = disk.best(next.data(), next.size(), {}, false);
+        ok = m.tokens == (int64_t) next.size() - 1 && disk.load(m, loaded, err);
+        disk.clear();
+    }
+    if (!ok) {
+        std::printf("QuarkKV SSD image: %s\n", err.c_str());
+        return false;
+    }
+    s.kv_trim(0);
+    const int64_t pos = (int64_t) loaded.live.ids.size();
+    return s.restore_cells(loaded.kv, pos).ok() && restore(s, loaded.live.state_a, pos) &&
+           s.set_history(loaded.live.ids.data(), pos).ok();
+}
 
-void run(const std::string& pack, const char* kv, bool drafter) {
+std::vector<int32_t> run(const std::string& pack, const char* kv, bool drafter, int ram_cache = -1) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
     model::LoadRequest req;
@@ -80,14 +123,18 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     req.max_context = kContext;
     req.sessions = 1;
     req.kv = kv;
+    req.glimmer_quark_ram_cache = ram_cache;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
     model::Started started;
     need(a->start(req, started), "start");
+    const int vocab = (int) started.model->desc().n_vocab;
+    const auto token_at = [vocab](int64_t i) { return (int32_t) ((1000 + i * 7919) % vocab); };
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
     need(s.kv_back(kContext), "kv_back");
-    const std::string at_kv = std::string(" (--kv ") + kv + ")";
+    const std::string at_kv = std::string(" (--kv ") + kv +
+                              (ram_cache >= 0 ? " --kv-ram --kv-ram-cache " + std::to_string(ram_cache) : "") + ")";
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;
@@ -115,12 +162,36 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     std::vector<core::ConversationKv> cells;
     need(s.save_cells(cells, at), "save_cells");
     const std::string name = kv;
-    const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : 512;
-    check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
-          "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
+    check(!cells.empty(), "global layers are captured" + at_kv);
+    if (cells.empty()) return {};
+    namespace mg = basalt::models::museglimmer;
+    const int heads = (int) cells[0].heads, hd = (int) cells[0].head_dim;
+    if (name == "quark") {
+        const size_t raw = (size_t) at * mg::kv_cell_bytes(mg::KvType::F16, heads, hd);
+        check(cells[0].k.size() > 0 && cells[0].bytes() < 2 * raw, "the parked QuarkKV image is compressed" + at_kv);
+        const int fmt = cells[0].format;
+        cells[0].format = 3;
+        check(!s.restore_cells(cells, at).ok(), "a legacy FP16 image cannot be restored as QuarkKV");
+        cells[0].format = fmt;
+        for (auto& part : cells) part.cells = at - 1;
+        check(s.restore_cells(cells, at - 1).ok(), "a prefix with a retained FP16 tail restores" + at_kv);
+        for (auto& part : cells) part.cells = at - 256;
+        check(!s.restore_cells(cells, at - 256).ok(), "an earlier prefix asks for a fresh prefill" + at_kv);
+        for (auto& part : cells) part.cells = at;
+    } else {
+        const auto fmt = name == "nvfp4" ? mg::KvType::N4 : name == "int8" ? mg::KvType::I8 : mg::KvType::F16;
+        const size_t cell = (size_t) mg::kv_cell_bytes(fmt, heads, hd);
+        check(cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
+              "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
+    }
+    s.kv_trim(0);
     need(s.restore_cells(cells, at), "restore_cells");
     check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first,
           "the same greedy tokens after parking and restoring the global cells" + at_kv);
+    if (name == "quark" && ram_cache < 0) {
+        check(disk_restore(s, cells, state, prompt, lead) && greedy(s, lead.back(), at, 24) == first,
+              "a reopened SSD store restores the same greedy tokens" + at_kv);
+    }
     // within 12 positions of the context end: fewer than a drafter block remain
     const int64_t next = at + 24, end = kContext - 12;
     std::vector<int32_t> more((size_t) (end - next));
@@ -139,6 +210,10 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     }
     const std::vector<int32_t> last = greedy(s, prompt[0], end, 4);
     check(last.size() == 4 && last[0] >= 0, "the last positions still decode" + at_kv);
+    std::vector<int32_t> result = lead;
+    result.insert(result.end(), first.begin(), first.end());
+    result.insert(result.end(), last.begin(), last.end());
+    return result;
 }
 
 }  // namespace
@@ -156,6 +231,8 @@ int main(int argc, char** argv) {
     const bool drafter = models::museglimmer::make_adapter()->planned_spec(o) > 0;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
     for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter);
+    const auto resident = run(pack, "quark", drafter);
+    check(!resident.empty() && resident == run(pack, "quark", drafter, 3), "QuarkKV RAM and VRAM greedy tokens agree");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

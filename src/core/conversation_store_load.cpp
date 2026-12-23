@@ -242,10 +242,14 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             k.pooled_rows = kv.pooled_rows > 0 ? P / ib + 1 : 0;
             const ConversationBuffer* from[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
             ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+            // Match the on-disk writer: if any part is nonlinear, all four positional parts are kept whole.
+            bool whole = kv.cells <= 0;
+            for (int b = 0; b < 4 && !whole; ++b) whole = from[b]->size() % (uint64_t) kv.cells != 0;
             sizes.emplace_back();
             for (int b = 0; b < 5; ++b) {
-                const uint64_t n = kv_part_bytes((uint32_t) (kK + b), from[b]->size(), kv.cells, kv.pooled_rows,
-                                                 k.cells, k.pooled_rows);
+                const uint64_t n = b < 4 && whole ? from[b]->size()
+                                                  : kv_part_bytes((uint32_t) (kK + b), from[b]->size(), kv.cells, kv.pooled_rows,
+                                                                  k.cells, k.pooled_rows);
                 if (n > from[b]->size()) { error = "conversation store: K/V shorter than the match"; return false; }
                 sizes.back()[(size_t) b] = n;
                 if (kv_read) continue;

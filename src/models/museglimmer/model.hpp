@@ -28,6 +28,10 @@ constexpr int kChunk = 2048;
 constexpr int kQuarkDenseCells = kQuarkSink + kQuarkLag + 2 * kChunk + kQuarkBlock;
 constexpr int kQuarkFormat = basalt::kernels::seal128::QUARK_K3V2;
 constexpr int kQuarkHeadBytes = basalt::kernels::seal128::head_bytes(kQuarkFormat);
+constexpr int64_t quark_seal_end(int64_t position) {
+    const int64_t end = (position - kQuarkLag) / kQuarkBlock * kQuarkBlock;
+    return end > kQuarkSink ? end : kQuarkSink;
+}
 constexpr int64_t quark_blocks(int64_t positions) {
     return positions <= kQuarkSink ? 0 : (positions - kQuarkSink + kQuarkBlock - 1) / kQuarkBlock;
 }

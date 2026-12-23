@@ -136,6 +136,8 @@ bool Session::quark_init(std::string& err) {
 
 bool Session::quark_host_back(std::string& err) {
     if (!quark_.host_bytes || quark_.host) return true;
+    // Other slots may grow on the serving and prompt threads at the same time.
+    const std::lock_guard lock(m_.kv_pool().mu);
     bool known = false;
     const uint64_t budget = basalt::platform::ram_budget(&known);
     if (known && quark_.host_bytes > budget) {
@@ -167,13 +169,39 @@ void Session::quark_host_trim() {
     for (QuarkStore& layer : quark_.layers) layer.blocks = nullptr;
 }
 
-bool Session::quark_advance(int64_t pos, cudaStream_t st, std::string& err) {
-    const int64_t target = std::max<int64_t>(kQuarkSink, (pos - kQuarkLag) / kBlock * kBlock);
-    // A new conversation replaces the old sealed prefix. A checkpoint restores its own sealed extent.
-    int64_t done = pos == 0 ? kQuarkSink : quark_.done;
-    if (done > std::max<int64_t>(pos, kQuarkSink)) {
-        err = "rewind crosses the QuarkKV sealed prefix; restore its saved cells first";
+bool Session::quark_warm(int64_t sealed, std::string& err) {
+    if (!quark_.host || quark_.layers.front().hot_blocks == 0) return true;
+    // Each physical block holds every global layer. The last hot blocks occupy at most two contiguous spans.
+    const QuarkStore& q = quark_.layers.front();
+    const int64_t count = quark_blocks(sealed);
+    const int64_t first = std::max<int64_t>(0, count - q.hot_blocks), slot = first % q.hot_blocks;
+    const int64_t initial = std::min(count - first, q.hot_blocks - slot);
+    const int64_t wrapped = count - first - initial;
+    if ((initial && cudaMemcpy(q.hot + slot * q.stride, quark_.host + first * q.stride,
+                               initial * q.stride, cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (wrapped && cudaMemcpy(q.hot, quark_.host + (first + initial) * q.stride,
+                               wrapped * q.stride, cudaMemcpyHostToDevice) != cudaSuccess)) {
+        err = "restoring the QuarkKV hot cache failed";
         return false;
+    }
+    return true;
+}
+
+bool Session::quark_advance(int64_t pos, int rows, cudaStream_t st, std::string& err) {
+    const int64_t target = quark_seal_end(pos);
+    const int64_t dense_cap = std::min<int64_t>(std::max<int64_t>(m_.context(), kQuarkSink + kQuarkBlock), kQuarkDenseCells);
+    if (pos == 0) quark_.dense_from = kQuarkSink;
+    if (target < quark_.dense_from) {
+        err = "the QuarkKV FP16 tail cannot be rewound that far";
+        return false;
+    }
+    const int64_t done = std::min(quark_.done, target);
+    if (target < quark_.done && target > kQuarkSink) {
+        if (cudaStreamSynchronize(st) != cudaSuccess) {
+            err = "synchronizing a QuarkKV rewind failed";
+            return false;
+        }
+        if (!quark_warm(target, err)) return false;
     }
     try {
         for (int l = 0, i = 0; l < g_.n_layers; ++l) {
@@ -194,9 +222,9 @@ bool Session::quark_advance(int64_t pos, cudaStream_t st, std::string& err) {
                 first += n * kBlock;
             }
         }
-        const int64_t sealed = std::max(done, target);
-        if (sealed != quark_.done) quark_set_sealed(quark_.sealed, (int32_t) sealed, st);
-        quark_.done = sealed;
+        if (target != quark_.done) quark_set_sealed(quark_.sealed, (int32_t) target, st);
+        quark_.done = target;
+        quark_.dense_from = std::max(quark_.dense_from, pos + rows - (dense_cap - kQuarkSink));
     } catch (const std::exception& e) {
         err = std::string("QuarkKV: ") + e.what();
         return false;
@@ -242,8 +270,8 @@ bool Session::quark_sim_init(std::string& err) {
     return true;
 }
 
-bool Session::quark_sim(int64_t pos, cudaStream_t st, std::string& err) {
-    if (m_.kv_type() == KvType::Quark) return quark_advance(pos, st, err);
+bool Session::prepare_quark(int64_t pos, int rows, cudaStream_t st, std::string& err) {
+    if (m_.kv_type() == KvType::Quark) return quark_advance(pos, rows, st, err);
     if (!qs_.on) return true;
     if (qs_.done > pos) qs_.done = std::max(kSink, up_block(pos));   // a rewind: the cells from pos on are written again
     const int64_t to = std::max(kSink, std::max<int64_t>(0, pos - kLag) / kBlock * kBlock);

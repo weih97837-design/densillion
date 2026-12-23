@@ -69,14 +69,15 @@ model::Result bad_image() { return {model::Status::Error, "museglimmer: incompat
 
 size_t Session::quark_cells_bytes(int64_t positions) const {
     if (positions < 0) return 0;
-    const Image h{positions, quark_.done};
+    const Image h{positions, std::min(quark_.done, quark_seal_end(positions))};
     return quark_.layers.size() * (sizeof(Image) + blocks_bytes(h, g_.n_kv) + 2 * dense_bytes(h, cell_bytes()));
 }
 
 model::Result Session::save_quark_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "museglimmer: synchronizing QuarkKV for a save failed"};
-    const Image h{positions, quark_.done};
+    const Image h{positions, std::min(quark_.done, quark_seal_end(positions))};
+    if (positions > kQuarkSink && h.sealed < quark_.dense_from) return bad_image();
     const size_t row = cell_bytes(), record = (size_t) g_.n_kv * kQuarkHeadBytes;
     std::vector<core::ConversationKv> saved;
     for (int l = 0, i = 0; l < g_.n_layers; ++l) {
@@ -118,13 +119,15 @@ model::Result Session::restore_quark_cells(const std::vector<core::ConversationK
         Image got{};
         if (part.format != kNativeQuarkV1 || part.cells != positions || part.page_size != 1 ||
             part.heads != g_.n_kv || part.head_dim != g_.hd || part.k_scale.size() != sizeof got ||
-            !part.k_scale.read((uint8_t*) &got, 0, sizeof got) || !valid(got, positions, cap) ||
+            !part.k_scale.read(&got, 0, sizeof got) || got.positions < positions || got.positions > m_.context() ||
+            !valid(got, got.positions, cap) || got.sealed > quark_seal_end(positions) ||
             part.k.size() != blocks_bytes(got, g_.n_kv) || part.v.size() != dense_bytes(got, row) ||
             part.v_scale.size() != dense_bytes(got, row) || (!part.pooled.empty()) ||
-            (&part != &kv.front() && got.sealed != h.sealed))
+            (&part != &kv.front() && (got.sealed != h.sealed || got.positions != h.positions)))
             return bad_image();
         h = got;
     }
+    h.positions = positions;
     if (auto b = kv_back(positions); !b.ok()) return b;
     if (cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "museglimmer: synchronizing QuarkKV for a restore failed"};
@@ -139,18 +142,14 @@ model::Result Session::restore_quark_cells(const std::vector<core::ConversationK
         if (!transfer<false>(part.k, 0, host ? host : q.blocks, 0, count, record, q.stride, host != nullptr) ||
             !dense<false>(part.v, c, false, h, row) || !dense<false>(part.v_scale, c, true, h, row))
             return {model::Status::Error, "museglimmer: writing QuarkKV cells failed"};
-        if (q.hot_blocks > 0) {
-            const int64_t first = std::max<int64_t>(0, count - q.hot_blocks);
-            for (int64_t b = first; b < count; ++b) {
-                if (cudaMemcpy(q.hot + (b % q.hot_blocks) * q.stride, host + b * q.stride, record, cudaMemcpyHostToDevice) != cudaSuccess)
-                    return {model::Status::Error, "museglimmer: restoring the QuarkKV hot cache failed"};
-            }
-        }
     }
+    std::string err;
+    if (!quark_warm(h.sealed, err)) return {model::Status::Error, "museglimmer: " + err};
     const int32_t sealed = (int32_t) h.sealed;
     if (cudaMemcpy(quark_.sealed, &sealed, sizeof sealed, cudaMemcpyHostToDevice) != cudaSuccess)
         return {model::Status::Error, "museglimmer: restoring the QuarkKV sealed extent failed"};
     quark_.done = sealed;
+    quark_.dense_from = sealed;
     draft_reset(positions);
     stale_ = false;
     return {};
