@@ -2,28 +2,30 @@
 // the read of its windows.
 #include "session_runtime.hpp"
 
-#include <charconv>
-#include <cstdlib>
-#include <string_view>
+#include "basalt/core/diag.hpp"
+
+#include <cmath>
 
 namespace basalt::program::serve {
 
 namespace {
 
+constexpr int kMaxMixedDecodeRounds = 8;
+
+int mixed_knob(const char* name, int fallback, int minimum, int maximum) {
+    const double value = basalt::core::exp_flag(name, fallback);
+    if (!(value >= minimum && value <= maximum) || std::trunc(value) != value) {
+        basalt::log::warn("basalt serve", "%s takes an integer from %d to %d", name, minimum, maximum);
+        return fallback;
+    }
+    return (int) value;
+}
+
 int64_t mixed_prefill_limit() {
     static const int64_t limit = [] {
-        constexpr auto normal = basalt::model::kStepTokens;
-        const char* value = std::getenv("DENSILLION_MIXED_PREFILL_TOKENS");
-        if (!value) return normal;
-        const std::string_view text(value);
-        int64_t budget = 0;
-        const auto [end, err] = std::from_chars(text.data(), text.data() + text.size(), budget);
-        if (err != std::errc{} || end != text.data() + text.size() || budget < 256 || budget > normal) {
-            basalt::log::warn("basalt serve", "DENSILLION_MIXED_PREFILL_TOKENS takes 256 to %lld",
-                              (long long) normal);
-            return normal;
-        }
-        basalt::log::info("basalt serve", "mixed prefill token budget per decode round: %lld", (long long) budget);
+        constexpr int normal = (int) basalt::model::kStepTokens;
+        const int budget = mixed_knob("mixed_prefill_tokens", normal, 256, normal);
+        if (budget != normal) basalt::log::info("basalt serve", "mixed prefill token budget per decode round: %d", budget);
         return budget;
     }();
     return limit;
@@ -31,16 +33,8 @@ int64_t mixed_prefill_limit() {
 
 int mixed_decode_rounds() {
     static const int rounds = [] {
-        const char* value = std::getenv("DENSILLION_MIXED_DECODE_ROUNDS");
-        if (!value) return 1;
-        const std::string_view text(value);
-        int n = 0;
-        const auto [end, err] = std::from_chars(text.data(), text.data() + text.size(), n);
-        if (err != std::errc{} || end != text.data() + text.size() || n < 1 || n > 8) {
-            basalt::log::warn("basalt serve", "DENSILLION_MIXED_DECODE_ROUNDS takes 1 to 8");
-            return 1;
-        }
-        basalt::log::info("basalt serve", "mixed decode rounds per prefill credit: %d", n);
+        const int n = mixed_knob("mixed_decode_rounds", 1, 1, kMaxMixedDecodeRounds);
+        if (n != 1) basalt::log::info("basalt serve", "mixed decode rounds per prefill credit: %d", n);
         return n;
     }();
     return rounds;
@@ -48,16 +42,8 @@ int mixed_decode_rounds() {
 
 int mixed_decode_target() {
     static const int target = [] {
-        const char* value = std::getenv("DENSILLION_MIXED_DECODE_TARGET_TPS");
-        if (!value) return 0;
-        const std::string_view text(value);
-        int n = 0;
-        const auto [end, err] = std::from_chars(text.data(), text.data() + text.size(), n);
-        if (err != std::errc{} || end != text.data() + text.size() || n < 1 || n > 1000) {
-            basalt::log::warn("basalt serve", "DENSILLION_MIXED_DECODE_TARGET_TPS takes 1 to 1000");
-            return 0;
-        }
-        basalt::log::info("basalt serve", "mixed decode target per slot: %d tok/s", n);
+        const int n = mixed_knob("mixed_decode_target_tps", 0, 0, 1000);
+        if (n != 0) basalt::log::info("basalt serve", "mixed decode target per slot: %d tok/s", n);
         return n;
     }();
     return target;
@@ -195,18 +181,23 @@ Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
     const int fw = rt_.session().prompt_fold_window();
-    if (fw > 1 && to > at && n - 1 - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
+    const int64_t unread = n - 1 - at;
+    if (to > at && unread <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
         const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
-        if (batch && (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
-                                                      runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
+        const bool fold_beside = batch && to == n - 1 && blocks_.empty() &&
+                                 unread <= rt_.session().prompt_fold_beside_limit() && rt_.batch_running();
+        const bool fold = batch && fw > 1 &&
+                          (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
+                                                           runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()));
+        if (fold || fold_beside) {
             batch_first = true;
             defer_read = at;
             fold_p0 = at;
             at = n - 1;
             return Flow::proceed;
         }
-        if (to == n - 1)
+        if (fw > 1 && to == n - 1)
             if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
@@ -439,14 +430,13 @@ Flow SessionRequest::read_to(int64_t to) {
     return Flow::proceed;
 }
 
-// Measure completed tokens over several prefill chunks. Track each continuing
-// decoder individually so a fast stream cannot hide starvation of a slower one.
-int SessionRequest::mixed_rounds_for_chunk() {
+// Measure each continuing decoder's completed tokens across credit refills.
+// A fast stream must not hide starvation of a slower one.
+int SessionRequest::mixed_rounds_for_credit() {
     const int initial = mixed_decode_rounds();
     const int target = mixed_decode_target();
     if (target == 0) return initial;
-    constexpr int max_rounds = 4;
-    if (mixed_rounds_ == 0) mixed_rounds_ = std::min(initial, max_rounds);
+    if (mixed_rounds_ == 0) mixed_rounds_ = initial;
 
     const auto now = Clock::now();
     const double seconds = std::chrono::duration<double>(now - mixed_decode_epoch_).count();
@@ -467,7 +457,7 @@ int SessionRequest::mixed_rounds_for_chunk() {
     }
     mixed_decode_epoch_ = now;
     const int before = mixed_rounds_;
-    if (slowest < target * 0.95 && mixed_rounds_ < max_rounds) ++mixed_rounds_;
+    if (slowest < target * 0.95 && mixed_rounds_ < kMaxMixedDecodeRounds) ++mixed_rounds_;
     if (slowest > target * 1.15 && slowest != std::numeric_limits<double>::infinity() && mixed_rounds_ > 1)
         --mixed_rounds_;
     if (before != mixed_rounds_)
@@ -500,8 +490,15 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
         ~Release() { basalt::model::batch_capture_held().store(false); }
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
-    const int64_t limit = mixed_prefill_limit();
-    const int rounds = mixed_rounds_for_chunk();
+    const int64_t early_limit = mixed_prefill_limit();
+    static const double late_from = [] {
+        const double from = basalt::core::exp_flag("mixed_prefill_late_from");
+        if (from > 0)
+            basalt::log::info("basalt serve", "mixed prefill halves its token budget from position %.0f", from);
+        return from;
+    }();
+    const int64_t limit = late_from > 0 && (double) base >= late_from ?
+                          std::max<int64_t>(256, early_limit / 2) : early_limit;
     const auto budget = [&] { return std::min(basalt::model::step_tokens(rt_.last_round_rows), limit); };
     auto& credit = basalt::model::beside_credit();
     credit.store(budget());
@@ -516,6 +513,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
                 continue;
             }
             // Give the ready decoders consecutive windows before replenishing prefill credit.
+            const int rounds = mixed_rounds_for_credit();
             for (int round = 0; round < rounds; ++round) {
                 if (round && (done.load(std::memory_order_acquire) || !rt_.read_window_ready())) break;
                 if (!rt_.next_batch_window()) {

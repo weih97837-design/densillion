@@ -69,6 +69,7 @@ if(BUILD_TESTING)
   # a prototype of the decode attention over trellis-coded keys and values against attn_decode's caches: as a test, its
   # check against the decoded values alone; run without --check it prints the timings (GPU, synthetic)
   add_executable(museglimmer_kv_quark_native tests/models/museglimmer/kv_quark_native.cu)
+  target_include_directories(museglimmer_kv_quark_native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/museglimmer/kernels)
   target_link_libraries(museglimmer_kv_quark_native PRIVATE museglimmer_kernels kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_kv_quark_native COMMAND museglimmer_kv_quark_native)
   set_tests_properties(museglimmer_kv_quark_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)

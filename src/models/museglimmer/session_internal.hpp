@@ -187,6 +187,9 @@ public:
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
     int prefill_beside_rows() const override { return 1; }
+    int prompt_fold_beside_limit() const override {
+        return !m_.cut().split() && m_.kv_type() == KvType::Quark && max_window() > 1 ? kRows : 0;
+    }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     // session_quark.cpp: a simulated conversation's cells are QuarkKV's, not another fp16 run's

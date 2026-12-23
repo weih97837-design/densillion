@@ -88,9 +88,9 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "out of memory for the prompt path's staging";
         return false;
     }
-    int lo = 0, hi = 0;
-    cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
+    int least = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least, nullptr) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, least) != cudaSuccess) {
         cudaGetLastError();
         err = "cannot create the prompt path's stream";
         return false;

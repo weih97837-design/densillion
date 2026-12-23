@@ -10,7 +10,20 @@ namespace basalt::models::museglimmer {
 
 namespace quark_codec = basalt::kernels::seal128;
 
+// The four adjacent trellis windows share bytes in the circular code row.
+template <int Bits>
+__device__ __forceinline__ uint32_t quark_code4(const uint8_t* code, int lane) {
+    constexpr int bytes = quark_codec::code_bytes(Bits);
+    const int start = 4 * lane * Bits;
+    const int byte = start / 8;
+    uint32_t word = code[byte] | (uint32_t(code[byte + 1 == bytes ? 0 : byte + 1]) << 8);
+    if constexpr (Bits == 3)
+        word |= uint32_t(code[byte + 2 >= bytes ? byte + 2 - bytes : byte + 2]) << 16;
+    return word >> (start % 8);
+}
+
 // Every lane of a warp reads four consecutive dimensions of the same K or V row.
+template <bool GatherCode = false>
 __device__ __forceinline__ void quark_row4(const SegKv& cache, int cell, int heads, int head, bool value,
                                            bool valid, int lane, __half (&out)[4]) {
     namespace sc = quark_codec;
@@ -45,10 +58,22 @@ __device__ __forceinline__ void quark_row4(const SegKv& cache, int cell, int hea
     const float a = sc::from_bf16(scale[row]);
     const float m = sc::from_bf16(*reinterpret_cast<const uint16_t*>(mean + kHeadDim / 2));
     float x[4];
+    if constexpr (GatherCode) {
+        static_assert(sc::value_bits(fmt) == 2 && sc::key_bits(fmt) == 3 && sc::L == 10);
+        const uint32_t words = value ? quark_code4<2>(code, lane) : quark_code4<3>(code, lane);
+        const uint32_t means = mean[2 * lane] | (uint32_t(mean[2 * lane + 1]) << 8);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int u = (mean[(d + j) >> 1] >> ((j & 1) * 4)) & 15;
-        x[j] = a * store.codebook[sc::window(code, d + j, bits)] + m * (float) (u - 8);
+        for (int j = 0; j < 4; ++j) {
+            const int u = (means >> (4 * j)) & 15;
+            const unsigned w = (words >> (j * bits)) & (sc::CODEBOOK - 1);
+            x[j] = a * store.codebook[w] + m * (float) (u - 8);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int u = (mean[(d + j) >> 1] >> ((j & 1) * 4)) & 15;
+            x[j] = a * store.codebook[sc::window(code, d + j, bits)] + m * (float) (u - 8);
+        }
     }
     const float a0 = x[0] + x[1], a1 = x[0] - x[1];
     const float a2 = x[2] + x[3], a3 = x[2] - x[3];

@@ -87,7 +87,7 @@ kv-ram-grow.flag = {models = ["qwen4exp"]}
 kv-ram-grow.help = "experimental: that cache grows by a quarter of the conversation's blocks"
 kv-ram-grow.doc = {type = "switch", default = "off", text = "Densillion. **Experimental.** The `kv-ram-cache` cache of a conversation grows by a quarter of its blocks."}
 serve.help = "stay resident and take requests on stdin (the server's mode)"
-exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp"]}
+exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp", "museglimmer"]}
 exp.help = "diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\nlogits on stderr; beside_loan=1 makes a prompt read beside decoding slots\nlend cache slots even when the card has room for its buffers. Densillion's\nkeys (seal_bounded, qsa_resolve_early, kv_store_grow, kv_cache_qN, df_graph_lru,\ndraft_by_prob, draft_stats): docs/configuration/diagnostics.md"
 gpu.flag = {value = "A,B,..|all", type = "string"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them (within CUDA_VISIBLE_DEVICES when\nset): exactly these, the first the main card; all = every visible card, in order.\nDefault: GPU 0 alone"

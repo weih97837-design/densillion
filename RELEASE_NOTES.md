@@ -1,18 +1,20 @@
-# Densillion v0.10.0
+# Densillion v0.10.2
 
-This Windows x64 release targets NVIDIA Blackwell (sm_120). It includes Qwen4-35B-A3B and Muse Glimmer 1.5.
+Densillion v0.10.2 is available for Windows x64 and NVIDIA Blackwell (sm_120). The archive includes
+`densillion_glimmer_mixed.json` for Muse Glimmer 1.5 with DFlash2 and native QuarkKV in pinned RAM.
+Save the model pack under `models`, then run the following from the extracted directory.
 
-- Muse Glimmer 1.5 keeps FP16 as its default. Select native K3V2 for global attention with `--kv quark` or
-  `"kv": "quark"`. It uses compressed blocks for prefill and decode, including batch decode.
-- Glimmer can store sealed KV blocks in pinned RAM with `--kv-ram`. `--kv-ram-cache N` controls the number of
-  recent sealed blocks cached in VRAM per layer.
-- Glimmer conversation snapshots carry a new format identifier. Restoring an incompatible snapshot or an unavailable
-  prefix triggers a fresh prefill.
-- Qwen4 retains its default QuarkKV format and its RAM block cache. Legacy `--kv-resident` streaming remains
-  unavailable with QuarkKV. Both models use one GPU for this format.
-- The Windows package uses the release flag set with `DENSILLION_KV_TEST=OFF`.
+```powershell
+.\bin\densillion.exe serve --config .\densillion_glimmer_mixed.json
+```
 
-A Windows x64 release-mode build was exercised on an RTX 5070 Ti using synthetic attention inputs and a small
-Glimmer fixture. GPU tests covered codec and attention parity, two independent batch segments, RAM/VRAM equivalence,
-KV ring wrap, and an SSD conversation restore. The RTX 5090 context/concurrency matrix and full pack-level Glimmer
-quality measurements are pending. The Qwen benchmarks in the README retain their original versions and test conditions.
+- Glimmer CUDA streams prioritize decode and DFlash2 while a prompt is read alongside active requests.
+- The mixed-load profile configures 12 slots at 262,144 tokens per slot, 1,024 hot QuarkKV blocks, and adaptive
+  decode pacing. Prefill uses a budget of 512 tokens until position 32,768, then 256.
+- Native QuarkKV decode shares packed K3V2 code extraction across adjacent values. DFlash2 can use linear
+  verification for a single long decode using the bundled profile.
+
+Two RTX 5070 Ti runs at 255 W used a 32-layer Glimmer fixture, original DFlash2 weights, and five decode streams
+with about 9K cached tokens each. While a cold 65,682-token prompt was read, the slowest stream averaged
+73.2–73.7 tok/s and the lowest measured two-second rate was 63.0 tok/s in both runs. Engine prefill took
+55.7–57.2 seconds. Full-model throughput and 12 simultaneously near-full slots still require RTX 5090 validation.

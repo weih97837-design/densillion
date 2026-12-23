@@ -22,7 +22,8 @@ from pathlib import Path
 # the engine, bench and vision sidecar are built as densillion*; basalt-device keeps its name (cmake/core_libs.cmake)
 EXECUTABLES = ("densillion", "densillion-bench", "basalt-device", "densillion-vision")
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py")
-FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
+FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml",
+         "densillion_glimmer_mixed.json")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "manual")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)

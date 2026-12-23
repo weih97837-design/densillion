@@ -3,6 +3,7 @@
 // session's rings. A block's rows come out as they would alone (every product and the attention are row-independent,
 // the attention's split set by the rings' cells alone), so its drafts are its solo drafts; a pass of one block is
 // draft_begin, which also walks the block's best-first tree for a solo window (tree_window).
+#include "basalt/core/diag.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
@@ -25,6 +26,11 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
 // the context; a path's block at most what its session asked (the policy picks the window from their chances).
 model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count, bool tree) {
     tree = tree && count == 1;
+    if (tree && m_.kv_type() == KvType::Quark) {
+        // A path can share packed prefix reads across verify rows.
+        static const double linear_from = core::exp_flag("glimmer_quark_linear_draft_from");
+        tree = !(linear_from > 0 && (double) pos[0] >= linear_from);
+    }
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;

@@ -191,7 +191,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 const int key = tile * kKeys + i % kKeys;
                 const bool ok = key >= kmin && key <= kmax;
                 __half h4[4];
-                quark_row4(cache, ok ? tree_cell(tt, key) : 0, sh.n_kv, h, i >= kKeys, ok, lane, h4);
+                quark_row4<true>(cache, ok ? tree_cell(tt, key) : 0, sh.n_kv, h, i >= kKeys, ok, lane, h4);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) dst[i * C::kLd + lane * 4 + j] = h4[j];
             }

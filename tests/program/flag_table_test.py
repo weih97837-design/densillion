@@ -27,6 +27,9 @@ CASES = [
     ("qwen4exp", ["--rope-scale", "2.5"], None, "rope.scale=2.5"),                    # a finite number
     ("qwen4exp", ["--rope-scale", "2.5x"], 2, "--rope-scale needs a finite number"),
     ("qwen4exp", ["--rope-scale", "nan"], 2, "--rope-scale needs a finite number"),
+    ("qwen4exp", ["--exp", "draft_stats=1,dmtp_case=trace.json"], None, "code=none"),
+    ("museglimmer", ["--exp", "glimmer_quark_linear_draft_from=65536"], None, "code=none"),
+    ("museglimmer", ["--exp", "glimmer_quark_linear_draft_from"], 2, "--exp needs NAME=VALUE"),
     ("-", ["--expert-cache", "auto"], None, "expert_cache=-1"),                       # a custom flag's number
     ("-", ["--expert-cache", "12x"], 2, "--expert-cache needs an integer within range"),
     ("qwen4exp", ["--prefill", "auto:16384x"], 2, "--prefill needs an integer within range"),

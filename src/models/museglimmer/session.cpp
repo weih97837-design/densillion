@@ -133,7 +133,9 @@ Session::~Session() {
 }
 
 bool Session::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+    int greatest = 0;
+    if (cudaDeviceGetStreamPriorityRange(nullptr, &greatest) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, greatest) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
@@ -179,7 +181,7 @@ bool Session::init(std::string& err) {
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok &&
-        (cudaStreamCreateWithFlags(&ds_->tree_stream, cudaStreamNonBlocking) != cudaSuccess ||
+        (cudaStreamCreateWithPriority(&ds_->tree_stream, cudaStreamNonBlocking, greatest) != cudaSuccess ||
          cudaEventCreateWithFlags(&ds_->tree_go, cudaEventDisableTiming) != cudaSuccess ||
          cudaEventCreateWithFlags(&ds_->tree_done, cudaEventDisableTiming) != cudaSuccess))
         ok = false;

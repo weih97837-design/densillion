@@ -289,6 +289,25 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;
     case Flag::diag_tree_verify: diag.exp["dense-tree-check"] = 1.0; break;
+    case Flag::exp: {
+        const std::string list = args.next(row.name);
+        for (size_t at = 0; at < list.size();) {
+            size_t end = list.find(',', at);
+            if (end == std::string::npos) end = list.size();
+            const std::string setting = list.substr(at, end - at);
+            at = end + 1;
+            const size_t eq = setting.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                basalt::log::error("basalt generate", "--exp needs NAME=VALUE");
+                return 2;
+            }
+            const std::string name = setting.substr(0, eq);
+            const std::string value = setting.substr(eq + 1);
+            if (name == "dmtp_case") diag.exp_case = value;
+            else diag.exp[name] = std::atof(value.c_str());
+        }
+        break;
+    }
     case Flag::no_prompt_skip: o.no_prompt_skip = true; break;
     case Flag::rope_scaling: o.rope.type = text; break;
     case Flag::rope_scale: o.rope.scale = v.real; break;

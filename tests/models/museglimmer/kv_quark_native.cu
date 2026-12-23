@@ -1,4 +1,5 @@
 // Exercise the production attention readers against an FP16 image of the same decoded QuarkKV records.
+#include "kv_quark.cuh"
 #include "basalt/kernels/seal_codec.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -20,6 +21,19 @@ namespace {
 constexpr int kHeads = 32, kKv = 2, kHd = sc::D, kRows = 8;
 constexpr int kFmt = sc::QUARK_K3V2, kRecord = kKv * sc::head_bytes(kFmt);
 constexpr int kSealed = 384, kContext = 649, kCap = 448;
+
+__global__ void compare_quark_rows(mg::SegKv cache, unsigned* mismatches) {
+    const int cell = blockIdx.x / (2 * kKv);
+    const int head = blockIdx.x / 2 % kKv;
+    const bool value = blockIdx.x % 2;
+    const bool valid = cell < kContext;
+    const int lane = (int) threadIdx.x;
+    __half scalar[4], packed[4];
+    mg::quark_row4(cache, cell, kKv, head, value, valid, lane, scalar);
+    mg::quark_row4<true>(cache, cell, kKv, head, value, valid, lane, packed);
+    for (int j = 0; j < 4; ++j)
+        if (__half_as_ushort(scalar[j]) != __half_as_ushort(packed[j])) atomicAdd(mismatches, 1u);
+}
 
 void check(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
@@ -108,6 +122,13 @@ bool check_attention() {
     mg::SegKv native{dev.upload(dk), dev.upload(dv), kCap, 0, 0, dev.upload(std::vector<mg::QuarkStore>{gpu})};
     mg::SegKv offload = native;
     offload.quark = dev.upload(std::vector<mg::QuarkStore>{ram});
+    auto* mismatches_dev = dev.upload(std::vector<unsigned>{0});
+    for (const auto& cache : {native, offload}) {
+        compare_quark_rows<<<(kContext + 1) * 2 * kKv, 32>>>(cache, mismatches_dev);
+        check(cudaGetLastError());
+    }
+    unsigned mismatches = 0;
+    check(cudaMemcpy(&mismatches, mismatches_dev, sizeof mismatches, cudaMemcpyDeviceToHost));
     // A second conversation uses a different code image and dense tail.
     prepare(k, dk, compressed, cb, signs, false, rng);
     prepare(v, dv, compressed, cb, signs, true, rng);
@@ -205,9 +226,10 @@ bool check_attention() {
         if (!std::isfinite(e)) return false;
         decode_max = std::max(decode_max, e);
     }
-    std::printf("native QuarkKV: decode max abs %.6g, prompt max abs %.6g, RAM exact %d, segmented exact %d, staged exact %d\n",
-                decode_max, prompt_max, int(q_gpu == q_host), int(same_batch), int(same_prompt));
-    return q_gpu == q_host && same_batch && same_prompt && decode_max < 0.001f && prompt_max < 0.001f;
+    std::printf("native QuarkKV: decode max abs %.6g, prompt max abs %.6g, RAM exact %d, segmented exact %d, staged exact %d, "
+                "packed row mismatches %u\n", decode_max, prompt_max, int(q_gpu == q_host), int(same_batch),
+                int(same_prompt), mismatches);
+    return mismatches == 0 && q_gpu == q_host && same_batch && same_prompt && decode_max < 0.001f && prompt_max < 0.001f;
 }
 
 }  // namespace
