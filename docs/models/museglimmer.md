@@ -56,6 +56,12 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 | `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an fp16 scale per 64 channels |
 | `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
 | `nvfp4` | 3.7 KiB | 144 bytes: 128 bytes of E2M1 codes (two channels a byte) and 16 E4M3 scale bytes, a scale per 16 channels |
+| `quark` | 2.39 KiB per sealed position | K3V2 in 16-token blocks, including scales and means |
+
+Glimmer's native QuarkKV uses FP16 for the first 128 tokens, the recent range and all sliding-window layers. Prefill and
+decode read sealed records into attention tiles. `--kv quark` is available on a single GPU in release builds.
+Use `--kv-ram` to place the sealed store in pinned RAM, with the newest `--kv-ram-cache N` blocks per layer cached
+in VRAM. Full pack-level quality and performance validation for this format is pending.
 
 `nvfp4` is Meta's recipe for the release (its model card and GETTING_STARTED: global layers NVFP4 in 1x16 blocks without a
 tensor scale, sliding-window layers BF16): only the 13 global layers' cells are quantized, and the 39 rings stay fp16. A

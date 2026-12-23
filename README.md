@@ -1,21 +1,26 @@
 <h1 align="center"><img src="assets/densillion-logo.png" alt="Densillion" width="520"></h1>
 
-<p align="center"><b>Densillion v0.10.0 — Native QuarkKV inference for NVIDIA Blackwell</b></p>
+<p align="center"><b>Densillion v0.10.0 — Native QuarkKV Backend for NVIDIA Blackwell</b></p>
 
-## v0.10.0 development status
+Densillion serves Qwen4-35B-A3B and Muse Glimmer 1.5 on Windows x64 with an NVIDIA Blackwell GPU (compute capability 12.0).
+The server provides OpenAI- and Anthropic-compatible APIs and a web UI for requests, slots, hardware and logs.
 
-This branch prepares the v0.10.0 release. QuarkKV is the native Qwen4 KV backend: use `--kv quark` or omit the flag; JSON configuration uses `"kv": "quark"`. The existing RAM-backed compressed-block cache and batch decode are distinct from legacy `--kv-resident` streaming, which remains unsupported for QuarkKV. Release validation is pending. All benchmark results below retain their original measured versions.
+| Model | Default KV | Native QuarkKV | RAM offload for QuarkKV | Batch decode |
+|---|---|---|---|---|
+| [Qwen4-35B-A3B](manual/qwen4.md) | `quark` | Yes | Pinned RAM with a VRAM block cache by default, subject to available RAM | Yes |
+| [Muse Glimmer 1.5](manual/museglimmer.md) | `fp16` | Opt in with `--kv quark`. The global layers use K3V2 and the sliding-window layers keep FP16. | Opt in with `--kv-ram`. The most recent sealed blocks are cached in VRAM. | Yes |
 
-> [!IMPORTANT]
-> **Densillion is for Windows with Qwen4 only, on one GPU.** It supports Windows x64, the Qwen4-35B-A3B model and an NVIDIA
-> Blackwell GPU. Multiple GPUs are not supported. It runs no other model, and there is no Linux or macOS version. The source tree still holds code, and `docs/` still
-> holds pages, for other models and platforms from the project it was forked from: none of that is in the releases,
-> tested or supported here. Use the [manual](manual/running.md) instead. The code keeps the upstream project's name,
-> `basalt` (namespaces, `include/basalt`), and its history, so that fixes from upstream can still be merged.
+Both models require one GPU for QuarkKV. Legacy `--kv-resident` streaming is unavailable with `quark`. Glimmer's
+other release formats remain `fp16`, `fp8`, `int8` and `nvfp4`. The RTX 5090 validation matrix and Glimmer
+quality measurements are pending. The benchmark sections below describe the Qwen runs on the versions listed there.
 
-Densillion runs Qwen4-35B-A3B on one NVIDIA Blackwell GPU (compute capability 12.0, such as the RTX 5090) under Windows x64.
-The experts that do not fit in VRAM stay in system RAM, and so do QuarkKV's compressed KV blocks. The server speaks the
-OpenAI and Anthropic APIs and has a web page that shows requests, slots, hardware and logs.
+Download the [.basalt Glimmer pack](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) or the
+[Qwen4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt). Use the pack path in the [server config](manual/configuration.md)
+or pass it directly from the unpacked Windows distribution.
+
+```powershell
+.\bin\densillion.exe serve .\models\Muse-Glimmer-1.5-30B-NVFP4.basalt --kv quark --max-context 8192 --max-running 1
+```
 
 <p align="center">
   <picture>
@@ -44,7 +49,7 @@ The reference is the engine on QuarkKV's own path with nothing compressed, every
 divergence is closer to it. About 4,000 positions are scored in each case. QuarkKV is closer on continuing the text; on
 repeated passages NVFP4 is as close or closer, within what these measurements can tell apart. QuarkKV's main gain is
 the memory. The NVFP4 column also carries
-whatever differs between its kernels and the reference's. A release offers QuarkKV only; the NVFP4 column and the
+whatever differs between its kernels and the reference's. Qwen4 release builds offer QuarkKV. The NVFP4 column and the
 reference were measured with a test build.
 
 Since then:
@@ -220,13 +225,14 @@ keys. `max-context` goes up to 1,048,576, the model's native context.
 - [Running the server](manual/running.md)
 - [Configuration](manual/configuration.md)
 - [Qwen4-35B-A3B](manual/qwen4.md)
+- [Muse Glimmer 1.5](manual/museglimmer.md)
 - [The KV cache and the conversation cache](manual/cache.md)
 - [Building from source](manual/building.md)
 
 ## Building from source
 
-See [building](manual/building.md). Release builds include only the Qwen4 engine for Windows x64.
-Since the merge of upstream Basalt v0.10.0, the build also includes the Muse Glimmer 1.5 engine (`museglimmer`).
+See [building](manual/building.md). The Windows x64 package builds Qwen4 (`qwen4exp`) and Glimmer (`museglimmer`)
+with `DENSILLION_KV_TEST=OFF`. The code keeps the upstream Basalt namespaces and source layout.
 
 ## Credits
 

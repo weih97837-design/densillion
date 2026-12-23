@@ -78,8 +78,14 @@ jobs:
       - name: Build
         run: cmake --build build -j "$(nproc)"
 
-      - name: Package
-        run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+      - name: Package and verify
+        run: |
+          set -euo pipefail
+          version=$(./bin/densillion.exe --version | tr -d '\r')
+          printf '%s\n' "$version"
+          [[ "$version" == "$TAG" ]]
+          archive=$(python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist)
+          python -m zipfile -t "$archive"
 
       # the toolkit this archive was built with, for release.json
       - name: Toolkit sidecar
@@ -151,7 +157,7 @@ jobs:
           ls -l dist
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           if [ -n "$MANIFEST" ]; then gh release upload "$TAG" release.json release.json.minisig --clobber --repo "$GITHUB_REPOSITORY"; fi
-      - name: Publish a draft and announce it
+      - name: Publish the verified draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -159,6 +165,6 @@ jobs:
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
           if [ "$draft" != true ]; then echo "$TAG is already published; nothing to publish"; exit 0; fi
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
-          if gh workflow view release-discord.yml --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [ "$GITHUB_REPOSITORY" = "jesdga95/basalt" ]; then
             gh workflow run release-discord.yml --ref "$DEFAULT_BRANCH" -f tag="$TAG" --repo "$GITHUB_REPOSITORY"
           fi

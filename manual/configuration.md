@@ -52,21 +52,36 @@ Precedence: command line, then config file, then defaults. A wrong block or an u
 | Setting | Type, values | Default | What it does |
 |---|---|---|---|
 | `max-context` | tokens | 8192 | Longest context. Every slot reaches it. The KV cache grows with it. |
-| `kv` | `quark` | `quark` | KV storage: QuarkKV. |
+| `kv` | Model-specific format | Qwen4 `quark`, Glimmer `fp16` | Selects the engine KV format. Glimmer also accepts `quark`, `fp8`, `int8` and `nvfp4`. |
+| `kv-ram` | switch | Qwen4 on, Glimmer off | Store QuarkKV sealed blocks in pinned RAM. |
 | `no-kv-ram` | switch | off | Keep QuarkKV's compressed blocks in VRAM instead of system RAM. |
 | `kv-ram-cache` | blocks | 1024 | Blocks of 16 tokens a layer and conversation cached in VRAM when the blocks are in RAM. |
 | `kv-ram-grow` | switch | off | **Experimental.** The cache grows by a quarter of a conversation's blocks. |
 
-A release has one format, QuarkKV (`quark`): trellis-coded, 3 bits a value for the keys and 2 for the values, about
-4.2 KB per token, in system RAM by default ([the KV cache](cache.md#quarkkv-in-system-ram)). KV is backed on demand as
-conversations grow. `c2b` and the other formats of earlier versions are not
-accepted.
+For Glimmer on one GPU, set the format and optional RAM cache per model. Setting `kv-ram-cache` requires
+`kv-ram` on Glimmer. Qwen4 keeps its own RAM defaults and supports the experimental `kv-ram-grow` flag.
+
+```json
+{
+  "version": 2,
+  "models": [{
+    "model": "models/Muse-Glimmer-1.5-30B-NVFP4.basalt",
+    "kv": "quark",
+    "kv-ram": true,
+    "kv-ram-cache": 256,
+    "max-context": 8192,
+    "max-running": 1
+  }]
+}
+```
+
+See [QuarkKV in system RAM](cache.md#quarkkv-in-system-ram) for storage and allocation details.
 
 QuarkKV does not work with `kv-resident` (KV streaming) or with a layer split.
 
 ## Several requests at once
 
-Slots decode together in shared batch windows; each row gives the same tokens it would alone.
+Slots decode together in shared batch windows. Each slot keeps its own KV state.
 
 ## Memory and experts
 

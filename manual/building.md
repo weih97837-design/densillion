@@ -1,6 +1,6 @@
 # Building Densillion from source
 
-This page covers a source build of Densillion on Windows x64. Densillion serves one model, Qwen4-35B-A3B, so the build below compiles that model only.
+This Windows x64 build includes Qwen4-35B-A3B and Muse Glimmer 1.5.
 
 ## What you need
 
@@ -22,13 +22,14 @@ Use a Developer command prompt for x64, or run `vcvarsall.bat x64` first. The co
 ## Configure
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=qwen4exp
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DDENSILLION_KV_TEST=OFF "-DBASALT_MODELS=qwen4exp;museglimmer"
 ```
 
 - `-G Ninja` picks the Ninja generator.
 - `-DCMAKE_BUILD_TYPE=Release` is the normal release build.
 - `-DBUILD_TESTING=ON` builds the test targets. Leave it out for a plain build.
-- `-DBASALT_MODELS=qwen4exp` selects the model. The architecture id for Qwen4-35B-A3B is `qwen4exp`.
+- `-DBASALT_MODELS` selects the models. Use `qwen4exp` for Qwen4 and `museglimmer` for Glimmer.
+- `-DENSILLION_KV_TEST=OFF` enables the release flag set. Native QuarkKV is available in that build.
 
 `-DBASALT_MODELS` is required. A configure that leaves it out stops and says so. An unknown id, an empty value or no value also stops the configure and names the valid ids.
 
