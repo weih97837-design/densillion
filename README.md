@@ -6,47 +6,36 @@ The server includes browser chat and monitoring, plus OpenAI- and Anthropic-comp
 **[Download v0.10.2 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v0.10.2/densillion-v0.10.2-windows-x64.zip)** ·
 [Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v0.10.2)
 
-## Glimmer mixed-load profile
+## Glimmer 1.5 30B benchmarks on RTX 5090
 
-v0.10.2 includes [`densillion_glimmer_mixed.json`](https://github.com/weih97837-design/densillion/blob/v0.10.2/densillion_glimmer_mixed.json) for single-GPU Muse Glimmer 1.5 with DFlash2 and
-RAM-backed QuarkKV. It configures 12 slots with a 262,144-token limit per slot. With the model in the archive's
-`models` directory, start it with the bundled configuration.
+With v0.10.2, five decode requests finished in **16.79–16.83 seconds** during a 65,682-token cold prefill,
+down from **19.97–23.08 seconds** on v0.10.1-pre1. P95 gaps between streamed output events fell from
+**262.3–307.3 ms** to **60.0–60.8 ms** across the five streams. The engine spent **16.11–16.13 seconds**
+reading the prompt during mixed load, up from **10.27–10.32 seconds**.
 
-```powershell
-.\bin\densillion.exe serve --config .\densillion_glimmer_mixed.json
-```
-
-On the RTX 5070 Ti development fixture at 255 W, the slowest of five concurrent decode streams averaged
-73.2–73.7 tok/s and delivered at least 63 tok/s in the measured two-second windows. The 65,682-token cold prompt
-took 55.7–57.2 seconds to read. This used a 32-layer Glimmer fixture with DFlash2 and roughly 9K cached tokens
-per decode stream. Full-model throughput and 12 simultaneously near-full slots remain to be measured on RTX 5090.
-
-## Glimmer prefill fix in v0.10.1
-
-The release reduces per-position attention masking and stages eligible compressed KV rows in shared FP16 scratch for
-QuarkKV, INT8, NVFP4 and FP8. Staged 32-key tiles use Basalt's 12-warp attention kernel.
-
-### Production RTX 5090 validation
-
-The production Windows test of the same fixes in v0.10.1-pre1 used Muse Glimmer 1.5 30B NVFP4 with DFlash2, one RTX
-5090, and 12 slots at up to 262,144 tokens per slot. The 65,682-token prompts below were cold reads with zero reused
-tokens. Reported throughput is from the engine's prompt-read timing.
-
-| Test | v0.10.0 reference | v0.10.1-pre1 validation |
+| Metric | v0.10.1-pre1 | v0.10.2 |
 | --- | ---: | ---: |
-| Cold prefill alone, INT8 KV | | 7.94 s (8,276 tok/s) |
-| Cold prefill alone, QuarkKV in VRAM | | 8.39 s (7,830 tok/s) |
-| Cold prefill alone, QuarkKV in pinned RAM | | 8.73 s (7,525 tok/s) |
-| Cold prefill beside five decode requests, QuarkKV in pinned RAM | 296.60 s (221 tok/s) | 10.27–10.32 s (6,362–6,396 tok/s) |
-| Five decode requests alongside prefill, 7,680 generated tokens | about 310 s | 19.97–23.08 s |
-| Five decode requests alone, 7,680 generated tokens | 8.89 s | 9.12–9.88 s |
+| Mixed load, aggregate decode throughput | 332.9–384.9 tok/s | **456.5–457.5 tok/s** |
+| Mixed load, reported mean decode per slot during prefill | 30.95–31.51 tok/s | **101.91–103.56 tok/s** |
+| Mixed load, longest streamed output gap | 349.7–385.1 ms | **158.0–192.0 ms** |
+| Mixed load, HTTP time to first token for the prefill request | 10.54–10.66 s | 16.25–16.26 s |
+| Five-request decode-only throughput, streaming | 769.4–847.7 tok/s | **869.4–884.5 tok/s** |
+| Standalone cold prefill, VRAM-backed QuarkKV, engine time | 8.389 s | 8.398 s |
 
-Both cold mixed runs returned the expected long-context answer. During prefill, active decode slots averaged about
-31 tok/s each. Per-stream P95 output-event gaps were 262–307 ms, with a longest observed gap of 385 ms.
-The mixed runs used the same pack and QuarkKV settings. Conversation cache limits differed between the old reference
-and the validation configuration, and both validation runs reported zero reused prompt tokens.
+The Windows runs used the same full Muse Glimmer 1.5 30B NVFP4 pack with DFlash2 (`spec=16`),
+12 configured slots, and a limit of 262,144 tokens per slot. Each mixed run produced 7,680 decode tokens across
+five requests. The long prompt reused zero tokens and returned the expected answer in both v0.10.2 runs.
+The RTX 5090 power limit was unrecorded.
 
-## Supported models in v0.10.1
+The mixed-load comparison includes a storage change. v0.10.1-pre1 stored sealed QuarkKV blocks in pinned RAM with
+256 hot blocks per layer. The v0.10.2 deployment kept them in VRAM and enabled adaptive pacing. These figures compare
+the two tested configurations. The per-slot figures are means over the prefill interval.
+
+In a separate v0.10.2 decode-only test with 512 output tokens per request, median aggregate throughput was
+651, 930, 812, 1,036, and 1,201 tok/s for 1, 2, 4, 8, and 12 concurrent requests, respectively. All 12 requests
+completed. This concurrency test used short requests.
+
+## Supported models
 
 | Model | Model package | GPU and system memory | Default KV cache |
 | --- | --- | --- | --- |
@@ -75,6 +64,14 @@ Save [Muse-Glimmer-1.5-30B-NVFP4.basalt](https://huggingface.co/jesdga/Muse-Glim
 
 This starts one slot with an 8,192-token context and the default FP16 KV cache. Add `--kv quark` to compress older global-attention KV blocks. Add `--vision dynamic` to enable image inputs when using a pack with a vision projector.
 
+For mixed workloads, v0.10.2 includes [`densillion_glimmer_mixed.json`](https://github.com/weih97837-design/densillion/blob/v0.10.2/densillion_glimmer_mixed.json) with DFlash2,
+RAM-backed QuarkKV, adaptive pacing, and 12 slots up to 256K each. The RTX 5090 benchmark above used the
+VRAM-backed configuration described there.
+
+```powershell
+.\bin\densillion.exe serve --config .\densillion_glimmer_mixed.json
+```
+
 ### Start Qwen4-35B-A3B
 
 Save [Qwen4-35B-A3B-NVFP4.basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/blob/main/Qwen4-35B-A3B-NVFP4.basalt) under `models` and run the command below.
@@ -98,7 +95,7 @@ Open [the local dashboard](http://127.0.0.1:8080/) for chat, active slots, reque
 | Messages | `POST /v1/messages` |
 | Server status and metrics | `GET /health` and `GET /metrics` |
 
-To save launch options, put them in `densillion_config.json` and start with `.\bin\densillion.exe serve --config densillion_config.json`. Model paths in the file are relative to the file's directory. [Configuration reference](https://github.com/weih97837-design/densillion/blob/v0.10.1/manual/configuration.md)
+To save launch options, put them in `densillion_config.json` and start with `.\bin\densillion.exe serve --config densillion_config.json`. Model paths in the file are relative to the file's directory. [Configuration reference](https://github.com/weih97837-design/densillion/blob/v0.10.2/manual/configuration.md)
 
 ## QuarkKV and memory
 
@@ -108,16 +105,16 @@ QuarkKV compresses the attention cache as conversations grow. KV format and stor
 - **Qwen4-35B-A3B** uses QuarkKV in the release build. When enough system RAM is available, compressed blocks are stored in pinned RAM with a GPU block cache. Add `--no-kv-ram` to keep them in VRAM.
 - **Both models** support batch decoding. QuarkKV uses one GPU. The conversation cache can park state in RAM or on SSD for reuse across requests and restarts.
 
-See the [KV and conversation cache guide](https://github.com/weih97837-design/densillion/blob/v0.10.1/manual/cache.md) for memory budgets and storage behaviour. Earlier throughput and long-context results cover Qwen4 on the versions and hardware listed with those measurements. [Historical Qwen4 results](https://github.com/weih97837-design/densillion/blob/5c7f4c2d85c14e74a614bd99449972ff8e0a7141/README.md#quarkkv-against-an-nvfp4-kv-cache-measured-with-v083)
+See the [KV and conversation cache guide](https://github.com/weih97837-design/densillion/blob/v0.10.2/manual/cache.md) for memory budgets and storage behaviour. Earlier throughput and long-context results cover Qwen4 on the versions and hardware listed with those measurements. [Historical Qwen4 results](https://github.com/weih97837-design/densillion/blob/5c7f4c2d85c14e74a614bd99449972ff8e0a7141/README.md#quarkkv-against-an-nvfp4-kv-cache-measured-with-v083)
 
-## Documentation for v0.10.1
+## Documentation for v0.10.2
 
 | Topic | Guide |
 | --- | --- |
-| Muse Glimmer 1.5 | [Model pack, KV modes and RAM cache](https://github.com/weih97837-design/densillion/blob/v0.10.1/manual/museglimmer.md) |
-| Qwen4-35B-A3B | [Model pack, long context, drafting and media](https://github.com/weih97837-design/densillion/blob/v0.10.1/manual/qwen4.md) |
-| Server options | [Model aliases, slots, vision and network settings](https://github.com/weih97837-design/densillion/blob/v0.10.1/manual/configuration.md) |
-| Build from source | [v0.10.1 source tree](https://github.com/weih97837-design/densillion/tree/v0.10.1) · [Build instructions](https://github.com/weih97837-design/densillion/blob/v0.10.1/manual/building.md) |
+| Muse Glimmer 1.5 | [Model pack, KV modes and RAM cache](https://github.com/weih97837-design/densillion/blob/v0.10.2/manual/museglimmer.md) |
+| Qwen4-35B-A3B | [Model pack, long context, drafting and media](https://github.com/weih97837-design/densillion/blob/v0.10.2/manual/qwen4.md) |
+| Server options | [Model aliases, slots, vision and network settings](https://github.com/weih97837-design/densillion/blob/v0.10.2/manual/configuration.md) |
+| Build from source | [v0.10.2 source tree](https://github.com/weih97837-design/densillion/tree/v0.10.2) · [Build instructions](https://github.com/weih97837-design/densillion/blob/v0.10.2/manual/building.md) |
 
 ## License and credits
 
