@@ -36,19 +36,19 @@ struct PromptPath::Carve {
 };
 
 int64_t PromptPath::stage_cells(KvType kv, int64_t context) {
-    // Quark attention needs staging across the full serving context to avoid
-    // unpacking the same prefix separately for each query tile.
-    const int64_t kMaxStageCells = kv == KvType::Quark ? 256 * 1024 : 128 * 1024;
+    constexpr int64_t kMaxStageCells = 128 * 1024;
     return kv == KvType::F16 ? 0 : std::min(context, kMaxStageCells);
 }
 
 void PromptPath::layout(Carve& c, const Geometry& g, int64_t stage_cells) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     io_ = c.take<int32_t>(2 * C);
-    // Attention can borrow the projection output planes until their next write.
+    // Attention can borrow the adjacent projection output planes until their next write.
     const size_t plane = std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
     stage_bytes_ = plane * sizeof(float);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
+    x_ = c.take<float>(C * E);
+    tmp_ = c.take<float>(2 * plane);
+    mlp_ = tmp_ ? tmp_ + plane : nullptr;
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
@@ -206,6 +206,22 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
+    const bool stage = !m.cut().split() && rows >= 128 && pos0 + rows >= 4096;
+    const size_t prefix_bytes = (size_t) (pos0 + rows) * kd * sizeof(uint16_t);
+    void* extra = nullptr;
+    if (stage && m.kv_type() == KvType::Quark && prefix_bytes > stage_bytes_ && prefix_bytes <= 2 * stage_bytes_) {
+        // Borrow both adjacent planes for K. Lease V on the prompt stream so a
+        // longer prompt does not reserve memory from the KV pool at startup.
+        size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && free_bytes >= m.card_spare() + prefix_bytes) {
+            if (cudaMallocAsync(&extra, prefix_bytes, st) != cudaSuccess) {
+                cudaGetLastError();
+                extra = nullptr;
+            }
+        }
+    }
+    const auto release_stage = [st](void* p) { cudaFreeAsync(p, st); };
+    const std::unique_ptr<void, decltype(release_stage)> extended_stage(extra, release_stage);
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
     if (l0 == 0) attn_input(0);
@@ -230,10 +246,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        if (s.window == 0 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
+        if (s.window == 0 && stage) {
             a.stage_k = tmp_;
-            a.stage_v = mlp_;
-            a.stage_bytes = stage_bytes_;
+            a.stage_v = extended_stage ? extended_stage.get() : mlp_;
+            a.stage_bytes = extended_stage ? prefix_bytes : stage_bytes_;
         }
         attn_prompt(a, rows, st);
         fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
