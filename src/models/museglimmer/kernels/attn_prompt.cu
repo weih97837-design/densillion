@@ -165,6 +165,21 @@ __global__ void __launch_bounds__(256) stage_kv_to_fp16_kernel(const uint8_t* __
                               (int) threadIdx.x);
 }
 
+// Each warp expands one logical cache row, including the unsealed FP16 range and the sink.
+__global__ void __launch_bounds__(256) stage_quark_to_fp16(SegKv cache, __half* keys, __half* values, int cells, int heads) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int row = (int) blockIdx.x * (256 / 32) + (int) threadIdx.x / 32;
+    if (row >= cells * heads) return;
+    const int lane = (int) threadIdx.x % 32, cell = row / heads, head = row % heads;
+    const bool value = blockIdx.y != 0;
+    __half* out = (value ? values : keys) + (int64_t) row * HD + 4 * lane;
+    __half decoded[4];
+    quark_row4(cache, cell, heads, head, value, true, lane, decoded);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = decoded[i];
+}
+
 struct PromptArgs {
     const float* q;
     int64_t pos0;
@@ -577,7 +592,9 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
 
 template <int KF, int kKeys, int kStages>
 bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaStream_t st) {
-    const int64_t cells = std::min<int64_t>(a.kv.cap, a.pos0 + rows);
+    constexpr bool quark = KF == (int) KvType::Quark;
+    const int64_t end = a.pos0 + rows;
+    const int64_t cells = quark ? end : std::min<int64_t>(a.kv.cap, end);
     if (cells <= 0 || (16 * Cfg<(int) KvType::F16, kKeys, kStages, 0>::kCons) % G) return false;
     const int n_kv = a.sh.n_kv;
     const size_t half_bytes = (size_t) cells * n_kv * HD * sizeof(__half);
@@ -585,13 +602,20 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
     if (!p.stage_k || !p.stage_v || half_bytes > p.stage_bytes) return false;
     auto* k_out = static_cast<__half*>(p.stage_k);
     auto* v_out = static_cast<__half*>(p.stage_v);
-    const int64_t cb = kv_cell_bytes((KvType) KF, n_kv, HD);
-    const int64_t k_cs = a.kv.cs ? a.kv.cs : cb;
-    const int64_t v_cs = a.kv.vcs ? a.kv.vcs : cb;
-    const int64_t total_g8 = cells * n_kv * (HD / 8);
-    const dim3 sgrid((unsigned) ((total_g8 + 255) / 256), 2);
-    bk::launch_pdl(stage_kv_to_fp16_kernel<KF>, sgrid, dim3(256), 0, st, static_cast<const uint8_t*>(a.kv.k), k_cs,
-                   static_cast<const uint8_t*>(a.kv.v), v_cs, k_out, v_out, (int) cells, n_kv);
+    if constexpr (quark) {
+        const dim3 grid((unsigned) ((cells * n_kv + 7) / 8), 2);
+        bk::launch_pdl(stage_quark_to_fp16, grid, dim3(256), 0, st, a.kv, k_out, v_out, (int) cells, n_kv);
+        a.kv.cap = cells;
+        a.kv.quark = nullptr;
+    } else {
+        const int64_t cb = kv_cell_bytes((KvType) KF, n_kv, HD);
+        const int64_t k_cs = a.kv.cs ? a.kv.cs : cb;
+        const int64_t v_cs = a.kv.vcs ? a.kv.vcs : cb;
+        const int64_t total_g8 = cells * n_kv * (HD / 8);
+        const dim3 grid((unsigned) ((total_g8 + 255) / 256), 2);
+        bk::launch_pdl(stage_kv_to_fp16_kernel<KF>, grid, dim3(256), 0, st, static_cast<const uint8_t*>(a.kv.k), k_cs,
+                       static_cast<const uint8_t*>(a.kv.v), v_cs, k_out, v_out, (int) cells, n_kv);
+    }
     a.kv.k = k_out;
     a.kv.v = v_out;
     // Preserve physical ring capacity so wrapped sliding windows and partial reads both match inline.
@@ -613,8 +637,10 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0};
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
-    if (p.kv_type == KvType::Quark) launch<(int) KvType::Quark, 32, 3>(a, rows, G, st);
-    else if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
+    if (p.kv_type == KvType::Quark) {
+        constexpr int Q = (int) KvType::Quark;
+        if (!try_launch_staged<Q, 32, 5>(p, a, rows, G, st)) launch<Q, 32, 3>(a, rows, G, st);
+    } else if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) {
         if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
     } else if (p.kv_type == KvType::N4) {

@@ -38,7 +38,7 @@ struct PromptPath::Carve {
 int64_t PromptPath::stage_cells(KvType kv, int64_t context) {
     // Bound the shared workspace independently of the model's maximum context.
     constexpr int64_t kMaxStageCells = 128 * 1024;
-    return kv == KvType::F16 || kv == KvType::Quark ? 0 : std::min(context, kMaxStageCells);
+    return kv == KvType::F16 ? 0 : std::min(context, kMaxStageCells);
 }
 
 void PromptPath::layout(Carve& c, const Geometry& g, int64_t stage_cells) {

@@ -172,6 +172,31 @@ bool check_attention() {
     };
     const auto p_ref = prompt(ref, mg::KvType::F16);
     const auto p_quark = prompt(offload, mg::KvType::Quark);
+    const auto p_quark_gpu = prompt(native, mg::KvType::Quark);
+    constexpr size_t stage_elems = kContext * kKv * kHd;
+    p.stage_k = dev.alloc<uint16_t>(stage_elems);
+    p.stage_v = dev.alloc<uint16_t>(stage_elems);
+    p.stage_bytes = stage_elems * sizeof(uint16_t);
+    const auto mark = [&] {
+        check(cudaMemset(p.stage_k, 0xff, stage_elems * sizeof(uint16_t)));
+        check(cudaMemset(p.stage_v, 0xff, stage_elems * sizeof(uint16_t)));
+    };
+    const auto untouched = [&](const void* plane) {
+        uint16_t first = 0;
+        check(cudaMemcpy(&first, plane, sizeof first, cudaMemcpyDeviceToHost));
+        return first == 0xffff;
+    };
+    mark();
+    const auto p_staged_ram = prompt(offload, mg::KvType::Quark);
+    const bool ram_written = !untouched(p.stage_k) && !untouched(p.stage_v);
+    mark();
+    const auto p_staged_gpu = prompt(native, mg::KvType::Quark);
+    const bool gpu_written = !untouched(p.stage_k) && !untouched(p.stage_v);
+    mark();
+    --p.stage_bytes;
+    const auto p_small_stage = prompt(offload, mg::KvType::Quark);
+    const bool same_prompt = ram_written && gpu_written && untouched(p.stage_k) && untouched(p.stage_v) &&
+                             p_quark == p_staged_ram && p_quark_gpu == p_staged_gpu && p_quark == p_small_stage;
     float prompt_max = 0.f, decode_max = 0.f;
     for (size_t i = 0; i < elems; ++i) {
         if (!std::isfinite(p_quark[i]) || !std::isfinite(p_ref[i])) return false;
@@ -180,9 +205,9 @@ bool check_attention() {
         if (!std::isfinite(e)) return false;
         decode_max = std::max(decode_max, e);
     }
-    std::printf("native QuarkKV: decode max abs %.6g, prompt max abs %.6g, RAM exact %d, segmented exact %d\n",
-                decode_max, prompt_max, int(q_gpu == q_host), int(same_batch));
-    return q_gpu == q_host && same_batch && decode_max < 0.001f && prompt_max < 0.001f;
+    std::printf("native QuarkKV: decode max abs %.6g, prompt max abs %.6g, RAM exact %d, segmented exact %d, staged exact %d\n",
+                decode_max, prompt_max, int(q_gpu == q_host), int(same_batch), int(same_prompt));
+    return q_gpu == q_host && same_batch && same_prompt && decode_max < 0.001f && prompt_max < 0.001f;
 }
 
 }  // namespace
