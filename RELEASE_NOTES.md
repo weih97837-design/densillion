@@ -12,5 +12,7 @@ This Windows x64 release targets NVIDIA Blackwell (sm_120). It includes Qwen4-35
   unavailable with QuarkKV. Both models use one GPU for this format.
 - The Windows package uses the release flag set with `DENSILLION_KV_TEST=OFF`.
 
-The RTX 5090 concurrency and context matrix and full pack-level Glimmer quality measurements are pending. The
-Qwen benchmarks in the README retain their original engine versions and test conditions.
+A Windows x64 release-mode build was exercised on an RTX 5070 Ti using synthetic attention inputs and a small
+Glimmer fixture. GPU tests covered codec and attention parity, two independent batch segments, RAM/VRAM equivalence,
+KV ring wrap, and an SSD conversation restore. The RTX 5090 context/concurrency matrix and full pack-level Glimmer
+quality measurements are pending. The Qwen benchmarks in the README retain their original versions and test conditions.

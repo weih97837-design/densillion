@@ -53,10 +53,10 @@ std::vector<int32_t> greedy(model::ModelSession& s, int32_t tok, int64_t pos, in
     return out;
 }
 
-std::vector<uint8_t> save(model::ModelSession& s, int64_t pos) {
+core::CheckpointBytes save(model::ModelSession& s, int64_t pos) {
     core::RunningState rs;
     need(s.running_state(pos, true, rs), "running_state");
-    std::vector<uint8_t> bytes(rs.bytes());
+    core::CheckpointBytes bytes(rs.bytes());
     std::memcpy(bytes.data(), rs.head.data(), rs.head.size());
     std::string err;
     if (!core::running_copy_out(rs, bytes.data(), err)) {
@@ -66,7 +66,7 @@ std::vector<uint8_t> save(model::ModelSession& s, int64_t pos) {
     return bytes;
 }
 
-bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t pos) {
+bool restore(model::ModelSession& s, const core::CheckpointBytes& bytes, int64_t pos) {
     core::RunningState rs;
     if (!s.running_state(pos, false, rs).ok() || rs.bytes() != bytes.size()) return false;
     std::string err;
@@ -75,7 +75,7 @@ bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t 
 }
 
 bool disk_restore(model::ModelSession& s, const std::vector<core::ConversationKv>& kv,
-                  const std::vector<uint8_t>& state, const std::vector<int32_t>& prompt,
+                  const core::CheckpointBytes& state, const std::vector<int32_t>& prompt,
                   const std::vector<int32_t>& lead) {
     const auto path = std::filesystem::temp_directory_path() /
                       ("basalt-glimmer-quark-" + std::to_string((long long) platform::process_id()));
@@ -152,7 +152,7 @@ std::vector<int32_t> run(const std::string& pack, const char* kv, bool drafter, 
         need(s.draft_end(ids, conf, 15, nd, {}), "draft_end");
         check(nd == 15, "the drafter offers 15 drafts past the ring wrap" + at_kv);
     }
-    const std::vector<uint8_t> state = save(s, at);
+    const core::CheckpointBytes state = save(s, at);
     check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
