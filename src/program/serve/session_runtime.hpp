@@ -333,6 +333,14 @@ private:
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
+    int mixed_rounds_for_chunk();
+    struct MixedDecodeSample {
+        Clock::time_point request_start{};
+        int64_t produced = -1;
+    };
+    std::vector<MixedDecodeSample> mixed_decode_samples_;
+    Clock::time_point mixed_decode_epoch_{};
+    int mixed_rounds_ = 0;
     bool yield_admission();
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     void slot_init(BSlot& sl) override;

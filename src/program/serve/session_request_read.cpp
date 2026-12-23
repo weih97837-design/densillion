@@ -46,6 +46,23 @@ int mixed_decode_rounds() {
     return rounds;
 }
 
+int mixed_decode_target() {
+    static const int target = [] {
+        const char* value = std::getenv("DENSILLION_MIXED_DECODE_TARGET_TPS");
+        if (!value) return 0;
+        const std::string_view text(value);
+        int n = 0;
+        const auto [end, err] = std::from_chars(text.data(), text.data() + text.size(), n);
+        if (err != std::errc{} || end != text.data() + text.size() || n < 1 || n > 1000) {
+            basalt::log::warn("basalt serve", "DENSILLION_MIXED_DECODE_TARGET_TPS takes 1 to 1000");
+            return 0;
+        }
+        basalt::log::info("basalt serve", "mixed decode target per slot: %d tok/s", n);
+        return n;
+    }();
+    return target;
+}
+
 }  // namespace
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
@@ -422,6 +439,43 @@ Flow SessionRequest::read_to(int64_t to) {
     return Flow::proceed;
 }
 
+// Measure completed tokens over several prefill chunks. Track each continuing
+// decoder individually so a fast stream cannot hide starvation of a slower one.
+int SessionRequest::mixed_rounds_for_chunk() {
+    const int initial = mixed_decode_rounds();
+    const int target = mixed_decode_target();
+    if (target == 0) return initial;
+    constexpr int max_rounds = 4;
+    if (mixed_rounds_ == 0) mixed_rounds_ = std::min(initial, max_rounds);
+
+    const auto now = Clock::now();
+    const double seconds = std::chrono::duration<double>(now - mixed_decode_epoch_).count();
+    if (!mixed_decode_samples_.empty() && seconds < 0.60) return mixed_rounds_;
+
+    double slowest = std::numeric_limits<double>::infinity();
+    mixed_decode_samples_.resize(rt_.bs.size());
+    for (size_t i = 0; i < rt_.bs.size(); ++i) {
+        const auto& slot = rt_.bs[i];
+        auto& sample = mixed_decode_samples_[i];
+        if (!slot.active || slot.swapped || !slot.pend.empty()) {
+            sample = {};
+            continue;
+        }
+        if (sample.produced >= 0 && sample.request_start == slot.t0 && slot.produced >= sample.produced)
+            slowest = std::min(slowest, (slot.produced - sample.produced) / seconds);
+        sample = {slot.t0, slot.produced};
+    }
+    mixed_decode_epoch_ = now;
+    const int before = mixed_rounds_;
+    if (slowest < target * 0.95 && mixed_rounds_ < max_rounds) ++mixed_rounds_;
+    if (slowest > target * 1.15 && slowest != std::numeric_limits<double>::infinity() && mixed_rounds_ > 1)
+        --mixed_rounds_;
+    if (before != mixed_rounds_)
+        basalt::log::info("basalt serve", "mixed decode rounds: %d -> %d (slowest %.1f tok/s, target %d)",
+                          before, mixed_rounds_, slowest, target);
+    return mixed_rounds_;
+}
+
 // One chunk of a batch admission's prompt read beside the running slots: the chunk runs on a worker thread (its kernels on
 // the model's prompt stream, at the lowest priority) while this thread runs the slots' windows (at the greatest), so the
 // slots go on decoding and the chunk takes what the card has left. The chunk and the windows share no scratch and no
@@ -447,7 +501,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
     const int64_t limit = mixed_prefill_limit();
-    const int rounds = mixed_decode_rounds();
+    const int rounds = mixed_rounds_for_chunk();
     const auto budget = [&] { return std::min(basalt::model::step_tokens(rt_.last_round_rows), limit); };
     auto& credit = basalt::model::beside_credit();
     credit.store(budget());
