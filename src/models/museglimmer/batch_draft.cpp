@@ -30,7 +30,6 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const DraftGeometry& dg = w.g;
     const int B = dg.block, E = g_.n_embd;
     const int64_t V = g_.n_vocab;
-    const bool tree = count == 1 && !m_.cut().split();
     struct Block {
         int slot, drafts, row;
     };
