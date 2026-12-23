@@ -48,19 +48,19 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it). N4: NVFP4 as
 /// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
 /// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3 };
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, Quark = 4 };
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
-    return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : "fp16";
+    return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : t == KvType::Quark ? "quark" : "fp16";
 }
 /// The format a layer's cells take under --kv `t`: N4 is a hybrid (the sliding-window layers keep fp16), the others apply to
 /// every layer.
-constexpr KvType layer_kv(KvType t, bool window) { return t == KvType::N4 && window ? KvType::F16 : t; }
+constexpr KvType layer_kv(KvType t, bool window) { return window && (t == KvType::N4 || t == KvType::Quark) ? KvType::F16 : t; }
 /// Bytes of one code (I8, F8) or value (F16).
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
-constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 ? 2 : 1; }
+constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 || t == KvType::Quark ? 2 : 1; }
 constexpr int kKvGroup = 64;   ///< I8: channels a scale
 constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale
 /// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd], then for I8 the scales
@@ -77,6 +77,20 @@ constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
 
 /// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a global
 /// layer's cap is its context, so the cell is the position).
+inline constexpr int kQuarkBlock = 16;
+inline constexpr int kQuarkSink = 128;
+inline constexpr int kQuarkLag = 208;
+
+struct QuarkStore {
+    uint8_t* blocks = nullptr;       // the layer's first block
+    int64_t stride = 0;               // bytes between this layer's blocks
+    const float* codebook = nullptr;
+    const int8_t* signs = nullptr;
+    const int32_t* sealed = nullptr;  // exclusive logical position of the last sealed block
+    uint8_t* hot = nullptr;
+    int64_t hot_blocks = 0;
+};
+
 struct SegKv {
     void* k = nullptr;
     void* v = nullptr;
@@ -84,7 +98,15 @@ struct SegKv {
     /// Bytes from one cell to the next in `k` and in `v`: a conversation's caches in one range, a position's cells side by
     /// side (core::PooledKv::add_cells). 0: [cap][n_kv][hd] alone.
     int64_t cs = 0, vcs = 0;
+    const QuarkStore* quark = nullptr;
 };
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline int64_t kv_cell(const SegKv& c, int64_t pos) {
+    if (!c.quark) return pos % c.cap;
+    return pos < kQuarkSink ? pos : kQuarkSink + (pos - kQuarkSink) % (c.cap - kQuarkSink);
+}
 /// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
 /// (0: end to end).
 #if defined(__CUDACC__)
@@ -189,6 +211,11 @@ struct AttnPrompt {
     float* out = nullptr;                ///< [rows][n_head][hd]
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
+
+/// Move freshly encoded records into the layer's stable block addresses.
+void quark_store(const QuarkStore& dst, int64_t first_block, int blocks, int heads, const uint8_t* keys,
+                 const uint8_t* values, void* stream);
+void quark_set_sealed(int32_t* sealed, int32_t pos, void* stream);
 
 /// A test build's QuarkKV simulation (session_quark.cpp): the fp16 cells of `n` global layers' caches (at most kTreeLayers)
 /// as float rows and back. Row block i = (l * n_kv + h) * blocks + b holds the 16 cells first + 16 b .. of layer l's head h,

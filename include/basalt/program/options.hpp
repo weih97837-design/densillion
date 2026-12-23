@@ -58,6 +58,10 @@ struct CommonOptions {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
+    bool glimmer_quark_ram = false;
+    bool glimmer_quark_ram_given = false;
+    int64_t glimmer_quark_ram_cache = model::flag_default::kv_ram_cache;
+    bool glimmer_quark_ram_cache_given = false;
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;

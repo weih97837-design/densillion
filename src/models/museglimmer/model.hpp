@@ -7,6 +7,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/seal_codec.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -24,6 +25,12 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
+constexpr int kQuarkDenseCells = kQuarkSink + kQuarkLag + 2 * kChunk + kQuarkBlock;
+constexpr int kQuarkFormat = basalt::kernels::seal128::QUARK_K3V2;
+constexpr int kQuarkHeadBytes = basalt::kernels::seal128::head_bytes(kQuarkFormat);
+constexpr int64_t quark_blocks(int64_t positions) {
+    return positions <= kQuarkSink ? 0 : (positions - kQuarkSink + kQuarkBlock - 1) / kQuarkBlock;
+}
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
@@ -184,7 +191,7 @@ void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, uint64_t gran,
-                                  int l0 = 0, int l1 = -1, bool main = true);
+                                  int l0 = 0, int l1 = -1, bool main = true, int64_t ram_cache = -1);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions);

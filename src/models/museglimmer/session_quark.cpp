@@ -20,6 +20,7 @@
 #include "basalt/kernels/seal.hpp"
 #include "basalt/kernels/seal_codec.hpp"
 #include "basalt/model/kv_formats.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -63,7 +64,148 @@ void tell(bool on) {
 
 }  // namespace
 
+bool Session::quark_init(std::string& err) {
+    if (m_.kv_type() != KvType::Quark) return true;
+    if (g_.hd != sc::D) {
+        err = "QuarkKV requires a head dimension of 128";
+        return false;
+    }
+    int globals = 0;
+    for (int l = 0; l < g_.n_layers; ++l) if (!g_.swa[(size_t) l]) ++globals;
+    if (globals == 0) {
+        err = "QuarkKV requires global attention layers";
+        return false;
+    }
+    auto& pool = pooled_[0];
+    const size_t dense_bytes = (size_t) g_.n_kv * sc::D * sizeof(uint16_t);
+    std::vector<void*> dense;
+    const int64_t cap = std::min<int64_t>(std::max<int64_t>(m_.context(), kQuarkSink + kQuarkBlock), kQuarkDenseCells);
+    const int64_t stride = pool.add_cells(std::vector<uint64_t>((size_t) globals * 2, dense_bytes), cap, dense, err);
+    if (!stride) return false;
+    const int64_t block_bytes = (int64_t) globals * g_.n_kv * kQuarkHeadBytes;
+    uint8_t* blocks = nullptr;
+    const int64_t count = quark_blocks(m_.context());
+    const int64_t ram_cache = m_.flags().glimmer_quark_ram_cache;
+    const int64_t resident = ram_cache < 0 ? count : std::min(count, ram_cache);
+    if (resident) {
+        blocks = static_cast<uint8_t*>(pool.add(block_bytes / kQuarkBlock, resident * kQuarkBlock, err));
+        if (!blocks) return false;
+    }
+    if (ram_cache >= 0) quark_.host_bytes = (uint64_t) count * block_bytes;
+
+    bool ok = true;
+    const size_t pass = (size_t) kPassBlocks * g_.n_kv;
+    qs_.xk = (float*) alloc(pass * kBlock * sc::D * sizeof(float), ok);
+    qs_.xv = (float*) alloc(pass * kBlock * sc::D * sizeof(float), ok);
+    qs_.ck = (uint8_t*) alloc(pass * sc::block_bytes(kKeyBits), ok);
+    qs_.cv = (uint8_t*) alloc(pass * sc::block_bytes(kValueBits), ok);
+    qs_.cb = (float*) alloc(sc::CODEBOOK * sizeof(float), ok);
+    qs_.signs = (int8_t*) alloc(sc::D, ok);
+    quark_.sealed = (int32_t*) alloc(sizeof(int32_t), ok);
+    quark_.device = (QuarkStore*) alloc((size_t) globals * sizeof(QuarkStore), ok);
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for QuarkKV workspace";
+        return false;
+    }
+    quark_.layers.resize((size_t) globals);
+    for (int l = 0, i = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        const int64_t offset = (int64_t) i * g_.n_kv * kQuarkHeadBytes;
+        uint8_t* layer = blocks ? blocks + offset : nullptr;
+        quark_.layers[(size_t) i] = {ram_cache < 0 ? layer : nullptr, block_bytes, qs_.cb, qs_.signs, quark_.sealed,
+                                    ram_cache >= 0 ? layer : nullptr, ram_cache >= 0 ? resident : 0};
+        caches_[(size_t) l] = {dense[2 * i], dense[2 * i + 1], cap, stride, stride, quark_.device + i};
+        ++i;
+    }
+    float cb[sc::CODEBOOK];
+    int8_t signs[sc::D];
+    sc::build_codebook(cb);
+    sc::make_signs(signs);
+    const int32_t start = kQuarkSink;
+    if (cudaMemcpy(qs_.cb, cb, sizeof cb, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(qs_.signs, signs, sizeof signs, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(quark_.sealed, &start, sizeof start, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(quark_.device, quark_.layers.data(), quark_.layers.size() * sizeof(QuarkStore), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "initializing the QuarkKV workspace failed";
+        return false;
+    }
+    m_.set_least(pool.least_backing());
+    return true;
+}
+
+bool Session::quark_host_back(std::string& err) {
+    if (!quark_.host_bytes || quark_.host) return true;
+    bool known = false;
+    const uint64_t budget = basalt::platform::ram_budget(&known);
+    if (known && quark_.host_bytes > budget) {
+        err = "insufficient pinned RAM for QuarkKV at this context; lower --max-context or use --no-kv-ram";
+        return false;
+    }
+    uint8_t* mapped = nullptr;
+    if (cudaHostAlloc((void**) &quark_.host, quark_.host_bytes, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &mapped, quark_.host, 0) != cudaSuccess) {
+        quark_host_trim();
+        cudaGetLastError();
+        err = "allocating mapped pinned RAM for QuarkKV failed";
+        return false;
+    }
+    const size_t bytes = (size_t) g_.n_kv * kQuarkHeadBytes;
+    for (size_t i = 0; i < quark_.layers.size(); ++i) quark_.layers[i].blocks = mapped + i * bytes;
+    if (cudaMemcpy(quark_.device, quark_.layers.data(), quark_.layers.size() * sizeof(QuarkStore), cudaMemcpyHostToDevice) != cudaSuccess) {
+        quark_host_trim();
+        err = "initializing the RAM QuarkKV block directory failed";
+        return false;
+    }
+    return true;
+}
+
+void Session::quark_host_trim() {
+    if (!quark_.host) return;
+    cudaFreeHost(quark_.host);
+    quark_.host = nullptr;
+    for (QuarkStore& layer : quark_.layers) layer.blocks = nullptr;
+}
+
+bool Session::quark_advance(int64_t pos, cudaStream_t st, std::string& err) {
+    const int64_t target = std::max<int64_t>(kQuarkSink, (pos - kQuarkLag) / kBlock * kBlock);
+    // A new conversation replaces the old sealed prefix. A checkpoint restores its own sealed extent.
+    int64_t done = pos == 0 ? kQuarkSink : quark_.done;
+    if (done > std::max<int64_t>(pos, kQuarkSink)) {
+        err = "rewind crosses the QuarkKV sealed prefix; restore its saved cells first";
+        return false;
+    }
+    try {
+        for (int l = 0, i = 0; l < g_.n_layers; ++l) {
+            if (g_.swa[(size_t) l]) continue;
+            const QuarkStore& store = quark_.layers[(size_t) i++];
+            if (done >= target) continue;
+            KvSim s;
+            s.n = 1;
+            s.n_kv = g_.n_kv;
+            s.c[0] = caches_[(size_t) l];
+            for (int64_t first = done; first < target;) {
+                const int n = (int) std::min<int64_t>(kPassBlocks, (target - first) / kBlock);
+                const int nb = s.n_kv * n;
+                kv_sim_gather(s, first, n, qs_.xk, qs_.xv, st);
+                bk::seal128_encode_blocks(qs_.xk, nb, kKeyBits, qs_.cb, qs_.signs, qs_.ck, st, nullptr, 1, true);
+                bk::seal128_encode_blocks(qs_.xv, nb, kValueBits, qs_.cb, qs_.signs, qs_.cv, st, nullptr, 1, true);
+                quark_store(store, (first - kQuarkSink) / kBlock, n, s.n_kv, qs_.ck, qs_.cv, st);
+                first += n * kBlock;
+            }
+        }
+        const int64_t sealed = std::max(done, target);
+        if (sealed != quark_.done) quark_set_sealed(quark_.sealed, (int32_t) sealed, st);
+        quark_.done = sealed;
+    } catch (const std::exception& e) {
+        err = std::string("QuarkKV: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
 bool Session::quark_sim_init(std::string& err) {
+    if (m_.kv_type() == KvType::Quark) return true;
     qs_ = QuarkSim{};
     if (!sim_asked()) return true;
     qs_.on = m_.kv_type() == KvType::F16 && !m_.cut().split() && g_.hd == sc::D;
@@ -101,6 +243,7 @@ bool Session::quark_sim_init(std::string& err) {
 }
 
 bool Session::quark_sim(int64_t pos, cudaStream_t st, std::string& err) {
+    if (m_.kv_type() == KvType::Quark) return quark_advance(pos, st, err);
     if (!qs_.on) return true;
     if (qs_.done > pos) qs_.done = std::max(kSink, up_block(pos));   // a rewind: the cells from pos on are written again
     const int64_t to = std::max(kSink, std::max<int64_t>(0, pos - kLag) / kBlock * kBlock);
@@ -152,6 +295,7 @@ void Session::quark_sim_restored(const std::vector<core::ConversationKv>& kv, in
 }
 
 std::string Session::disk_identity_words() const {
+    if (m_.kv_type() == KvType::Quark) return "glimmer_quark_v1 k3v2 d128 sink 128 lag 208 unbiased_k unbiased_v";
     return qs_.on ? "glimmer_quark_sim k3v2 d128 sink 128 lag 208 unbiased_k unbiased_v" : std::string();
 }
 

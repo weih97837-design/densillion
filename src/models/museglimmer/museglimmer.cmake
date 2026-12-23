@@ -6,7 +6,7 @@ target_link_libraries(museglimmer_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
-  src/models/museglimmer/session_quark.cpp
+  src/models/museglimmer/session_quark.cpp src/models/museglimmer/session_quark_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
   src/models/museglimmer/batch_draft.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -68,6 +68,10 @@ if(BUILD_TESTING)
   set_tests_properties(museglimmer_attn_rowshare_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # a prototype of the decode attention over trellis-coded keys and values against attn_decode's caches: as a test, its
   # check against the decoded values alone; run without --check it prints the timings (GPU, synthetic)
+  add_executable(museglimmer_kv_quark_native tests/models/museglimmer/kv_quark_native.cu)
+  target_link_libraries(museglimmer_kv_quark_native PRIVATE museglimmer_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_kv_quark_native COMMAND museglimmer_kv_quark_native)
+  set_tests_properties(museglimmer_kv_quark_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_executable(museglimmer_kv_quark_bench tests/models/museglimmer/kv_quark_bench.cu)
   target_include_directories(museglimmer_kv_quark_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/museglimmer/kernels)
   target_link_libraries(museglimmer_kv_quark_bench PRIVATE museglimmer_kernels ${_gpu_runtime_target})

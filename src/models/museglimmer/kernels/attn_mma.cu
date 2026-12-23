@@ -10,6 +10,7 @@
 // is computed. The softmax is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
+#include "kv_quark.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -70,7 +71,7 @@ struct Cfg {
 template <int RG, int KF, int kKeys>
 struct RawLayout {
     using C = Cfg<RG, kKeys>;
-    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4;
+    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4 && KF != (int) KvType::Quark;
     static constexpr int kRow = kFrag ? C::kRowF : HD;   // a raw row's bytes
     static constexpr int kCodes = kFrag ? C::kRawCodesF : C::kRawCodes, kStage = kFrag ? C::kRawF : C::kRaw;
     static constexpr int kOff = kFrag ? 0 : 2 * C::kTile;   // the raw stages' offset
@@ -180,10 +181,22 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
         }
 
-    constexpr bool kDirect = KF == (int) KvType::F16;
+    constexpr bool kDirect = KF == (int) KvType::F16 || KF == (int) KvType::Quark;
     const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
-    const auto cell_of = [&](int key) { return tree_cell(tt, key) % cache.cap; };
-    const auto stage_tiles = [&](int tile, int buf) {   // fp16: the rows into the tiles
+    const auto cell_of = [&](int key) { return kv_cell(cache, tree_cell(tt, key)); };
+    const auto stage_tiles = [&](int tile, int buf) {
+        if constexpr (KF == (int) KvType::Quark) {
+            auto* dst = reinterpret_cast<__half*>(sm + buf * C::kTile);
+            for (int i = rg; i < 2 * kKeys; i += RG) {
+                const int key = tile * kKeys + i % kKeys;
+                const bool ok = key >= kmin && key <= kmax;
+                __half h4[4];
+                quark_row4(cache, ok ? tree_cell(tt, key) : 0, sh.n_kv, h, i >= kKeys, ok, lane, h4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) dst[i * C::kLd + lane * 4 + j] = h4[j];
+            }
+            return;
+        }
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
         __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile);
         for (int i = tid; i < n; i += C::kThreads) {
@@ -424,14 +437,15 @@ template <int RG, int KF>
 void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<RG, kDecKeys>;
     const auto kernel = attn_mma_kernel<RG, KF>;
-    const size_t smem = C::smem(KF == (int) KvType::F16, RawLayout<RG, KF, kDecKeys>::kFrag);
+    const size_t smem = C::smem(KF == (int) KvType::F16 || KF == (int) KvType::Quark, RawLayout<RG, KF, kDecKeys>::kFrag);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
 }
 
 template <int RG>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    if (a.kv_type == KvType::N4) launch_kf<RG, (int) KvType::N4>(a, rows, grid, st);
+    if (a.kv_type == KvType::Quark) launch_kf<RG, (int) KvType::Quark>(a, rows, grid, st);
+    else if (a.kv_type == KvType::N4) launch_kf<RG, (int) KvType::N4>(a, rows, grid, st);
     else if (a.kv_type == KvType::F8) launch_kf<RG, (int) KvType::F8>(a, rows, grid, st);
     else if (a.kv_type == KvType::I8) launch_kf<RG, (int) KvType::I8>(a, rows, grid, st);
     else launch_kf<RG, (int) KvType::F16>(a, rows, grid, st);

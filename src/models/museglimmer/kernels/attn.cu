@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     if (item >= sh.n_head + 2 * sh.n_kv || r >= rows) return;
     const int pos = p.pos[r];
     const SegKv& c = seg_kv(p.kv, r);
-    const int64_t cell = tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos) % c.cap;
+    const int64_t cell = kv_cell(c, tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos));
     float x[D];
     const float* src;
     int kind;   // 0 q, 1 k, 2 v
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     }
     const int64_t cs = kind == 2 ? c.vcs : c.cs;
     uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
-    if (p.kv_type == KvType::F16) {
+    if (p.kv_type == KvType::F16 || p.kv_type == KvType::Quark) {
         __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
         o[0] = __floats2half2_rn(x[0], x[1]);
         o[1] = __floats2half2_rn(x[2], x[3]);
@@ -243,8 +243,8 @@ __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const int n4 = cb / 4;
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((t.w0 + k) % c.cap) * stride);
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + kv_cell(c, t.w0 + t.path[k]) * stride);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(base + kv_cell(c, t.w0 + k) * stride);
         for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
         __syncthreads();
     }

@@ -204,6 +204,21 @@ private:
         uint8_t *ck = nullptr, *cv = nullptr;
         int8_t* signs = nullptr;
     };
+    struct NativeQuark {
+        int64_t done = kQuarkSink;
+        int32_t* sealed = nullptr;
+        QuarkStore* device = nullptr;
+        uint8_t* host = nullptr;
+        uint64_t host_bytes = 0;
+        std::vector<QuarkStore> layers;
+    } quark_;
+    bool quark_init(std::string& err);
+    bool quark_advance(int64_t pos, cudaStream_t st, std::string& err);
+    bool quark_host_back(std::string& err);
+    void quark_host_trim();
+    size_t quark_cells_bytes(int64_t positions) const;
+    model::Result save_quark_cells(std::vector<core::ConversationKv>& kv, int64_t positions);
+    model::Result restore_quark_cells(const std::vector<core::ConversationKv>& kv, int64_t positions);
     bool quark_sim_init(std::string& err);
     bool quark_sim(int64_t pos, cudaStream_t st, std::string& err);
     void quark_sim_save(std::vector<core::ConversationKv>& kv, int64_t positions) const;

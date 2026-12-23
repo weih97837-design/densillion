@@ -36,19 +36,27 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
 constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMiB;   // the default reserve
 
-// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
+// The adapter validates the format before model loading.
 KvType kv_type_of(const std::string& kv) {
-    return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
+    return kv == "quark" ? KvType::Quark : kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
 
 // A cell of a window layer (`window`) or a global one under --kv `kv`
 uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 
 // One conversation's caches and fixed region at `context` positions.
-uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int64_t ram_cache) {
     uint64_t n = pool_fixed_bytes(g, drafter);
-    for (int l = 0; l < g.n_layers; ++l)
-        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
+    for (int l = 0; l < g.n_layers; ++l) {
+        const bool window = g.swa[(size_t) l];
+        if (kv == KvType::Quark && !window) {
+            n += 2 * cell_bytes(g, kv, false) * std::min<int64_t>(context, kQuarkDenseCells);
+            const int64_t blocks = quark_blocks(context);
+            n += (uint64_t) (ram_cache < 0 ? blocks : std::min(blocks, ram_cache)) * g.n_kv * kQuarkHeadBytes;
+        } else {
+            n += 2 * cell_bytes(g, kv, window) * (window ? (uint64_t) ring_cells(g) : (uint64_t) context);
+        }
+    }
     return n;
 }
 
@@ -59,6 +67,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     ring.clear();
     ring_cap = ring_cells(g);
     for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
+        if (kv == KvType::Quark && !g.swa[(size_t) l]) continue;
         std::vector<uint64_t>& to = g.swa[(size_t) l] ? ring : full;
         to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
         to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
@@ -86,7 +95,7 @@ void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, uint64_t gran, int l0, int l1,
-                                  bool main) {
+                                  bool main, int64_t ram_cache) {
     const Geometry& g = pack.geo;
     std::vector<uint64_t> full, ring;
     int64_t ring_cap = 0;
@@ -97,12 +106,22 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
         return n;
     };
     const uint64_t fixed = main ? pool_fixed_bytes(g, drafter) : 0, full_b = stride(full), ring_b = stride(ring);
+    uint64_t quark_dense = 0, quark_block = 0;
+    if (kv == KvType::Quark) for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
+        if (g.swa[(size_t) l]) continue;
+        quark_dense += 2 * cell_bytes(g, kv, false);
+        quark_block += (uint64_t) g.n_kv * kQuarkHeadBytes;
+    }
+    const int64_t blocks = quark_blocks(context);
+    const int64_t stored_cells = (ram_cache < 0 ? blocks : std::min(blocks, ram_cache)) * kQuarkBlock;
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
     s.plan.conv = [=](int64_t p) {
         return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
-               core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
+               core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran) +
+               core::kv_pages((uint64_t) std::min<int64_t>(p, kQuarkDenseCells) * quark_dense, gran) +
+               core::kv_pages((uint64_t) std::min(p, stored_cells) * (quark_block / kQuarkBlock), gran);
     };
     return s;
 }
@@ -265,6 +284,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cudaGetDevice(&device_);
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
+    if (kv_ == KvType::Quark && req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1)
+        return {model::Status::Refused, "museglimmer: --kv quark requires a single GPU"};
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     // [split] the cut before the weights: each layer's weights and cells on its card
@@ -375,11 +396,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
-    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
+    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), req.glimmer_quark_ram_cache);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), gran);
+    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), gran, 0, -1, true, req.glimmer_quark_ram_cache);
     floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
@@ -459,7 +480,8 @@ uint64_t MuseGlimmerModel::position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
+        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card))
+            n += kv_ == KvType::Quark ? (uint64_t) g.n_kv * kQuarkHeadBytes / kQuarkBlock : 2 * cell_bytes(g, kv_, false);
     return n;
 }
 
@@ -533,14 +555,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess);
     const bool drafter = req.draft && g.draft.layers > 0;
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
+    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, req.glimmer_quark_ram_cache);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
+        if (!g.swa[(size_t) l])
+            c.kv_per_token += kv == KvType::Quark ? (uint64_t) g.n_kv * kQuarkHeadBytes / kQuarkBlock : 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
-    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
+    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter,
+                                                        core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true,
+                                                        req.glimmer_quark_ram_cache);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {

@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 b4156b617fac1018cd6e48cf5f6617a18ab22438fe74e690b720029d2c32a95d
+// table sha256 d15a356c9cbafc874ab89f878aeef23abc6341f20b0d7c2fd5570822409cc278
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -82,8 +82,8 @@ BASALT_FLAG(image_at, "--image-at", I64, true, false, 0x0, 0x0, 0, "", "", "basa
 BASALT_FLAG(image_pad_id, "--image-pad-id", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv, "--kv", String, false, false, 0x6ff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(kv_ram, "--kv-ram", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(kv_ram_cache, "--kv-ram-cache", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_ram, "--kv-ram", Switch, false, false, 0x401, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_ram_cache, "--kv-ram-cache", I64, false, false, 0x401, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_ram_grow, "--kv-ram-grow", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
@@ -96,7 +96,7 @@ BASALT_FLAG(more_samplers, "--more-samplers", Choice, true, false, 0x0, 0x0, 0, 
 BASALT_FLAG(mtp_max_t, "--mtp-max-t", Int, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(mtp_window, "--mtp-window", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_capture, "--no-capture", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(no_kv_ram, "--no-kv-ram", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(no_kv_ram, "--no-kv-ram", Switch, false, false, 0x401, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_pool, "--no-pool", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_prompt_skip, "--no-prompt-skip", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_prompt_split, "--no-prompt-split", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")

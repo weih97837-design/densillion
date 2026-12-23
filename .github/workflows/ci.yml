@@ -177,6 +177,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DWERROR="$WERROR"
           -DBASALT_MODELS="qwen4exp;museglimmer"
+          -DDENSILLION_KV_TEST=OFF
           -DBUILD_TESTING=ON
           -DCMAKE_CUDA_ARCHITECTURES=${{ runner.arch == 'ARM64' && '121' || '120' }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
@@ -195,6 +196,7 @@ jobs:
           name: gpu-bench-${{ matrix.os }}
           path: |
             build/**/museglimmer_kv_quark_bench.exe
+            build/**/museglimmer_kv_quark_native.exe
             build/**/museglimmer_attn_rowshare_parity.exe
             build/**/seal_gpu_parity.exe
             build/**/seal_read_parity.exe

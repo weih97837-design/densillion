@@ -19,8 +19,14 @@ basalt_check_host_compiler()
 include(cmake/target_arch.cmake)
 # The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
+set(BASALT_PACKAGE_VERSION "${PROJECT_VERSION}" CACHE STRING "Version printed by the packaged binaries")
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" _basalt_package_base "${BASALT_PACKAGE_VERSION}")
+if(NOT _basalt_package_base STREQUAL PROJECT_VERSION OR
+   NOT BASALT_PACKAGE_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$")
+  message(FATAL_ERROR "BASALT_PACKAGE_VERSION must match project version ${PROJECT_VERSION}, optionally with a prerelease suffix")
+endif()
 file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
-     CONTENT "#define BASALT_VERSION \"@PROJECT_VERSION@\"\n" @ONLY)
+     CONTENT "#define BASALT_VERSION \"@BASALT_PACKAGE_VERSION@\"\n" @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

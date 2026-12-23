@@ -122,6 +122,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
+    quark_host_trim();
     graphs_.clear();
     split_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
@@ -164,7 +165,7 @@ bool Session::init(std::string& err) {
                 c.k = ring_at[ring_next++];
                 c.v = ring_at[ring_next++];
                 c.cs = c.vcs = ring_cs;
-            } else {
+            } else if (m_.kv_type() != KvType::Quark) {
                 c.cap = m_.context();
                 c.k = full_at[full_next++];
                 c.v = full_at[full_next++];
@@ -223,7 +224,7 @@ bool Session::init(std::string& err) {
         m_.shared() = sh_;
     }
     x_ = sh_.get();
-    if (!quark_sim_init(err)) return false;   // (a test build's switch; off: nothing)
+    if (!quark_init(err) || !quark_sim_init(err)) return false;
     return !m_.cut().split() || split_init(err);
 }
 

@@ -6,6 +6,7 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
 #include "models/museglimmer/model.hpp"
@@ -56,7 +57,20 @@ public:
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"quark"}}; }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& v, model::FlagArgs&,
+                    program::CommonOptions& o, int&) const override {
+        using model::Flag;
+        if (row.id == Flag::kv_ram || row.id == Flag::no_kv_ram) {
+            o.glimmer_quark_ram = row.id == Flag::kv_ram;
+            o.glimmer_quark_ram_given = true;
+            return true;
+        }
+        if (row.id != Flag::kv_ram_cache) return false;
+        o.glimmer_quark_ram_cache = v.number;
+        o.glimmer_quark_ram_cache_given = true;
+        return true;
+    }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
@@ -64,6 +78,19 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        if (o.kv == "quark" && o.gpus.mode == program::GpuMode::Split && o.gpus.cards.size() > 1) {
+            basalt::log::error("basalt museglimmer", "--kv quark requires a single GPU");
+            return 2;
+        }
+        if ((o.glimmer_quark_ram_given || o.glimmer_quark_ram_cache_given) && o.kv != "quark") {
+            basalt::log::error("basalt museglimmer", "RAM KV options require --kv quark");
+            return 2;
+        }
+        if (o.glimmer_quark_ram_cache_given &&
+            (!o.glimmer_quark_ram || o.glimmer_quark_ram_cache < 0 || o.glimmer_quark_ram_cache > 262144)) {
+            basalt::log::error("basalt museglimmer", "--kv-ram-cache requires --kv-ram and takes 0 to 262144 blocks");
+            return 2;
+        }
         const int block = draft_block(o.model);
         if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {
             basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);

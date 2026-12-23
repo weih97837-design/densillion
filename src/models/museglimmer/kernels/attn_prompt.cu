@@ -10,6 +10,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
+#include "kv_quark.cuh"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -123,6 +124,7 @@ constexpr int kConsumers = 7;   // a block's computing warps; one more stages (f
 template <int KF, int kKeys, int kStages, int kRawStages>
 struct Cfg {
     static constexpr bool kDirect = KF == (int) KvType::F16;
+    static constexpr bool kQuark = KF == (int) KvType::Quark;
     static constexpr int kThreads = (kConsumers + 1) * 32;
     static constexpr int kStage = 2 * kKeys * HD * 2;   // bytes: a tile's keys then its values (fp16, swizzled)
     // a raw stage (int8, E4M3): the keys' codes, the values' codes, then (int8) each row's 16 bytes of scales
@@ -131,7 +133,7 @@ struct Cfg {
     static constexpr int kRawCodes = 2 * kKeys * kRowB;
     static constexpr int kRaw = kRawCodes + (KF == (int) KvType::I8 || KF == (int) KvType::N4 ? 2 * kKeys * 16 : 0);
     static constexpr int kRawAt = kStages * kStage;
-    static constexpr int kBarAt = kRawAt + (kDirect ? 0 : kRawStages * kRaw);
+    static constexpr int kBarAt = kRawAt + (kDirect || kQuark ? 0 : kRawStages * kRaw);
     static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages) * 8; }   // then the barriers
 };
 
@@ -171,6 +173,23 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         const int c = tile * kKeys - kbase;
         return c >= cap ? c - cap : c;
     };
+    if constexpr (C::kQuark) if (wp == kConsumers) {
+        for (int i = 0; t0 + i <= t1; ++i) {
+            const int s = i % kStages;
+            if (i >= kStages) bar_wait(empty + s, (unsigned) ((i / kStages - 1) & 1));
+            auto* dst = reinterpret_cast<__half*>(sm + s * C::kStage);
+            for (int r = 0; r < 2 * kKeys; ++r) {
+                const int key = (t0 + i) * kKeys + r % kKeys;
+                __half h4[4];
+                quark_row4(cache, key, n_kv, h, r >= kKeys, key >= kmin && key <= kmax, lane, h4);
+                const int at = (r >= kKeys ? kKeys * HD : 0) + sw<kKeys>(r % kKeys, lane * 4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) dst[at + j] = h4[j];
+            }
+            bar_arrive(full + s);
+        }
+        return;
+    }
     if (wp == kConsumers && C::kDirect) {
         if (lane != 0) return;   // the producer: tile i into stage i % kStages once its last use is released
         for (int i = 0; t0 + i <= t1; ++i) {
@@ -185,7 +204,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         }
         return;
     }
-    if constexpr (!C::kDirect) if (wp == kConsumers) {   // int8, E4M3: tile i's raw rows into raw stage i % kRawStages (lane
+    if constexpr (!C::kDirect && !C::kQuark) if (wp == kConsumers) {   // int8, E4M3: tile i's raw rows into raw stage i % kRawStages (lane
                                                        // 0), converted into stage i % kStages by the warp
         const auto fetch = [&](int i) {
             if (lane != 0) return;
@@ -440,7 +459,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         const cuuint64_t ks[2] = {HD * 2, (cuuint64_t) kv.cs}, vs[2] = {HD * 2, (cuuint64_t) kv.vcs};
         a.kmap = encode(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, kv.k, dim, ks, box, CU_TENSOR_MAP_SWIZZLE_128B);
         a.vmap = encode(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, kv.v, dim, vs, box, CU_TENSOR_MAP_SWIZZLE_128B);
-    } else {
+    } else if constexpr (!C::kQuark) {
         const cuuint64_t rb = C::kRowB;   // a head's bytes of a row
         const cuuint64_t dim[3] = {rb, nkv, cells};
         const cuuint32_t box[3] = {(cuuint32_t) rb, 1, kKeys};
@@ -476,7 +495,8 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
     // tiles of 48 keys (32 from an int8 cache, its conversion the slower), as many stages as fit one block an SM
-    if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
+    if (p.kv_type == KvType::Quark) launch<(int) KvType::Quark, 32, 3>(a, rows, G, st);
+    else if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) launch<I8, 32, 4, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::N4) launch<N4, 32, 4, 3>(a, rows, G, st);
     else launch<F8, 48, 3, 2>(a, rows, G, st);

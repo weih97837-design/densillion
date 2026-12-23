@@ -37,7 +37,7 @@
 "                       of VRAM a token less, a few percent slower. Without room in RAM for every\n"
 "                       slot's whole context (and as much again free), they stay in VRAM\n"
 "  --kv-ram-cache N     blocks of 16 tokens a layer and conversation cached in VRAM (default 1024,\n"
-"                       about 60 MB a conversation, held from the start; 0: none, much slower)\n"
+"                       0: read sealed blocks directly from RAM)\n"
 "  --kv-ram-grow        experimental: that cache grows by a quarter of the conversation's blocks\n"
 "  --serve              stay resident and take requests on stdin (the server's mode)\n"
 "  --exp NAME=VALUE[,...]  diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\n"

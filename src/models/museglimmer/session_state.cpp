@@ -71,6 +71,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
+    if (m_.kv_type() == KvType::Quark) return quark_cells_bytes(positions);
     size_t n = 0;
     for (int l = 0; l < g_.n_layers; ++l)
         if (!g_.swa[(size_t) l]) n += 2 * (size_t) positions * cell_bytes();
@@ -81,6 +82,7 @@ size_t Session::cells_bytes(int64_t positions) const {
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
+    if (m_.kv_type() == KvType::Quark) return save_quark_cells(kv, positions);
     cudaStreamSynchronize(stream_);
     if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     kv.clear();
@@ -114,6 +116,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
+    if (m_.kv_type() == KvType::Quark) return restore_quark_cells(kv, positions);
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     cudaStreamSynchronize(stream_);
     draft_reset(positions);
@@ -144,6 +147,10 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
+    if (positions > kQuarkSink + kQuarkLag) {
+        std::string err;
+        if (!quark_host_back(err)) return {model::Status::Refused, "museglimmer: " + err};
+    }
     for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
         bool refused = false;
         std::string err;
@@ -159,6 +166,7 @@ void Session::kv_trim(int64_t positions) {
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
         split_sync();
+        quark_host_trim();
         graphs_.clear();
         direct_.clear();
         split_graphs_.clear();
