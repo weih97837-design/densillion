@@ -2,7 +2,34 @@
 // the read of its windows.
 #include "session_runtime.hpp"
 
+#include <charconv>
+#include <cstdlib>
+#include <string_view>
+
 namespace basalt::program::serve {
+
+namespace {
+
+int64_t mixed_prefill_limit() {
+    static const int64_t limit = [] {
+        constexpr auto normal = basalt::model::kStepTokens;
+        const char* value = std::getenv("DENSILLION_MIXED_PREFILL_TOKENS");
+        if (!value) return normal;
+        const std::string_view text(value);
+        int64_t budget = 0;
+        const auto [end, err] = std::from_chars(text.data(), text.data() + text.size(), budget);
+        if (err != std::errc{} || end != text.data() + text.size() || budget < 256 || budget > normal) {
+            basalt::log::warn("basalt serve", "DENSILLION_MIXED_PREFILL_TOKENS takes 256 to %lld",
+                              (long long) normal);
+            return normal;
+        }
+        basalt::log::info("basalt serve", "mixed prefill token budget per decode round: %lld", (long long) budget);
+        return budget;
+    }();
+    return limit;
+}
+
+}  // namespace
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
 // cannot back, or one while running slots wait for room, answers BWAIT: the server keeps the request queued until a slot
@@ -402,20 +429,22 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
         ~Release() { basalt::model::batch_capture_held().store(false); }
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
+    const int64_t limit = mixed_prefill_limit();
+    const auto budget = [&] { return std::min(basalt::model::step_tokens(rt_.last_round_rows), limit); };
     auto& credit = basalt::model::beside_credit();
-    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
+    credit.store(budget());
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
-                credit.load(std::memory_order_acquire) > basalt::model::step_tokens(rt_.last_round_rows) / 4) {
+                credit.load(std::memory_order_acquire) > budget() / 4) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
             if (!rt_.next_batch_window()) failed = true;
-            credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
+            credit.fetch_add(budget());
             basalt::core::progress_beat();
         } else {
             credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
