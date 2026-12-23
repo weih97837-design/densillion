@@ -29,6 +29,23 @@ int64_t mixed_prefill_limit() {
     return limit;
 }
 
+int mixed_decode_rounds() {
+    static const int rounds = [] {
+        const char* value = std::getenv("DENSILLION_MIXED_DECODE_ROUNDS");
+        if (!value) return 1;
+        const std::string_view text(value);
+        int n = 0;
+        const auto [end, err] = std::from_chars(text.data(), text.data() + text.size(), n);
+        if (err != std::errc{} || end != text.data() + text.size() || n < 1 || n > 8) {
+            basalt::log::warn("basalt serve", "DENSILLION_MIXED_DECODE_ROUNDS takes 1 to 8");
+            return 1;
+        }
+        basalt::log::info("basalt serve", "mixed decode rounds per prefill credit: %d", n);
+        return n;
+    }();
+    return rounds;
+}
+
 }  // namespace
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
@@ -430,6 +447,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
     const int64_t limit = mixed_prefill_limit();
+    const int rounds = mixed_decode_rounds();
     const auto budget = [&] { return std::min(basalt::model::step_tokens(rt_.last_round_rows), limit); };
     auto& credit = basalt::model::beside_credit();
     credit.store(budget());
@@ -443,7 +461,14 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
-            if (!rt_.next_batch_window()) failed = true;
+            // Give the ready decoders consecutive windows before replenishing prefill credit.
+            for (int round = 0; round < rounds; ++round) {
+                if (round && (done.load(std::memory_order_acquire) || !rt_.read_window_ready())) break;
+                if (!rt_.next_batch_window()) {
+                    failed = true;
+                    break;
+                }
+            }
             credit.fetch_add(budget());
             basalt::core::progress_beat();
         } else {
