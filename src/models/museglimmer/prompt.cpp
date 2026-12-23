@@ -36,8 +36,9 @@ struct PromptPath::Carve {
 };
 
 int64_t PromptPath::stage_cells(KvType kv, int64_t context) {
-    // Bound the shared workspace independently of the model's maximum context.
-    constexpr int64_t kMaxStageCells = 128 * 1024;
+    // Quark attention needs staging across the full serving context to avoid
+    // unpacking the same prefix separately for each query tile.
+    const int64_t kMaxStageCells = kv == KvType::Quark ? 256 * 1024 : 128 * 1024;
     return kv == KvType::F16 ? 0 : std::min(context, kMaxStageCells);
 }
 

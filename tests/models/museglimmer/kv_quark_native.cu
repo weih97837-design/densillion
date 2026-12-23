@@ -175,6 +175,29 @@ bool check_attention() {
     const bool same_batch = std::equal(q_batch.begin(), q_batch.begin() + elems / 2, q_gpu.begin()) &&
                             std::equal(q_batch.begin() + elems / 2, q_batch.end(), q_second.begin() + elems / 2);
 
+    const int root = pos.front();
+    const int parent[kRows] = {-1, 0, 0, 1, 2, 3, 4, 5};
+    const int depth[kRows] = {0, 1, 1, 2, 2, 3, 3, 4};
+    std::vector<int32_t> tree(kRows * mg::kTreeSlots, -1), tree_pos(kRows);
+    for (int r = 0; r < kRows; ++r) {
+        auto* table = tree.data() + r * mg::kTreeSlots;
+        table[0] = root;
+        tree_pos[r] = root + depth[r];
+        for (int node = r; node >= 0; node = parent[node])
+            table[1 + depth[node]] = root + node;
+    }
+    a.tree = dev.upload(tree);
+    a.pos = dev.upload(tree_pos);
+    a.max_keys = 16384;
+    const auto tree_gpu = decode(native, mg::KvType::Quark);
+    check(cudaMemset(a.scratch, 0xff, mg::attn_scratch_floats(kRows, kHeads, kHd) * sizeof(float)));
+    const auto tree_host = decode(offload, mg::KvType::Quark);
+    check(cudaMemset(a.scratch, 0xff, mg::attn_scratch_floats(kRows, kHeads, kHd) * sizeof(float)));
+    a.per_row = true;
+    const auto tree_per_row = decode(native, mg::KvType::Quark);
+    const auto tree_fp16 = decode(ref, mg::KvType::F16);
+    const bool same_tree = tree_gpu == tree_per_row && tree_host == tree_per_row;
+
     mg::AttnPrompt p;
     p.q = a.q;
     p.gate = a.gate;
@@ -225,11 +248,15 @@ bool check_attention() {
         const float e = std::abs(sc::from_bf16(fp16[i]) - sc::from_bf16(q_gpu[i]));
         if (!std::isfinite(e)) return false;
         decode_max = std::max(decode_max, e);
+        const float tree_e = std::abs(sc::from_bf16(tree_fp16[i]) - sc::from_bf16(tree_gpu[i]));
+        if (!std::isfinite(tree_e)) return false;
+        decode_max = std::max(decode_max, tree_e);
     }
     std::printf("native QuarkKV: decode max abs %.6g, prompt max abs %.6g, RAM exact %d, segmented exact %d, staged exact %d, "
-                "packed row mismatches %u\n", decode_max, prompt_max, int(q_gpu == q_host), int(same_batch),
-                int(same_prompt), mismatches);
-    return mismatches == 0 && q_gpu == q_host && same_batch && same_prompt && decode_max < 0.001f && prompt_max < 0.001f;
+                "tree exact %d, packed row mismatches %u\n", decode_max, prompt_max, int(q_gpu == q_host), int(same_batch),
+                int(same_prompt), int(same_tree), mismatches);
+    return mismatches == 0 && q_gpu == q_host && same_batch && same_prompt && same_tree &&
+           decode_max < 0.001f && prompt_max < 0.001f;
 }
 
 }  // namespace

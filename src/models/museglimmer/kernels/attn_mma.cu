@@ -37,6 +37,7 @@ struct MmaArgs {
     KvType kv_type = KvType::F16;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
+    bool share_tree_prefix = false;
 };
 
 void check(const char* what) {
@@ -140,6 +141,13 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const RowGroup grp = row_group(a.kv.at, rows, RG, (int) (blockIdx.y / sh.n_kv));
     const int r0 = grp.r0;
     const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+    if (a.share_tree_prefix) {
+        // The global prefix is identical for all nodes. Use a bound on the
+        // chunk width so neither launch writes a chunk owned by the other.
+        const int root = a.tree[0];
+        const int64_t prefix_chunks = root / chunk_len((int64_t) root + kTreeSlots - 1);
+        if ((ch < prefix_chunks) != (RG > 1)) return;
+    }
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
     for (int j = 0; j < RG && j < grp.n; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
@@ -465,6 +473,16 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
+    if (d.kv_type == KvType::Quark && d.tree && !d.per_row && d.sh.window == 0 && d.kv.at.n == 0 &&
+        rows > 1 && keys >= 16384) {
+        a.share_tree_prefix = true;
+        const unsigned chunks = (unsigned) chunk_bound(keys);
+        launch_kf<kDecRows, (int) KvType::Quark>(
+            a, rows, dim3(chunks, (unsigned) (row_groups(d.kv.at, rows, kDecRows) * d.sh.n_kv)), st);
+        launch_kf<1, (int) KvType::Quark>(a, rows, dim3(chunks, (unsigned) (rows * d.sh.n_kv)), st);
+        check("attn_chunks");
+        return;
+    }
     // the rows of each segment share their tiles, kDecRows a block (row_group), wherever a segment holds more than one;
     // a tree's rows each read their own keys (a row reads the window's keys from its own ancestors' cells, so the rows'
     // tiles differ), and so does every row under per_row
