@@ -8,9 +8,9 @@ The server includes browser chat and monitoring, plus OpenAI- and Anthropic-comp
 
 ## Glimmer long-context fixes in v0.10.3
 
-Native QuarkKV now keeps the staged prefill path through 256K context, including prompts past 131,072 tokens.
+Native QuarkKV can keep the staged prefill path through 256K context by borrowing GPU memory above 131,072 tokens.
 DFlash2 tree verification shares the common QuarkKV prefix across rows. The local RTX 5070 Ti development test
-used a 32-layer Glimmer fixture at 255 W. A 139,264-token input took 28.4 seconds to prefill, down from 94.3 seconds.
+used a 32-layer Glimmer fixture at 255 W. A 139,264-token input took 28.6 seconds to prefill, down from 94.3 seconds.
 QuarkKV decode improved from 27.5 to 46.2 tok/s at 32,768 tokens and from 18.0 to 33.4 tok/s at 61,440 tokens.
 Both decode tests produced the same 128 token IDs before and after the change.
 
