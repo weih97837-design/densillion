@@ -3,8 +3,23 @@
 Densillion runs **Muse Glimmer 1.5 30B** and **Qwen4-35B-A3B** locally on Windows x64 with an NVIDIA Blackwell GPU.
 The server includes browser chat and monitoring, plus OpenAI- and Anthropic-compatible APIs.
 
-**[Download v0.10.1 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v0.10.1/densillion-v0.10.1-windows-x64.zip)** ·
-[Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v0.10.1)
+**[Download v0.10.2 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v0.10.2/densillion-v0.10.2-windows-x64.zip)** ·
+[Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v0.10.2)
+
+## Glimmer mixed-load profile
+
+v0.10.2 includes [`densillion_glimmer_mixed.json`](https://github.com/weih97837-design/densillion/blob/v0.10.2/densillion_glimmer_mixed.json) for single-GPU Muse Glimmer 1.5 with DFlash2 and
+RAM-backed QuarkKV. It configures 12 slots with a 262,144-token limit per slot. With the model in the archive's
+`models` directory, start it with the bundled configuration.
+
+```powershell
+.\bin\densillion.exe serve --config .\densillion_glimmer_mixed.json
+```
+
+On the RTX 5070 Ti development fixture at 255 W, the slowest of five concurrent decode streams averaged
+73.2–73.7 tok/s and delivered at least 63 tok/s in the measured two-second windows. The 65,682-token cold prompt
+took 55.7–57.2 seconds to read. This used a 32-layer Glimmer fixture with DFlash2 and roughly 9K cached tokens
+per decode stream. Full-model throughput and 12 simultaneously near-full slots remain to be measured on RTX 5090.
 
 ## Glimmer prefill fix in v0.10.1
 
