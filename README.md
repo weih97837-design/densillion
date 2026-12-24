@@ -6,6 +6,18 @@ The server includes browser chat and monitoring, plus OpenAI- and Anthropic-comp
 **[Download v0.10.5 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v0.10.5/densillion-v0.10.5-windows-x64.zip)** ·
 [Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v0.10.5)
 
+## v0.11.1-pre1 Windows preview
+
+**[Download v0.11.1-pre1 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v0.11.1-pre1/densillion-v0.11.1-pre1-windows-x64.zip)** ·
+[Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v0.11.1-pre1)
+
+This preview brings Basalt v0.11.0's Glimmer and kernel improvements: QuarkKV decode attention shares
+its cache lookup and overlaps tile conversion, NVFP4 batch SwiGLU reuses activation loads and pairs tiles
+through 64-row windows, FP4 prefill loads adjacent weight fragments together, Windows keeps VirtualLock
+headroom and names private commit and page faults in its stall report, and KV pool admissions trim a
+read that gave way when the pool is short. The mixed profile now uses `no-kv-ram`: on an RTX 5090
+RAM-backed QuarkKV made mixed prefill 39% slower and generation after a 65K prefill about 24 tok/s.
+
 ## Glimmer short prefill and checkpoint fixes in v0.10.5
 
 Glimmer stages VRAM-backed QuarkKV for short text chunks from a 4,096-token prefix onward. New checkpoints

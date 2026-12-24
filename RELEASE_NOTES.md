@@ -1,17 +1,20 @@
-# v0.10.5
+# v0.11.1-pre1
 
-- Muse Glimmer stages VRAM-backed QuarkKV for short text chunks from a 4,096-token prefix onward.
-- New QuarkKV checkpoints save the FP16 tail so they can resume after the live FP16 ring has overwritten it. Previously saved checkpoints can require a fresh prefill after upgrading.
+Windows preview of v0.11.1. Based on the v0.10.5 line, it brings Basalt v0.11.0's Glimmer and kernel improvements.
+
+- **QuarkKV decode attention.** The decode cache lookup is shared between keys and values, and decode attention tile copies overlap their conversion.
+- **NVFP4 batch SwiGLU.** BF16 activation loads are reused across gate and up in 16-row windows, and gate/up tiles are paired through 64-row windows.
+- **FP4 prefill.** Adjacent FP4 weight fragments are loaded together.
+- **Windows memory.** Pinned RAM keeps VirtualLock headroom in the working-set minimum, and the Windows stall report names private commit and total page faults.
+- **KV pool pressure.** An admission the pool cannot back trims a read that gave way (BYIELD) to the cells it has read, and a read that gave way becomes an idle conversation when nothing runs (upstream #4064). The mixed profile keeps decode's priority: a waiting slot does not trigger preemption.
+- **Mixed profile.** `densillion_glimmer_mixed.json` now uses `no-kv-ram`. On an RTX 5090 at 300 W with the 30B pack, RAM-backed QuarkKV made mixed prefill HTTP 39% slower and generation after a 65K-token prefill fell from 123-155 to about 24 tok/s; VRAM-backed QuarkKV avoids both.
 
 ## Local verification
 
-The tests used an RTX 5070 Ti at 255 W, a 32-layer Glimmer fixture with DFlash2, and native VRAM-backed QuarkKV. The server was configured for 12 slots of up to 262,144 tokens each.
+RTX 5070 Ti at 255 W, 32-layer Glimmer fixture with DFlash2.
 
-| Workload | v0.10.4 | v0.10.5 candidate |
-| --- | ---: | ---: |
-| Net prefill for 105 new tokens after a 42,663-token cached prefix | 675–682 ms | **35 ms** |
-| Net prefill after a rewind to a checkpoint near 7,504 tokens | 798–808 ms, 7,513 tokens read | **16–17 ms, 10 tokens read** |
-
-The short continuation outputs matched. The rewind output matched the v0.10.4 result when the old version could still reuse the checkpoint. All five targeted local regressions passed.
+- The unit and parity tests pass: `kv_pool_test`, `pool_floor_room_test`, `engine_session_test`, `program_header_tests`, `museglimmer_attn_rowshare_parity`, `window_gemm_parity`, `fp4_dense_tma_test`.
+- Twelve concurrent completions (256 tokens each) through the Windows server with the mixed profile defaults reached about 460-490 tok/s aggregate.
+- The pruned fixture's draft acceptance is 41% at a 1024-token prefill, 28% at 2048, and collapses at 4096 regardless of `--kv-ram`; a full 30B pack needs more than the 16 GiB of a 5070 Ti for its dense weights.
 
 The release includes a Windows x64 ZIP and a Git source tag for self-builds.
