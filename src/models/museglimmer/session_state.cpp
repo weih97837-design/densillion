@@ -12,6 +12,13 @@ size_t Session::running_bytes() const {
                 n += (size_t) g_.window * (size_t) caches_[(size_t) l].cs;
                 break;
             }
+    if (m_.kv_type() == KvType::Quark) {
+        for (int l = 0; l < g_.n_layers; ++l)
+            if (!g_.swa[(size_t) l]) {
+                n += (kQuarkLag + kQuarkBlock - 1) * (size_t) caches_[(size_t) l].cs;
+                break;
+            }
+    }
     return n;
 }
 
@@ -59,13 +66,50 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
             st.further.push_back(std::move(later));
         }
     }
+    if (m_.kv_type() == KvType::Quark) {
+        const int64_t sealed = quark_seal_end(pos);
+        if (save && pos > 0) {
+            if (sealed < quark_.dense_from)
+                return {model::Status::Error, "museglimmer: checkpoint's QuarkKV FP16 tail is no longer resident"};
+            // Finish sealing the committed prefix so the snapshot only needs its exact FP16 tail.
+            std::string err;
+            if (quark_.done < sealed && !quark_advance(pos, 0, stream_, err))
+                return {model::Status::Error, "museglimmer: " + err};
+        }
+        if (pos > sealed) {
+            for (int l = 0; l < g_.n_layers; ++l) {
+                if (g_.swa[(size_t) l]) continue;
+                const SegKv& c = caches_[(size_t) l];
+                // Every global layer's K and V are interleaved in this one dense ring.
+                auto* base = static_cast<uint8_t*>(c.k);
+                const int64_t first = kv_cell(c, sealed), count = std::min(pos - sealed, c.cap - first);
+                st.regions.push_back({base + first * c.cs, (size_t) count * c.cs});
+                if (pos - sealed > count)
+                    st.regions.push_back({base + kQuarkSink * c.cs, (size_t) (pos - sealed - count) * c.cs});
+                break;
+            }
+        }
+    }
     st.stream = stream_;
     return {};
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
-    if (m_.kv_type() == KvType::Quark && pos > 0 && quark_seal_end(pos) < quark_.dense_from)
-        return {model::Status::Error, "museglimmer: the QuarkKV FP16 tail cannot be rewound that far"};
+    if (m_.kv_type() == KvType::Quark && pos > 0) {
+        const int64_t sealed = quark_seal_end(pos);
+        if (sealed > quark_.done)
+            return {model::Status::Error, "museglimmer: checkpoint's sealed QuarkKV prefix is missing"};
+        if (sealed != quark_.done) {
+            std::string err;
+            if (!quark_warm(sealed, err))
+                return {model::Status::Error, "museglimmer: " + err};
+            const int32_t end = (int32_t) sealed;
+            if (cudaMemcpy(quark_.sealed, &end, sizeof end, cudaMemcpyHostToDevice) != cudaSuccess)
+                return {model::Status::Error, "museglimmer: restoring the QuarkKV sealed extent failed"};
+            quark_.done = sealed;
+        }
+        quark_.dense_from = sealed;
+    }
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     stale_ = false;
     draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here

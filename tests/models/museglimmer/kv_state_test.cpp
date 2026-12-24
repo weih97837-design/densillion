@@ -141,6 +141,21 @@ std::vector<int32_t> run(const std::string& pack, const char* kv, bool drafter, 
     p.tokens = prompt.data();
     p.n_tokens = kPrompt - 1;
     p.total_tokens = kPrompt - 1;
+    const bool quark = std::string(kv) == "quark";
+    constexpr int rewind_at = 2048;
+    core::CheckpointBytes early;
+    std::vector<int32_t> early_tokens;
+    if (quark) {
+        auto prefix = p;
+        prefix.n_tokens = rewind_at;
+        need(s.prefill_chunk(prefix), "prefill to early checkpoint");
+        early = save(s, rewind_at);
+        early_tokens = greedy(s, prompt[rewind_at], rewind_at, 4);
+        check(restore(s, early, rewind_at), "the early QuarkKV checkpoint mounts before the tail wraps" + at_kv);
+        p.pos = rewind_at;
+        p.tokens += rewind_at;
+        p.n_tokens -= rewind_at;
+    }
     need(s.prefill_chunk(p), "prefill");
     const std::vector<int32_t> lead = greedy(s, prompt.back(), kPrompt - 1, 8);
     const int64_t at = kPrompt - 1 + 8;
@@ -153,7 +168,8 @@ std::vector<int32_t> run(const std::string& pack, const char* kv, bool drafter, 
         check(nd == 15, "the drafter offers 15 drafts past the ring wrap" + at_kv);
     }
     const core::CheckpointBytes state = save(s, at);
-    check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);
+    check(quark ? state.size() <= s.running_bytes() : state.size() == s.running_bytes(),
+          "the saved state fits the running-state budget" + at_kv);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
@@ -210,6 +226,11 @@ std::vector<int32_t> run(const std::string& pack, const char* kv, bool drafter, 
     }
     const std::vector<int32_t> last = greedy(s, prompt[0], end, 4);
     check(last.size() == 4 && last[0] >= 0, "the last positions still decode" + at_kv);
+    if (quark) {
+        check(restore(s, early, rewind_at), "the early QuarkKV checkpoint mounts after the FP16 tail wraps" + at_kv);
+        check(greedy(s, prompt[rewind_at], rewind_at, 4) == early_tokens,
+              "rewinding past the overwritten FP16 tail preserves greedy output" + at_kv);
+    }
     std::vector<int32_t> result = lead;
     result.insert(result.end(), first.begin(), first.end());
     result.insert(result.end(), last.begin(), last.end());
