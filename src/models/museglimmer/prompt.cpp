@@ -206,9 +206,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
-    // Stage a long VRAM-backed prefix once even for a short prompt suffix.
+    // Stage a VRAM-backed QuarkKV prefix once even for a short prompt suffix.
     const bool stage_short_quark = m.kv_type() == KvType::Quark && m.flags().glimmer_quark_ram_cache < 0 &&
-                                   pos0 >= kStandardStageCells && rows > kRows;
+                                   pos0 >= 4096 && rows > kRows;
     const bool stage = !m.cut().split() && (rows >= 128 || stage_short_quark) && pos0 + rows >= 4096;
     const size_t prefix_bytes = (size_t) (pos0 + rows) * kd * sizeof(uint16_t);
     void* extra = nullptr;
