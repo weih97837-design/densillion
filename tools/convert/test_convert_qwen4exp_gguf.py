@@ -1,5 +1,6 @@
 """The GGUF -> pack path for the GGUFs llama.cpp's converter writes for Qwen4 (Qwen4-MoE and dense Qwen4 are both arch `qwen4exp`;
-a dense one has n_expert 0): the weights it merges are split back, a dense model has no experts section.
+a dense one has n_expert 0): the weights it merges are split back, a dense model has no experts section; and what
+--sections-from takes from a pack built from the checkpoint.
 
     python3 -m unittest discover -s tools/convert -p 'test_convert_qwen4exp_gguf.py'
     BASALT_QWEN4_GGUF_DIR=<dir with moe/moe.gguf, nople/nople.gguf, dense/dense.gguf> ...   # also converts the real tiny GGUFs
@@ -102,6 +103,7 @@ class NextnTest(unittest.TestCase):
         self.assertEqual(md["qwen4exp.attention.compress_ratios"], [0, 4])
         # lists that are not per layer keep their length, even one as long as the layer count
         self.assertEqual(md["qwen4exp.ple.layers"], [1])
+        self.assertEqual(md["qwen4exp.ple.head_offsets"], [0, 7, 14])
         self.assertEqual(m.files[1].metadata, {"split.no": 1})
 
     def test_the_kept_layers_still_split_their_merged_weights(self):
@@ -117,6 +119,12 @@ class NextnTest(unittest.TestCase):
         A.for_architecture("qwen4exp").split_source(m, dict(md))
         self.assertIn("blk.2.ffn_gate_exps.weight", m.where)
         self.assertEqual(m.files[0].metadata, md)
+
+    def test_nextn_marker_in_a_main_block_is_refused_before_mutation(self):
+        m = self.model(self.tensors() + [TensorInfo("blk.1.nextn.eh_proj.weight", [128, 64], 8, "Q8_0", 800)])
+        with self.assertRaisesRegex(S.ConvertError, "blk.1"):
+            A.for_architecture("qwen4exp").split_source(m, dict(self.MD))
+        self.assertIn("blk.2.nextn.eh_proj.weight", m.where)
 
     def test_a_last_block_without_nextn_tensors_is_refused(self):
         with self.assertRaises(S.ConvertError):
@@ -160,6 +168,23 @@ class TinyGgufTest(unittest.TestCase):
         self.assertLessEqual({"blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.3.ffn_down.weight"}, tensors)
         self.assertEqual(meta["gguf_kv"]["general.architecture"], "qwen4exp")
         self.assertEqual(meta["gguf_kv"]["qwen4exp.feed_forward_length"], 384)
+
+
+class SameTokensTest(unittest.TestCase):
+    """--sections-from: the base pack's token list against the GGUF's."""
+
+    def test_unused_ids_may_be_named_either_way(self):
+        pack = ["a", "b", "<|reserved_token_2|>", "<|reserved_token_3|>"]
+        gguf = ["a", "b", "[PAD2]", "[PAD3]"]
+        self.assertTrue(convert.same_tokens(pack, gguf))
+        self.assertTrue(convert.same_tokens(gguf, pack))
+        self.assertTrue(convert.same_tokens(pack, list(pack)))
+        self.assertFalse(convert.same_tokens(pack, ["a", "b", "[PAD3]", "[PAD2]"]))   # the id must match the name
+        self.assertFalse(convert.same_tokens(pack, ["a", "c", "[PAD2]", "[PAD3]"]))
+        self.assertFalse(convert.same_tokens(pack, gguf[:3]))
+        self.assertFalse(convert.same_tokens(["a", "[PAD1]"], ["a", "x"]))
+        self.assertFalse(convert.same_tokens(None, gguf))
+        self.assertTrue(convert.same_tokens(None, None))
 
 
 class MtpLostTest(unittest.TestCase):

@@ -5,8 +5,10 @@
 #include "basalt/model/prefill_yield.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -50,6 +52,15 @@ void prompt_windows() {
     commands.clear();   // an empty queue: only the missing active slot can refuse the window
     slots[0].active = false;
     check(!prompt_window_queue(commands, slots), "no active slot: no window ready");
+
+    using basalt::program::serve::prompt_read_queue;
+    slots = {{true, false}, {false, false}};
+    commands = {"BSTOP 0", "BGEN 1 4 3,4", "BSTOP 0"};
+    check(prompt_read_queue(commands, slots) && slots[0].stop &&
+              commands == std::deque<std::string>{"BGEN 1 4 3,4", "BSTOP 0"},
+          "during a read a queued admission does not hold the running slot's window, and the stop behind it waits");
+    slots[0].active = false;
+    check(!prompt_read_queue(commands, slots) && commands.size() == 2, "during a read with no slot running: no window");
 
     using basalt::program::serve::prompt_decode_windows;
     using namespace std::chrono_literals;
@@ -97,6 +108,38 @@ void prompt_windows() {
         const PromptGridSlice b = plan_prompt_grid(8192, 25000, true, true, 4096, 8192, kInf);
         check(b.grid == 4096 && b.end == 12288 && b.between && !b.beside && b.next_n == 0,
               "active batch uses tighter window_rows with between=true and no wasted lookahead");
+        const PromptGridSlice w = plan_prompt_grid(8192, 25000, true, true, 4096, 8192, kInf, true);
+        check(w.grid == 0 && w.end == 25000 && !w.between && !w.beside && w.next_n == 0,
+              "a read shorter than the model's between minimum reads whole beside running slots");
+        const PromptGridSlice a = plan_prompt_grid(7148, 25000, true, false, 4096, 8192, kInf, true);
+        check(a.grid == 8192 && a.end == 8192, "the between minimum leaves a read with no slot running on its alone grid");
+    }
+    {
+        // A model with a least chunk: a shorter first or last one joins its neighbor, alone only.
+        const PromptGridSlice j = plan_prompt_grid(65536, 131072 + 16383, true, false, 8192, 65536, kInf, false, 16384);
+        check(j.grid == 65536 && j.end == 131072 + 16383 && j.next_n == 0, "a rest under the least chunk joins the one before it");
+        const PromptGridSlice k = plan_prompt_grid(65536, 131072 + 16384, true, false, 8192, 65536, kInf, false, 16384);
+        check(k.end == 131072 && k.next_n == 16384, "a rest of the least chunk is read on its own");
+        const PromptGridSlice f = plan_prompt_grid(0, 131072 + 100, true, false, 8192, 65536, kInf, false, 16384);
+        check(f.end == 65536 && f.next_n == 65536, "a read's earlier chunks stay on the grid");
+        const PromptGridSlice h = plan_prompt_grid(65000, 200000, true, false, 8192, 65536, kInf, false, 16384);
+        check(h.end == 131072, "a read that starts just before a grid line reads past it");
+        const PromptGridSlice o = plan_prompt_grid(65000, 132000, true, false, 8192, 65536, kInf, false, 16384);
+        check(o.end == 132000, "a short first and a short last chunk join the same one");
+        const PromptGridSlice b = plan_prompt_grid(8192, 16384 + 100, true, true, 8192, 65536, kInf, false, 16384);
+        check(b.end == 16384 && b.between, "the least chunk leaves a read beside running slots on its grid");
+    }
+    {
+        // Peer between-chunks model (window_rows=4096, alone_rows=0): chunks only when another slot decodes and span >= 2*4096.
+        const PromptGridSlice bp = plan_prompt_grid(0, 20000, true, true, 4096, 0, kInf, false);
+        check(bp.grid == 4096 && bp.end == 4096 && bp.between && !bp.beside && bp.next_n == 0,
+              "peer between-chunks slices active reads on 4096-token boundaries");
+        const PromptGridSlice bs_short = plan_prompt_grid(0, 7000, true, true, 4096, 0, kInf, true);
+        check(bs_short.grid == 0 && bs_short.end == 7000 && !bs_short.between && !bs_short.beside,
+              "peer between-chunks keeps reads under 2*4096 in one part");
+        const PromptGridSlice solo = plan_prompt_grid(0, 20000, true, false, 4096, 0, kInf, false);
+        check(solo.grid == 0 && solo.end == 20000 && !solo.between && !solo.beside,
+              "peer between-chunks with alone_rows=0 reads whole when no other slot decodes");
     }
     {
         // Models that read beside windows keep beside=true and window_rows without lookahead.
@@ -115,6 +158,24 @@ void prompt_yield() {
     check(prompt_yield_queue(commands, 1) && commands == std::deque<std::string>{"PMATCH 9", "BSTOP 2"},
           "a read finds its own yield behind pending commands without consuming them");
     check(!prompt_yield_queue(commands, 1), "one yield request parks a read once");
+
+    using basalt::program::serve::admission_can_yield;
+    using basalt::program::serve::admission_gridded;
+    check(admission_gridded(false, 0, 4, true, 1), "a lone batch admission in slot 0 reads on the canonical grid");
+    check(admission_gridded(false, 2, 4, true, 1), "a lone batch admission in a secondary slot reads on the canonical grid");
+    check(!admission_gridded(false, 0, 1, true, 1), "a one-slot server has no other slot to yield to and does not grid");
+    check(!admission_gridded(false, 0, 0, false, 1), "a non-batched run with no slots does not grid");
+    check(!admission_gridded(false, 0, 4, true, 0), "a lone admission with prompt cache off cannot yield and does not grid");
+    check(admission_gridded(true, 0, 4, true, 0), "an admission beside running slots still grids with prompt cache off");
+    check(!admission_gridded(false, -1, 4, true, 1), "a solo GEN/SGEN read is not gridded when no batch is active");
+    check(!admission_gridded(true, 0, 4, false, 1), "an already active slot does not grid");
+    check(admission_can_yield(0, 4, false, 1), "a batch admission in slot 0 can yield to BYIELD 0");
+    check(admission_can_yield(3, 4, false, 1), "a batch admission in a secondary slot can yield");
+    check(!admission_can_yield(0, 1, false, 1), "a one-slot server cannot yield to another slot");
+    check(!admission_can_yield(-1, 4, false, 1), "a non-admission request cannot yield through yield_admission");
+    check(!admission_can_yield(4, 4, false, 1), "an out-of-range slot cannot yield");
+    check(!admission_can_yield(0, 4, true, 1), "a perplexity run never yields");
+    check(!admission_can_yield(0, 4, false, 0), "a run with prompt cache off does not yield a partial read it cannot resume");
 
     using basalt::program::serve::prompt_first_windows;
     struct Slot { bool active; int produced; int max_new; bool stop = false; };
@@ -154,6 +215,21 @@ void prompt_yield() {
                                [&] { ++windows; return true; }) && windows == 0 && commands.size() == 2,
           "pending control commands retain their place before extra first windows");
 
+    using basalt::program::serve::prompt_first_windows_before_read;
+    constexpr int kNoBeside = (std::numeric_limits<int>::max)();
+    check(prompt_first_windows_before_read(true, 16384, 8192, 16384, kNoBeside),
+          "a multi-chunk between-rounds read gives newly admitted slots their first turn");
+    check(!prompt_first_windows_before_read(true, 16383, 8192, 16384, kNoBeside),
+          "a short one-part read keeps immediate batch admission");
+    check(!prompt_first_windows_before_read(false, 100000, 8192, 16384, kNoBeside),
+          "with no running sibling, no first turn is taken");
+    check(!prompt_first_windows_before_read(true, 100000, 0, 16384, kNoBeside),
+          "a model without between-rounds chunking does not take a fresh first turn");
+    check(!prompt_first_windows_before_read(true, 100000, 4096, 0, 64),
+          "a beside-decode model already overlaps chunk 1 and skips the fresh first turn");
+    check(prompt_first_windows_before_read(true, 8192, 8192, 0, kNoBeside),
+          "without a between_min_rows override, window_rows is the floor");
+
     using basalt::model::prefill_chunk_rows;
     bool same = true;
     for (int n : {65, 4097, 8193, 108691}) {
@@ -192,11 +268,85 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
         if (s != 1) return false;
     return true;
 }
+
+// --spec-accept: a slot's width from its own acceptance, the widths' set, the probes and the trim to a round's rows
+void accept_widths() {
+    using basalt::program::serve::SlotAccept;
+    using basalt::program::serve::accept_tokens;
+    using basalt::program::serve::accept_trim;
+    using basalt::program::serve::accept_width_below;
+    using basalt::program::serve::kAcceptProbeAfter;
+    using basalt::program::serve::kAcceptProbeRows;
+    using Rows = std::vector<int>;
+    check(std::fabs(accept_tokens(0.5, 3) - 1.75) < 1e-12 && accept_tokens(1.0, 16) == 16.0 && accept_tokens(0.3, 1) == 1.0,
+          "accept: a window of r rows commits 1 + p + ... + p^(r-1) tokens");
+    check(accept_width_below(16) == 8 && accept_width_below(12) == 8 && accept_width_below(3) == 2 && accept_width_below(2) == 1 &&
+              accept_width_below(1) == 1,
+          "accept: the width below is the largest power of two under it");
+    SlotAccept fresh;
+    fresh.plan(1, 12, 16);
+    check(fresh.planned && fresh.probe && fresh.rows == kAcceptProbeRows, "accept: a slot with no verified drafts probes");
+    SlotAccept one;
+    one.plan(1, 12, 1);
+    check(one.rows == 1 && !one.probe, "accept: no drafts with a one-row window");
+    // a probe that kept all three drafts: p = (3 + 2 x 0.75) / (3 + 2) = 0.9, eight rows among 12 slots
+    SlotAccept hi;
+    hi.observe(3, 3, 1);
+    hi.plan(2, 12, 16);
+    check(std::fabs(hi.rate() - 0.9) < 1e-12 && !hi.probe && hi.rows == 8, "accept: a kept probe widens the slot to 8 rows");
+    for (int r = 2; r <= 20; ++r) hi.observe(7, 7, r);
+    hi.plan(21, 12, 16);
+    check(hi.rate() > 0.99 && hi.rows == 16, "accept: drafts kept window after window take the whole window");
+    hi.plan(21, 2, 12);
+    check(hi.rows == 12, "accept: the widest width is the slot's own window");
+    // a probe that kept one draft of three: p = 0.625, one row among 12 slots, four among 2 (a slot's share of a round's
+    // base is larger with fewer slots)
+    SlotAccept lo;
+    lo.observe(3, 1, 1);
+    lo.plan(2, 12, 16);
+    check(std::fabs(lo.rate() - 0.625) < 1e-12 && lo.rows == 1, "accept: drafts that do not pay leave one row and no drafter");
+    lo.plan(2, 2, 16);
+    check(lo.rows == 4, "accept: the same slot among two slots drafts four");
+    lo.plan(1 + kAcceptProbeAfter - 1, 12, 16);
+    check(!lo.probe, "accept: no probe before kAcceptProbeAfter rounds without drafts");
+    lo.plan(1 + kAcceptProbeAfter, 12, 16);
+    check(lo.probe && lo.rows == kAcceptProbeRows, "accept: a slot that verified no drafts that long probes again");
+    // old counts fade a round at a time: a probe long after a miss reads almost only its own window
+    SlotAccept fade;
+    fade.observe(4, 0, 1);
+    fade.observe(4, 4, 101);
+    check(std::fabs(fade.rate() - 5.5 / 6.0) < 1e-4, "accept: counts fade between windows");
+    // every width any chance and slot count gives is one of 1, 2, 4, 8, 16: few compositions for the graphs
+    bool widths = true;
+    for (int n = 1; n <= 40 && widths; ++n)
+        for (int i = 0; i <= 100 && widths; ++i) {
+            SlotAccept a;
+            a.ok = 100.0 * i / 100.0;
+            a.miss = 100.0 - a.ok;
+            a.seen = 1;
+            a.plan(2, n, 16);
+            widths = a.rows == 1 || a.rows == 2 || a.rows == 4 || a.rows == 8 || a.rows == 16;
+        }
+    check(widths, "accept: widths are 1, 2, 4, 8 or 16 rows");
+    Rows t = {16, 16, 16, 16, 1};
+    accept_trim(t, 40);
+    check(t == Rows({8, 8, 8, 8, 1}), "accept: past the round's rows the widest step down a width, the later first");
+    t = {4, 1, 1};
+    accept_trim(t, 3);
+    check(t == Rows({1, 1, 1}), "accept: down to one row each");
+    t = {1, 1, 1};
+    accept_trim(t, 2);
+    check(t == Rows({1, 1, 1}), "accept: one row each stays when the slots outnumber the rows");
+    t = {8, 2, 1};
+    accept_trim(t, 64);
+    check(t == Rows({8, 2, 1}), "accept: widths within the round's rows stay");
+}
 }  // namespace
 
 int run_batch_plan_test() {
     prompt_windows();
     prompt_yield();
+    accept_widths();
     using basalt::program::serve::batch_groups;
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;
@@ -248,6 +398,23 @@ int run_batch_plan_test() {
     check(batch_fair_shares({3, 7}, 8) == Rows{3, 5}, "the window wanting less is served in full, the other takes the rest");
     check(batch_fair_shares({8, 8}, 8) == Rows{4, 4}, "equal wants split evenly");
     check(batch_fair_shares({8, 8, 8}, 8) == Rows{3, 3, 2}, "a remainder row goes to the earlier slot");
+    using basalt::program::serve::full_window_rows;
+    check(full_window_rows(8, 1) == 8 && full_window_rows(8, 2) == 4, "a slot or two split the rows evenly");
+    check(full_window_rows(8, 3) == 3, "every slot drafts: the remainder rows go to slots (3, 3, 2 after fair shares)");
+    check(full_window_rows(8, 4) == 2 && full_window_rows(12, 6) == 2, "an even split keeps its rows");
+    check(full_window_rows(8, 5) == 1 && full_window_rows(8, 7) == 1 && full_window_rows(12, 7) == 1,
+          "one row a slot stays one row: no round where only some slots draft");
+    check(full_window_rows(12, 5) == 3 && batch_fair_shares({3, 3, 3, 3, 3}, 12) == Rows{3, 3, 2, 2, 2},
+          "12 rows over 5 slots: 3, 3, 2, 2, 2");
+    check(full_window_rows(0, 3) == 1 && full_window_rows(8, 0) == 8, "no rows or no slots: one row at least");
+    using basalt::program::serve::pipeline_job_cap;
+    using basalt::program::serve::pipeline_share_slots;
+    check(pipeline_job_cap(8, 2, 4, true) == 8 && pipeline_job_cap(8, 1, 2, true) == 8,
+          "a full draft job takes the whole batch's rows, whatever the round's slots");
+    check(pipeline_job_cap(64, 2, 4, false) == 32 && pipeline_job_cap(64, 1, 3, false) == 22,
+          "a job of other models takes its share of the rows over the round's slots");
+    check(pipeline_share_slots(2, 4, true) == 2 && pipeline_share_slots(2, 4, false) == 4,
+          "a full draft job shares its rows over its own slots, others over the round's");
     check(batch_fair_shares({1, 8, 2, 8}, 8) == Rows{1, 3, 2, 2}, "small windows in full, the rest split what is left");
     bool filled = true, fair = true;
     for (int n = 1; n <= 16; ++n) {
@@ -412,6 +579,23 @@ int run_batch_plan_test() {
             any.observe_round(22, 3.0 * 22);
         }
         check(all_sound, "GroupPolicy: every window is in exactly one group within the cap");
+        // switching from a stale probe on class 0 to an uncalibrated class 1 clears stale probe state
+        basalt::program::serve::GroupPolicy stale_leak;
+        for (int i = 0; i < 168; ++i) {
+            const Groups g = stale_leak.groups({2, 2}, 64, 8);
+            stale_leak.observe_round(4, g.size() == 1 ? 4.0 : 2.0);
+        }
+        stale_leak.groups({4, 4}, 64, 8);
+        stale_leak.observe_round(8, 1.0);
+        check(stale_leak.describe().find("[1: 8.00 ") != std::string::npos,
+              "GroupPolicy: stale probe from another class does not corrupt uncalibrated class mean");
+        int single = 0;
+        for (int i = 0; i < 160; ++i) {
+            const Groups g = stale_leak.groups({4, 4}, 64, 8);
+            single += g.size() == 1;
+            stale_leak.observe_round(8, g.size() == 1 ? 1.0 : 8.0 / 7.0);
+        }
+        check(single > 120, "GroupPolicy: uncalibrated class keeps faster single group after stale probe switch");
     }
 
     {   // SpecPolicy: the slots draft while drafted rounds give more tokens a ms, and stop where one row a slot gives more
@@ -435,6 +619,68 @@ int run_batch_plan_test() {
         check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
         basalt::program::serve::SpecPolicy settled;
         check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
+        basalt::program::serve::SpecPolicy drop;
+        bool retried = false;
+        for (int i = 0; i < 640 && !retried; ++i) {
+            const bool d = drop.draft(4);
+            drop.observe(100, 100.0 / (d ? 0.28 : 0.35));
+            retried = i >= 16 && d;
+        }
+        drop.draft(4);
+        drop.observe(100, 100.0 / 0.28);
+        drop.draft(1);
+        check(retried && !drop.draft(4), "SpecPolicy: lone slot during a retry closes it cleanly");
+    }
+
+    {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
+        basalt::program::serve::DraftCost dc;
+        dc.set_experts(384, 8);
+        check(!dc.ready(), "DraftCost: starts uncalibrated");
+        check(std::fabs(dc.uniq(1) - 8.0) < 1e-9 && dc.uniq(64) < 384.0 && dc.uniq(64) > dc.uniq(16),
+              "DraftCost: uniq(R) models sublinear unique-expert saturation");
+        // Invalid observations are ignored and do not poison or calibrate the model
+        dc.observe(0, 10.0);
+        dc.observe(4, 0.0);
+        dc.observe(4, -5.0);
+        dc.observe(4, std::numeric_limits<double>::quiet_NaN());
+        dc.observe(4, std::numeric_limits<double>::infinity());
+        check(!dc.ready(), "DraftCost: invalid observations do not calibrate");
+        // Boundary inputs while uncalibrated: empty, cap < n, most == 1, and exploration rounds stay bounded
+        check(dc.shares({}, 6, 64).empty(), "DraftCost: empty joint returns empty shares");
+        const Joint asym = {{0.95, 0.90, 0.85, 0.80, 0.75}, {0.05, 0.02, 0.01, 0.005, 0.002}};
+        check(dc.shares(asym, 6, 1) == Rows({1, 1}), "DraftCost: cap < n leaves 1 row per slot");
+        check(dc.shares(asym, 1, 64) == Rows({1, 1}), "DraftCost: most == 1 leaves 1 row per slot");
+        for (int r = 0; r < 4; ++r) {
+            const Rows ex = dc.shares(asym, 6, 64);
+            check(ex.size() == 2 && ex[0] >= 1 && ex[0] <= 6 && ex[1] >= 1 && ex[1] <= 6 && ex[0] + ex[1] <= 64,
+                  "DraftCost: uncalibrated exploration stays within [1, most] and cap");
+        }
+        // Synthetic off-card MoE cost: 8 ms base + 0.15 ms/row + 0.45 ms/unique-expert, 4 ms drafter pass
+        const auto true_ms = [&](int r) { return 8.0 + 0.15 * r + 0.45 * dc.uniq(r); };
+        for (int i = 0; i < 40; ++i) {
+            const int r = 2 + (i % 10) * 4;
+            dc.observe(r, true_ms(r));
+        }
+        dc.observe_draft(4.0);
+        check(dc.ready(), "DraftCost: calibrated after 40 windows across widths");
+        check(std::fabs(dc.predict(12) - true_ms(12)) / true_ms(12) < 0.05, "DraftCost: NNLS predicts window cost within 5%");
+        // One high-confidence slot beside one low-confidence slot: high slot takes full 6-row window, low slot pruned to 1
+        const Rows sh = dc.shares(asym, 6, 64);
+        check(sh == Rows({6, 1}), "DraftCost: asymmetric slots give high-confidence slot full window and prune junk slot to 1");
+        // Zero room (cap == n) returns 1 row per slot
+        check(dc.shares(asym, 6, 2) == Rows({1, 1}), "DraftCost: cap == n leaves 1 row per slot");
+        // All-junk slots take 0 draft rows (no kSpecMin floor)
+        const Joint junk = {{0.05, 0.02, 0.01}, {0.04, 0.01, 0.005}, {0.03, 0.01, 0.005}, {0.02, 0.01, 0.002}};
+        check(dc.shares(junk, 6, 64) == Rows({1, 1, 1, 1}), "DraftCost: all low-confidence slots prune to 1 row each");
+        // Dense model (0 experts): uniq(R) == 0, NNLS converges without NaN or div-by-zero
+        basalt::program::serve::DraftCost dense;
+        dense.set_experts(0, 0);
+        for (int i = 0; i < 32; ++i) {
+            const int r = 2 + (i % 8) * 3;
+            dense.observe(r, 5.0 + 0.3 * r);
+        }
+        check(dense.ready() && std::isfinite(dense.predict(8)) && std::fabs(dense.predict(8) - 7.4) < 0.5,
+              "DraftCost: dense (0, 0) model calibrates cleanly");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

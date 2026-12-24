@@ -2,7 +2,9 @@
 
 ## Install
 
-**Densillion is for Windows with Qwen4 only:** it runs on Windows x64 only, with one NVIDIA Blackwell GPU, and serves Qwen4-35B-A3B only. There is no Linux or macOS version. You need Windows 10 1903 or newer, a GPU of compute capability 12.0 such as an RTX 5090, a CUDA 13 driver, and Python 3.12 or newer. Leave enough RAM free for the experts that do not fit in VRAM.
+The Windows x64 release serves [Qwen4-35B-A3B](qwen4.md) and [Muse Glimmer 1.5](museglimmer.md). You need
+Windows 10 1903 or newer, a Blackwell GPU of compute capability 12.0, a CUDA 13 driver, and Python 3.12 or newer.
+QuarkKV runs on one GPU. Qwen4 uses host RAM for experts that exceed VRAM, while Glimmer must fit its weights on the GPU.
 
 Download `densillion-<version>-windows-x64.zip` from https://github.com/weih97837-design/densillion/releases and unpack it. The archive holds no CUDA libraries and no Python environment.
 

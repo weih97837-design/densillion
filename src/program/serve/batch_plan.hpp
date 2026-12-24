@@ -122,6 +122,120 @@ inline std::vector<int> batch_fair_shares(const std::vector<int>& want, int cap)
     return rows;
 }
 
+/// The rows each slot's whole draft window may take in a round of `cap` rows over `slots` slots (full draft windows): an
+/// even split, and when that leaves every slot a draft (two rows or more), one row more, the windows then fitted to the
+/// round by batch_fair_shares. A split of one row a slot stays one row: a round where only some slots draft pays the
+/// drafting slots' wider window for a few slots' drafts.
+inline int full_window_rows(int cap, int slots) {
+    const int n = std::max(1, slots), even = std::max(1, cap / n);
+    return even >= 2 && cap % n != 0 ? even + 1 : even;
+}
+
+/// --spec-accept: each slot's window in a batch round from its own recent acceptance. A slot's drafts are kept one after
+/// another with a chance p of its own (SlotAccept: the drafts it kept against the windows a rejected draft cut short,
+/// fading a round at a time), so a window of r rows commits E(r) = 1 + p + ... + p^(r-1) tokens. A round costs about
+/// kAcceptBaseRows rows (the weights read once, the launches) plus its rows, and a slot that drafts kAcceptDraftRows more
+/// (its drafter block): a slot takes the width of 1, 2, 4, 8 or 16 rows (or its widest window) with the most E(r) per row
+/// of its share, E(r) / (kAcceptBaseRows / slots + r + kAcceptDraftRows), one row and no drafter when no width pays. The
+/// costs are fixed, so the widths follow the drafts' outcomes alone. A slot's width changes only every kAcceptEpoch
+/// rounds, when the number of slots running changes, or after a probe, so a round's composition (its graph) repeats; a
+/// slot that verified no drafts for kAcceptProbeAfter rounds (or never) verifies one window of kAcceptProbeRows at its next
+/// plan. Which tokens come out does not depend on the widths: they only set how many drafts a window verifies.
+constexpr double kAcceptBaseRows = 16.0, kAcceptDraftRows = 3.0;
+constexpr double kAcceptFade = 0.9;                       // the counts' weight a round later
+constexpr double kAcceptPrior = 0.75, kAcceptPriorN = 2.0;   // a slot's chance before its drafts, worth this many drafts
+constexpr int kAcceptEpoch = 16, kAcceptProbeAfter = 64, kAcceptProbeRows = 4;
+
+/// The tokens a window of `rows` rows commits when each draft is kept with chance p once the one before it was.
+inline double accept_tokens(double p, int rows) {
+    double e = 0.0, t = 1.0;
+    for (int k = 0; k < rows; ++k, t *= p) e += t;
+    return e;
+}
+
+/// The width below `rows`: the largest power of two under it (1 for 2 rows or fewer).
+inline int accept_width_below(int rows) {
+    int w = 1;
+    while (w * 2 < rows) w *= 2;
+    return w;
+}
+
+/// A slot's acceptance and its planned width (--spec-accept). An admission's `BSlot{}` starts it over.
+struct SlotAccept {
+    double ok = 0.0, miss = 0.0;   ///< drafts kept, windows a rejected draft cut short (faded to the round `seen`)
+    int64_t seen = -1;             ///< the round of its last window that verified drafts (-1: none yet)
+    int rows = 1;                  ///< the width of its next windows
+    bool planned = false;          ///< `rows` was planned since the admission
+    bool probe = false;            ///< `rows` is a probe's: planned again after one window
+    /// A window that verified `drafts` of its drafts and kept the first `kept` of them, in round `round`.
+    void observe(int drafts, int kept, int64_t round) {
+        if (drafts < 1) return;
+        if (seen >= 0) {
+            const double f = std::pow(kAcceptFade, (double) std::max<int64_t>(0, round - seen));
+            ok *= f;
+            miss *= f;
+        }
+        kept = std::clamp(kept, 0, drafts);
+        ok += kept;
+        if (kept < drafts) miss += 1.0;
+        seen = round;
+    }
+    double rate() const { return (ok + kAcceptPriorN * kAcceptPrior) / (ok + miss + kAcceptPriorN); }
+    /// The width for round `round`'s next windows among `slots` running slots, at most `most` rows.
+    void plan(int64_t round, int slots, int most) {
+        planned = true;
+        probe = false;
+        rows = 1;
+        if (most < 2) return;
+        if (seen < 0 || round - seen >= kAcceptProbeAfter) {
+            probe = true;
+            rows = std::min(kAcceptProbeRows, most);
+            return;
+        }
+        const double p = rate(), share = kAcceptBaseRows / (double) std::max(1, slots);
+        double best = 1.0 / (share + 1.0);
+        for (int w = 2;; w *= 2) {
+            const int r = std::min(w, most);
+            const double v = accept_tokens(p, r) / (share + (double) r + kAcceptDraftRows);
+            if (v > best) {
+                best = v;
+                rows = r;
+            }
+            if (r == most) break;
+        }
+    }
+};
+
+/// The slots' widths down to `cap` rows in all: the widest steps down a width at a time (the later slot on a tie), down to
+/// one row each.
+inline void accept_trim(std::vector<int>& rows, int cap) {
+    int total = 0;
+    for (const int r : rows) total += r;
+    while (total > cap && !rows.empty()) {
+        size_t w = 0;
+        for (size_t i = 1; i < rows.size(); ++i)
+            if (rows[i] >= rows[w]) w = i;
+        if (rows[w] <= 1) break;
+        const int lo = accept_width_below(rows[w]);
+        total -= rows[w] - lo;
+        rows[w] = lo;
+    }
+}
+
+/// The row cap of one job of a split pipeline's continuation (`job_slots` of `total_slots` in flight). A full draft model
+/// gives its job the whole batch: its windows are split over the job's own slots (pipeline_share_slots), not over the
+/// round's. Other models share the batch's rows over the round's slots.
+inline int pipeline_job_cap(int batch_rows, int job_slots, int total_slots, bool full_draft) {
+    if (full_draft) return batch_rows;
+    return std::max(job_slots, (batch_rows * job_slots + total_slots - 1) / total_slots);
+}
+
+/// The slots that share a job's rows (full_window_rows, and the drafts a job's slots may take): its own slots for a full
+/// draft model, else all the round's slots.
+inline int pipeline_share_slots(int job_slots, int total_slots, bool full_draft) {
+    return full_draft ? job_slots : total_slots;
+}
+
 /// The windows of `rows` packed into groups of at most `cap` rows and at most `max_segs` segments, first fit in slot
 /// order: each group starts at the first window not yet taken and takes every later one that still fits. Any window
 /// larger than `cap` runs alone in its own group rather than being dropped.
@@ -189,37 +303,39 @@ public:
         if (probe_left_ > 0 && probe_key_ == key) {   // a probe of a number whose mean was old: it holds for a few rounds
             k = probe_k_;
             last_retry_ = --probe_left_ == 0;
-        } else if (n_[key][1] >= kMinSamples) {
+        } else {
             probe_left_ = 0;
             probe_stale_ = false;
-            // one window unless a split measured clearly faster: every window repeats its fixed costs (the drafter's
-            // screen, the plan, the commit, the launches), which a near tie leaves unmeasured
-            double best = value_[key][1] * (1.0 + kClear);
-            for (int a = 2; a <= kmax; ++a)
-                if (n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
-            int unmeasured = 0;
-            for (int a = 2; a <= kmax && unmeasured == 0; ++a)
-                if (n_[key][a] < 2) unmeasured = a;
-            if (unmeasured != 0 && round_ % 8 == 0) {
-                k = unmeasured;
-            } else if (r >= due_[key]) {   // the next number: its mean follows the state too
-                last_best_ = k;
-                // every other number in turn (the retry after the best's is not always the same one: a number the retries
-                // skipped keeps a mean from a past state, a transient one included, and is never measured again)
-                int a = probe_[key];
-                do { a = a % kmax + 1; } while (a == k);
-                probe_[key] = a;
-                k = a;
-                last_retry_ = true;
-                // a number last measured long ago is measured again over a few rounds, which replace its old mean (one
-                // round at a rate of kRate would take a dozen retries, each waiting longer, to move it)
-                if (rounds_[key] - seen_[key][a] > 3 * kRefreshEvery && n_[key][a] > 0) {
-                    probe_stale_ = true;
-                    probe_key_ = key;
-                    probe_k_ = a;
-                    probe_left_ = kProbeRounds - 1;
-                    probe_seen_ = 0;
-                    last_retry_ = probe_left_ == 0;
+            if (n_[key][1] >= kMinSamples) {
+                // one window unless a split measured clearly faster: every window repeats its fixed costs (the drafter's
+                // screen, the plan, the commit, the launches), which a near tie leaves unmeasured
+                double best = value_[key][1] * (1.0 + kClear);
+                for (int a = 2; a <= kmax; ++a)
+                    if (n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
+                int unmeasured = 0;
+                for (int a = 2; a <= kmax && unmeasured == 0; ++a)
+                    if (n_[key][a] < 2) unmeasured = a;
+                if (unmeasured != 0 && round_ % 8 == 0) {
+                    k = unmeasured;
+                } else if (r >= due_[key]) {   // the next number: its mean follows the state too
+                    last_best_ = k;
+                    // every other number in turn (the retry after the best's is not always the same one: a number the retries
+                    // skipped keeps a mean from a past state, a transient one included, and is never measured again)
+                    int a = probe_[key];
+                    do { a = a % kmax + 1; } while (a == k);
+                    probe_[key] = a;
+                    k = a;
+                    last_retry_ = true;
+                    // a number last measured long ago is measured again over a few rounds, which replace its old mean (one
+                    // round at a rate of kRate would take a dozen retries, each waiting longer, to move it)
+                    if (rounds_[key] - seen_[key][a] > 3 * kRefreshEvery && n_[key][a] > 0) {
+                        probe_stale_ = true;
+                        probe_key_ = key;
+                        probe_k_ = a;
+                        probe_left_ = kProbeRounds - 1;
+                        probe_seen_ = 0;
+                        last_retry_ = probe_left_ == 0;
+                    }
                 }
             }
         }
@@ -310,18 +426,13 @@ public:
     /// Whether this round of `slots` running slots takes arm 0.
     bool first(int slots) {
         if (slots < 2) {
+            finish_retry();
             key_ = -1;
             return true;
         }
         const int key = GroupPolicy::klass(slots);
         if (key != key_ || ++run_ >= kRun) {
-            if (retry_) {   // the retried arm's run ended: clearly behind, the next retry waits longer
-                const double best = value_[key_][1 - arm_];
-                wait_[key_] = best > 0.0 && value_[key_][arm_] < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
-                                                                                       : kRefreshRuns;
-                due_[key_] = runs_[key_] + wait_[key_];
-                retry_ = false;
-            }
+            finish_retry();
             if (key != key_) key_ = key;
             run_ = 0;
             ++runs_[key];
@@ -351,6 +462,16 @@ public:
     }
 private:
     static constexpr double kRate = 0.15, kClear = 0.05;
+    void finish_retry() {
+        if (!retry_) return;
+        if (key_ >= 0) {   // the retried arm's run ended: clearly behind, the next retry waits longer
+            const double best = value_[key_][1 - arm_];
+            wait_[key_] = best > 0.0 && value_[key_][arm_] < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
+                                                                                   : kRefreshRuns;
+            due_[key_] = runs_[key_] + wait_[key_];
+        }
+        retry_ = false;
+    }
     int pick(int key) {
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;
@@ -375,7 +496,7 @@ public:
     bool draft(int slots) { return first(slots); }
 };
 
-/// How many draft rows a round of full draft windows takes (ModelSession::full_draft_windows), from a calibrated cost of a
+/// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a
 /// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences
 /// route to (E experts, k a row). Past a few slots U saturates, so a draft row costs little more than its dense share
 /// and the round keeps drafting. a, b, c are fitted (non-negative, relative error) over the windows measured, older ones

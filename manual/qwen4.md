@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B
 
-Densillion runs one model: Qwen4-35B-A3B. It needs one NVIDIA Blackwell GPU. This page covers the model pack, the context, the drafters, images and video, and the settings that matter for this model.
+Qwen4-35B-A3B with QuarkKV needs one NVIDIA Blackwell GPU. This page covers the model pack, the context, the drafters, images and video, and the settings that matter for this model.
 
 ## The pack
 
@@ -27,8 +27,10 @@ When the pack is built, `--ple-q nvfp4` writes the n-gram table as NVFP4 instead
 
 The KV cache grows with the total context over all slots (`max-running` × `max-context`), so pick the two to suit your work and your card.
 
-The K/V cache is QuarkKV (`"kv": "quark"`, or leave `kv` out), about 4.5 KB a token. It is the only format of a
-release. KV is backed on demand as conversations grow, so you do not pay for all of it up front.
+The K/V cache is QuarkKV (`"kv": "quark"`, or leave `kv` out), about 4.5 KB a token. It is the only Qwen4 format in a release build. KV is backed on demand as conversations grow, so you do not pay for all of it up front.
+
+QuarkKV's RAM block cache is distinct from legacy `--kv-resident` streaming. A positive `--kv-resident` is refused
+with QuarkKV. Use `--no-kv-ram` to keep compressed blocks in VRAM.
 
 ## Drafting
 
@@ -45,7 +47,7 @@ The drafter is given a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the `
 
 `max-running` sets the slots. The slots decode together in shared batch
 windows instead of taking turns, and every row gives the same tokens it would alone. When a new request arrives while
-others decode, its prompt is read in chunks (`prefill-between`, 2,048 tokens by default) with the other slots' decode
+others decode, its prompt is read in chunks of 8,192 tokens with the other slots' decode
 windows run between the chunks, so a decoding request waits at most one chunk instead of the whole prompt.
 
 ## Images and video

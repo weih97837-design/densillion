@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/options.hpp"
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,13 +27,18 @@ std::optional<int> prepare_input_options(Options& o);
 /// Built with DENSILLION_KV_TEST: the other --kv formats and QuarkKV's measurement switches are open.
 bool kv_test_build();
 
+// The planner probes alternative formats without logging a CLI error for each one.
+const char* kv_streaming_error(const std::string& kv, int64_t resident);
 std::optional<int> validate_kv_streaming(const Options& o);
+
+// The verifier width when prompt lookup gives the MTP its own cap.
+std::optional<int> lookup_window(const CommonOptions& o);
 
 // Normalize the draft window options; returns whether serving uses one-token windows.
 bool normalize_speculation_options(Options& o);
 
 // Check CLI ranges and conflicts before allocating weights; seed the RoPE type for model resolution.
-std::optional<int> validate_generation_options(const Options& o, bool multi_gpu, int min_vram_reserve_mib);
+std::optional<int> validate_generation_options(const Options& o, bool multi_gpu);
 basalt::kernels::SamplerParams sampling_options(const Options& o);
 
 }  // namespace basalt::models::qwen4exp::cli
