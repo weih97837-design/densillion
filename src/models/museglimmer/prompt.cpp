@@ -21,6 +21,7 @@ namespace basalt::models::museglimmer {
 namespace wg = basalt::kernels::wgemm;
 namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
+constexpr int64_t kStandardStageCells = 128 * 1024;
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
 struct PromptPath::Carve {
@@ -36,8 +37,7 @@ struct PromptPath::Carve {
 };
 
 int64_t PromptPath::stage_cells(KvType kv, int64_t context) {
-    constexpr int64_t kMaxStageCells = 128 * 1024;
-    return kv == KvType::F16 ? 0 : std::min(context, kMaxStageCells);
+    return kv == KvType::F16 ? 0 : std::min(context, kStandardStageCells);
 }
 
 void PromptPath::layout(Carve& c, const Geometry& g, int64_t stage_cells) {
@@ -206,7 +206,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
-    const bool stage = !m.cut().split() && rows >= 128 && pos0 + rows >= 4096;
+    // Stage a long VRAM-backed prefix once even for a short prompt suffix.
+    const bool stage_short_quark = m.kv_type() == KvType::Quark && m.flags().glimmer_quark_ram_cache < 0 &&
+                                   pos0 >= kStandardStageCells && rows > kRows;
+    const bool stage = !m.cut().split() && (rows >= 128 || stage_short_quark) && pos0 + rows >= 4096;
     const size_t prefix_bytes = (size_t) (pos0 + rows) * kd * sizeof(uint16_t);
     void* extra = nullptr;
     if (stage && m.kv_type() == KvType::Quark && prefix_bytes > stage_bytes_ && prefix_bytes <= 2 * stage_bytes_) {

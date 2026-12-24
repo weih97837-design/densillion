@@ -1,24 +1,18 @@
-# Densillion v0.10.3
+# Densillion v0.10.4
 
-This release fixes two long-context slowdowns in native QuarkKV for Muse Glimmer 1.5.
-
-- Prefill can stage compressed keys and values through 262,144 tokens. Above 131,072 tokens it borrows GPU memory
-  for the current prompt chunk when enough VRAM is available.
-- DFlash2 tree verification unpacks the common global-attention prefix once for a group of query rows. Each branch
-  reads its own ancestor cells. The 12-slot mixed-load profile shipped in v0.10.2 is included.
+Muse Glimmer 1.5 now stages VRAM-backed QuarkKV for short prompt chunks after at least 131,072 cached tokens.
+These chunks use the same temporary workspace as long prefill when enough VRAM is available.
+The fix applies automatically and keeps the existing 262,144-token context limit.
 
 ## Local verification
 
-Tests used an RTX 5070 Ti at 255 W, a 32-layer Glimmer fixture with DFlash2, and VRAM-backed QuarkKV.
-The decode runs generated 128 tokens at each context length.
+Tests used an RTX 5070 Ti at 255 W, a 32-layer Glimmer fixture with DFlash2, and VRAM-backed native QuarkKV.
+The server was configured for 12 slots of up to 262,144 tokens each.
 
-| Workload | v0.10.2 | v0.10.3 |
+| Engine prompt read | v0.10.3 | v0.10.4 candidate |
 | --- | ---: | ---: |
-| 139,264-token input, engine prefill | 94.29 s | **28.56 s** |
-| Decode with 32,768 input tokens | 27.5 tok/s | **46.2 tok/s** |
-| Decode with 61,440 input tokens | 18.0 tok/s | **33.4 tok/s** |
+| 45 new tokens after 204,483 cached tokens | 3,110 ms | **89 ms** |
+| 46 new tokens after 204,482 cached tokens | 3,113 ms | **95 ms** |
+| Standalone 65,682-token cold prompt | 9.73 s | 9.74 s |
 
-The QuarkKV decode runs produced identical token IDs before and after the change. On the same inputs, FP16 gave
-51.4 and 42.9 tok/s with a 65,536-token limit to fit the development card. The temporary staging workspace can use
-up to 128 MiB at a 256K context limit. The release includes a Windows x64 ZIP and the
-source tag for self-builds. Linux performance on RTX PRO 6000 remains to be measured.
+The release includes a Windows x64 ZIP and a Git source tag for self-builds.
