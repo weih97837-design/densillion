@@ -3,8 +3,25 @@
 Densillion runs **Muse Glimmer 1.5 30B** and **Qwen4-35B-A3B** locally on Windows x64 with an NVIDIA Blackwell GPU.
 The server includes browser chat and monitoring, plus OpenAI- and Anthropic-compatible APIs.
 
-**[Download v0.10.5 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v0.10.5/densillion-v0.10.5-windows-x64.zip)** ·
-[Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v0.10.5)
+## v1.0.0
+
+**[Download v1.0.0 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v1.0.0/densillion-v1.0.0-windows-x64.zip)** ·
+[Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v1.0.0)
+
+On an RTX 5090 (402.5 W, 30B pack, same settings), twelve concurrent decode requests reached a median
+**997.7 tok/s** against 940.2 tok/s on v0.10.5 (**+6.1%**); the mixed 5-decode + 65K-prefill workload
+reached **472.9 tok/s** against 459.3 (+3.0%) and the 65,536-token prefill took **16.30 s** against 16.75 s
+(-2.7%). The speedup comes from the Basalt v0.11.0 ports: QuarkKV decode attention shares its cache
+lookup and overlaps tile conversion, NVFP4 batch SwiGLU reuses activation loads and pairs tiles through
+64-row windows, FP4 prefill loads adjacent weight fragments together, Windows keeps VirtualLock headroom
+and names private commit and page faults in its stall report.
+
+Single-request (solo) decode now leaves tree drafting for the trimmed linear draft window above
+1,024 tokens of context: on an RTX 5070 Ti with a 32-layer fixture, 3.2K tokens of natural text ran
+**10% faster** and 2.9K tokens of repeated text **69% faster**; on an RTX 5090 at a 198K-token prompt,
+**34% faster** (98.5 vs 73.4 tok/s). Below 1,024 tokens the tree draft stays (6.8% faster at 490 tokens).
+The DFlash2 drafter block now feeds its packed BF16 activations directly to the next product, and KV pool
+admissions trim a read that gave way when the pool is short.
 
 ## v0.11.1-pre1 Windows preview
 

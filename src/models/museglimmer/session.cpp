@@ -7,6 +7,7 @@ namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
     if (draft_done) cudaEventDestroy(draft_done);
+    if (draft_order) cudaEventDestroy(draft_order);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -105,6 +106,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_order, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the forward's scratch";

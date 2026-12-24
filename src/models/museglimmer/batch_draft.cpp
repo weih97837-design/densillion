@@ -28,7 +28,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     tree = tree && count == 1;
     if (tree && m_.kv_type() == KvType::Quark) {
         // A path can share packed prefix reads across verify rows.
-        static const double linear_from = core::exp_flag("glimmer_quark_linear_draft_from");
+        // Measured crossover: tree drafting pays under ~1,000 tokens of context; above it the trimmed linear window
+        // (which DraftPolicy::window sizes) is faster (5070 Ti: +10% at 3.2K natural, +69% at 2.9K repeated; 5090 198K +34%).
+        static const double linear_from = core::exp_flag("glimmer_quark_linear_draft_from", 1024.0);
         tree = !(linear_from > 0 && (double) pos[0] >= linear_from);
     }
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
@@ -63,8 +65,13 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     Shared& sh = *sh_;
     DraftScratch& d = sh.draft;
     const cudaStream_t s = ss[act[0].slot]->stream_;
-    for (size_t a = 1; a < act.size(); ++a)
-        if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
+    for (size_t a = 1; a < act.size(); ++a) {
+        // Order each session's stream before the pass device-side: a host wait on every slot's stream stalled the pass's
+        // launch until each drained (12 slots: up to 11 host waits a round).
+        if (cudaEventRecord(sh.draft_order, ss[act[a].slot]->stream_) != cudaSuccess ||
+            cudaStreamWaitEvent(s, sh.draft_order, 0) != cudaSuccess)
+            return {model::Status::Error, "museglimmer: ordering a session's stream failed"};
+    }
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.

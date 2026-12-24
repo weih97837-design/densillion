@@ -70,6 +70,7 @@ struct Shared {
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
+    cudaEvent_t draft_order = nullptr;                                   // orders each session's stream before a draft pass (device-side)
     int round_slots = 0;                                                 // the slots of the last batch round (round_begin)
     PromptPath prompt;
     std::unique_ptr<Shared> side;
