@@ -3,8 +3,16 @@
 Densillion runs **Muse Glimmer 1.5 30B** and **Qwen4-35B-A3B** locally on Windows x64 with an NVIDIA Blackwell GPU.
 The server includes browser chat and monitoring, plus OpenAI- and Anthropic-compatible APIs.
 
-**[Download v0.10.4 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v0.10.4/densillion-v0.10.4-windows-x64.zip)** ·
-[Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v0.10.4)
+**[Download v0.10.5 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v0.10.5/densillion-v0.10.5-windows-x64.zip)** ·
+[Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v0.10.5)
+
+## Glimmer short prefill and checkpoint fixes in v0.10.5
+
+Glimmer stages VRAM-backed QuarkKV for short text chunks from a 4,096-token prefix onward. New checkpoints
+preserve the FP16 tail so a conversation can resume after the live cache rolls past the checkpoint.
+On an RTX 5070 Ti at 255 W with a 32-layer Glimmer fixture, reading 105 new tokens after a cached 42,663-token
+prefix took **35 ms**, down from **675–682 ms**. A rewind test reused **7,503 tokens** and read **10 new tokens**
+in **16–17 ms**. Previously saved checkpoints can require a fresh prefill after upgrading.
 
 ## Glimmer short prompt additions in v0.10.4
 
@@ -110,7 +118,7 @@ Open [the local dashboard](http://127.0.0.1:8080/) for chat, active slots, reque
 | Messages | `POST /v1/messages` |
 | Server status and metrics | `GET /health` and `GET /metrics` |
 
-To save launch options, put them in `densillion_config.json` and start with `.\bin\densillion.exe serve --config densillion_config.json`. Model paths in the file are relative to the file's directory. [Configuration reference](https://github.com/weih97837-design/densillion/blob/v0.10.4/manual/configuration.md)
+To save launch options, put them in `densillion_config.json` and start with `.\bin\densillion.exe serve --config densillion_config.json`. Model paths in the file are relative to the file's directory. [Configuration reference](https://github.com/weih97837-design/densillion/blob/v0.10.5/manual/configuration.md)
 
 ## QuarkKV and memory
 
@@ -120,16 +128,16 @@ QuarkKV compresses the attention cache as conversations grow. KV format and stor
 - **Qwen4-35B-A3B** uses QuarkKV in the release build. When enough system RAM is available, compressed blocks are stored in pinned RAM with a GPU block cache. Add `--no-kv-ram` to keep them in VRAM.
 - **Both models** support batch decoding. QuarkKV uses one GPU. The conversation cache can park state in RAM or on SSD for reuse across requests and restarts.
 
-See the [KV and conversation cache guide](https://github.com/weih97837-design/densillion/blob/v0.10.4/manual/cache.md) for memory budgets and storage behaviour. Earlier throughput and long-context results cover Qwen4 on the versions and hardware listed with those measurements. [Historical Qwen4 results](https://github.com/weih97837-design/densillion/blob/5c7f4c2d85c14e74a614bd99449972ff8e0a7141/README.md#quarkkv-against-an-nvfp4-kv-cache-measured-with-v083)
+See the [KV and conversation cache guide](https://github.com/weih97837-design/densillion/blob/v0.10.5/manual/cache.md) for memory budgets and storage behaviour. Earlier throughput and long-context results cover Qwen4 on the versions and hardware listed with those measurements. [Historical Qwen4 results](https://github.com/weih97837-design/densillion/blob/5c7f4c2d85c14e74a614bd99449972ff8e0a7141/README.md#quarkkv-against-an-nvfp4-kv-cache-measured-with-v083)
 
-## Documentation for v0.10.4
+## Documentation for v0.10.5
 
 | Topic | Guide |
 | --- | --- |
-| Muse Glimmer 1.5 | [Model pack, KV modes and RAM cache](https://github.com/weih97837-design/densillion/blob/v0.10.4/manual/museglimmer.md) |
-| Qwen4-35B-A3B | [Model pack, long context, drafting and media](https://github.com/weih97837-design/densillion/blob/v0.10.4/manual/qwen4.md) |
-| Server options | [Model aliases, slots, vision and network settings](https://github.com/weih97837-design/densillion/blob/v0.10.4/manual/configuration.md) |
-| Build from source | [v0.10.4 source tree](https://github.com/weih97837-design/densillion/tree/v0.10.4) · [Build instructions](https://github.com/weih97837-design/densillion/blob/v0.10.4/manual/building.md) |
+| Muse Glimmer 1.5 | [Model pack, KV modes and RAM cache](https://github.com/weih97837-design/densillion/blob/v0.10.5/manual/museglimmer.md) |
+| Qwen4-35B-A3B | [Model pack, long context, drafting and media](https://github.com/weih97837-design/densillion/blob/v0.10.5/manual/qwen4.md) |
+| Server options | [Model aliases, slots, vision and network settings](https://github.com/weih97837-design/densillion/blob/v0.10.5/manual/configuration.md) |
+| Build from source | [v0.10.5 source tree](https://github.com/weih97837-design/densillion/tree/v0.10.5) · [Build instructions](https://github.com/weih97837-design/densillion/blob/v0.10.5/manual/building.md) |
 
 ## License and credits
 
