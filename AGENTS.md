@@ -15,3 +15,8 @@ machine) on Linux and Windows. A model runs on one Blackwell GPU, optionally wit
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
+
+## OpenCode 作業注意事項
+
+- 日常作業可派出子代理平行開工，以本地 Glimmer 優先、Beam Contributor 次之。
+- 工作中有小進度可以先回報。
