@@ -7,8 +7,7 @@
       "max-context": 262144,
       "max-running": 12,
       "kv": "quark",
-      "kv-ram": true,
-      "kv-ram-cache": 1024,
+      "no-kv-ram": true,
       "spec": 16,
       "vram-reserve-mib": 512,
       "exp": "mixed_prefill_tokens=512,mixed_decode_rounds=6,mixed_decode_target_tps=70,mixed_prefill_late_from=32768,glimmer_quark_linear_draft_from=65536"
