@@ -36,7 +36,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+        // A GGUF target has no NVFP4 W4A4 PromptPath: read its prompt in kRows windows through the MMQ
+        // body (and commit each window's draft taps), so prompts longer than kRows work without touching it.
+        const int64_t end = m_.gguf() ? at + kRows : (at / kChunk + 1) * kChunk;
+        const int n = (int) std::min<int64_t>(r.n_tokens - t0, end - at);
         const int r0 = keep_from > at ? (int) std::min<int64_t>(n, keep_from - at) : 0;
         if (!prepare_quark(at, n, n > kRows ? ps : stream_, err)) return {model::Status::Error, "museglimmer: " + err};
         if (n > kRows) {   // the prompt path
