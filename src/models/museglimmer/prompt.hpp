@@ -69,6 +69,18 @@ public:
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
+    // A GGUF target's MMQ chunk forward uses the same planes for its fp32 projections and tap sum.
+    float* gguf_tmp() const { return tmp_; }
+    float* gguf_mlp() const { return mlp_; }
+    float* gguf_qg() const { return qg_; }
+    float* gguf_qp() const { return qp_; }
+    float* gguf_att() const { return att_; }
+    float* gguf_dacc() const { return dacc_; }
+    uint16_t* gguf_act() const { return gguf_act_; }
+    int32_t* gguf_io() const { return io_; }
+    size_t gguf_stage_bytes() const { return stage_bytes_; }
+    /// Stage tokens and positions for a GGUF MMQ chunk (kept off Session::stage's decode-window ring).
+    void stage_tokens(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
 
 private:
     struct Carve;
@@ -98,6 +110,7 @@ private:
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
     float* zero_ = nullptr;                                     // the products' beta
+    uint16_t* gguf_act_ = nullptr;                              // 64-row BF16 pack for the GGUF chunk's draft taps [64][E]
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]

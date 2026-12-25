@@ -259,6 +259,10 @@ private:
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
     /// A GGUF target's window body (same rows in and rows' final norm / logits out, on MMQ's int8 products).
     void body_gguf(int rows, int head, int64_t full_keys, float* logits, bool tree);
+    /// A GGUF target's prompt chunk of up to kChunk rows: 52 layers of MMQ projections over the chunk in 64-row tiles,
+    /// with one QuarkKV attention call per layer and the drafter's taps accumulated in PromptPath::gguf_dacc().
+    void body_gguf_chunk(int rows, int64_t pos0, const int32_t* tokens, const std::vector<SegKv>& caches,
+                         int draft_r0, cudaStream_t st);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
@@ -275,6 +279,8 @@ private:
                         const int32_t* offsets = nullptr);
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
+    /// Commit a GGUF prompt chunk's tap sum (up to kChunk rows) into the drafter rings in 64-row tiles.
+    void draft_commit_from(const float* dacc, int rows, int64_t pos0, int r0, cudaStream_t s);
     void draft_reset(int64_t pos);
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths

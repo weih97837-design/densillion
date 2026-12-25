@@ -36,20 +36,23 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
-        // A GGUF target has no NVFP4 W4A4 PromptPath: read its prompt in kRows windows through the MMQ
-        // body (and commit each window's draft taps), so prompts longer than kRows work without touching it.
-        const int64_t end = m_.gguf() ? at + kRows : (at / kChunk + 1) * kChunk;
+        const int64_t end = (at / kChunk + 1) * kChunk;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, end - at);
         const int r0 = keep_from > at ? (int) std::min<int64_t>(n, keep_from - at) : 0;
         if (!prepare_quark(at, n, n > kRows ? ps : stream_, err)) return {model::Status::Error, "museglimmer: " + err};
         if (n > kRows) {   // the prompt path
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, r0);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, r0);
+                if (m_.gguf()) {
+                    body_gguf_chunk(n, at, r.tokens + t0, caches_, r0, ps);
+                    draft_commit_from(sh_->prompt.gguf_dacc(), n, at, r0, ps);
+                } else if (m_.cut().split())
+                    split_prompt(r.tokens + t0, nullptr, n, at, r0);
+                else
+                    sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, r0);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, r0);
+            if (ds_ && !m_.gguf()) sh_->prompt.draft_commit(*ds_, n, at, ps, r0);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);

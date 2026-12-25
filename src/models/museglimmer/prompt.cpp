@@ -53,6 +53,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t stage_cells) {
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
+    gguf_act_ = c.take<uint16_t>(g.draft.layers > 0 ? (size_t) 64 * E : 0);   // GGUF chunk draft taps' BF16 rows
     blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
     zero_ = c.take<float>(1);
     if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
@@ -145,6 +146,17 @@ bool PromptPath::unpark(std::string& err) {
     layout(c, m_->geo(), cells);
     cudaMemset(zero_, 0, sizeof(float));
     return true;
+}
+
+void PromptPath::stage_tokens(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    cudaEventSynchronize(staged_);
+    for (int i = 0; i < rows; ++i) {
+        io_h_[i] = tokens[i];
+        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    }
+    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
 }
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {

@@ -108,6 +108,18 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
 }
 
+void Session::draft_commit_from(const float* dacc, int rows, int64_t pos0, int r0, cudaStream_t s) {
+    if (!ds_ || r0 >= rows) return;
+    DraftScratch& d = x_->draft;
+    const int E = g_.n_embd;
+    for (int t0 = r0; t0 < rows; t0 += 64) {
+        const int n = std::min(64, rows - t0);
+        const int64_t pos = pos0 + t0;
+        upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
+        commit_rows(m_.drafter(), g_, *ds_, dacc + (size_t) t0 * E, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
+    }
+}
+
 void Session::draft_reset(int64_t pos) {
     if (!ds_) return;
     ds_->from = ds_->end = pos;

@@ -259,6 +259,92 @@ void Session::body_gguf(int rows, int head, int64_t full_keys, float* logits, bo
                  stream_);
 }
 
+// A GGUF target's prompt chunk (up to kChunk rows): instead of cutting it into kRows windows and rerunning all 52 layers
+// for every 16 tokens, run one 52-layer forward over the whole chunk with 64-row MMQ tiles for the projections and MLP,
+// and one QuarkKV attention call per layer. The residual, staged K/V, projections and draft taps reuse PromptPath's planes.
+void Session::body_gguf_chunk(int rows, int64_t pos0, const int32_t* tokens, const std::vector<SegKv>& caches,
+                              int draft_r0, cudaStream_t st) {
+    PromptPath& pp = sh_->prompt;
+    Shared& x = *x_;
+    const int E = g_.n_embd, n_ff = g_.n_ff;
+    const int qd = g_.n_head * g_.hd, kd = g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
+    constexpr int tile = 64;
+    pp.stage_tokens(tokens, rows, pos0, st);
+    const int32_t* tok = pp.gguf_io();
+    const int32_t* pos = pp.gguf_io() + kChunk;
+    float* xres = pp.x_rows();
+    float* norm = pp.gguf_tmp();
+    float* qg = pp.gguf_qg();
+    float* qp = pp.gguf_qp();
+    float* att = pp.gguf_att();
+    float* mlp = pp.gguf_mlp();
+    float* dacc = pp.gguf_dacc();
+    prefill::mmq::Context& ctx = *x.g_mmq;
+    const Mat& em = m_.embedding();
+    kernels::iq_embed_rows(em.gguf_type, em.w, kernels::iq_row_bytes(em.gguf_type, E), tok, rows, E, xres, st);
+    kernels::rms_norm_rows(xres, x.g_ones, norm, rows, E, g_.rms_eps, st);
+    for (int l = 0; l < g_.n_layers; ++l) {
+        const LayerWeights& w = m_.layer(l);
+        const LayerShape shp = w.sh;
+        if (l > 0) kernels::rms_norm_rows(xres, w.attn_norm, norm, rows, E, g_.rms_eps, st);
+        for (int r0 = 0; r0 < rows; r0 += tile) {
+            const int n = std::min(tile, rows - r0);
+            const int32_t bnd[2] = {0, n};
+            cudaMemcpyAsync(x.g_bounds, bnd, 8, cudaMemcpyHostToDevice, st);
+            const float* xn = norm + (size_t) r0 * E;
+            float* q = qg + (size_t) r0 * QG;
+            gguf_prod(x, ctx, w.q, xn, E, n, tile, q, QG, st);
+            gguf_prod(x, ctx, w.g, xn, E, n, tile, q + qd, QG, st);
+            gguf_prod(x, ctx, w.k, xn, E, n, tile, q + 2 * qd, QG, st);
+            gguf_prod(x, ctx, w.v, xn, E, n, tile, q + 2 * qd + kd, QG, st);
+        }
+        Prep p;
+        p.q = qg, p.k = qg + 2 * qd, p.v = qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        p.pos = pos;
+        p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
+        p.sh = shp, p.kv_type = m_.layer_kv_type(l), p.q_out = qp;
+        p.kv.c[0] = caches[(size_t) l];
+        attn_prep(p, rows, st);
+        AttnPrompt a;
+        a.q = qp, a.pos0 = pos0, a.gate = qg + qd, a.ld_gate = QG, a.sh = shp, a.kv_type = m_.layer_kv_type(l);
+        a.kv = caches[(size_t) l];
+        a.stage_k = norm, a.stage_v = mlp, a.stage_bytes = pp.gguf_stage_bytes();
+        a.out = att;
+        attn_prompt(a, rows, st);
+        for (int r0 = 0; r0 < rows; r0 += tile) {
+            const int n = std::min(tile, rows - r0);
+            const int32_t bnd[2] = {0, n};
+            cudaMemcpyAsync(x.g_bounds, bnd, 8, cudaMemcpyHostToDevice, st);
+            float* xr = xres + (size_t) r0 * E;
+            float* on = norm + (size_t) r0 * E;
+            gguf_prod(x, ctx, w.o, att + (size_t) r0 * qd, qd, n, tile, on, E, st);
+            add_norm(xr, on, w.post_attn, g_.post_eps, n, E, st);
+            kernels::rms_norm_rows(xr, w.ffn_norm, on, n, E, g_.rms_eps, st);
+            gguf_prod(x, ctx, w.gate, on, E, n, tile, x.g_gate, n_ff, st);
+            gguf_prod(x, ctx, w.up, on, E, n, tile, x.g_up, n_ff, st);
+            prefill::mmq::swiglu_clamped_quantize(x.g_gate, x.g_up, x.g_x8, w.down.gguf_type, tile, n_ff, 0.0f, st, nullptr,
+                                                  true);
+            gguf_prod_q(x, ctx, w.down, x.g_x8, tile, mlp + (size_t) r0 * E, E, st);
+            add_norm(xr, mlp + (size_t) r0 * E, w.post_ffw, g_.post_eps, n, E, st);
+        }
+        if (m_.has_drafter() && draft_r0 < rows)
+            for (int j = 0; j < kTaps; ++j)
+                if (m_.tap_layer(j) == l)
+                    for (int t0 = draft_r0; t0 < rows; t0 += tile) {
+                        const int n = std::min(tile, rows - t0);
+                        wg::pack(xres + (size_t) t0 * E, E, E, n, pp.gguf_act(), st);
+                        wg::Call c;
+                        c.fmt = wg::Format::Nvfp4;
+                        c.K = E;
+                        c.m[0] = {m_.drafter().fc[j].w, m_.drafter().fc[j].rows, m_.drafter().fc[j].scale,
+                                  j == 0 ? dacc + (size_t) t0 * E : norm, E};
+                        wg::gemm(c, pp.gguf_act(), n, x.ws, st);
+                        if (j > 0)
+                            bk::add_scaled(dacc + (size_t) t0 * E, norm, nullptr, (int64_t) n * E, st);
+                    }
+    }
+}
+
 
 void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
     const int E = g_.n_embd;
