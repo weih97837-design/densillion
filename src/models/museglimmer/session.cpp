@@ -29,6 +29,11 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    // the GGUF window path's scratch (small beside the weights: ~13 MiB for the 30B shapes)
+    s.g_gate = f(R * g.n_ff), s.g_up = f(R * g.n_ff), s.g_act = f(R * qd), s.g_ones = f(E);
+    s.g_x8 = a(prefill::mmq::q8_bytes(kRows, g.n_ff));
+    s.g_bounds = (int32_t*) a(2 * 4);
+    s.g_iota = (int32_t*) a((size_t) kRows * 4);
     if (head && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
@@ -105,6 +110,16 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     };
     lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+    if (ok && m.gguf()) {
+        std::vector<float> ones((size_t) m.geo().n_embd, 1.0f);
+        std::vector<int32_t> iota((size_t) kRows), bounds = {0, 1};
+        for (int i = 0; i < kRows; ++i) iota[(size_t) i] = i;
+        if (cudaMemcpy(g_ones, ones.data(), ones.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(g_iota, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(g_bounds, bounds.data(), 8, cudaMemcpyHostToDevice) != cudaSuccess)
+            ok = false;
+        g_mmq = std::make_unique<prefill::mmq::Context>();
+    }
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_order, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

@@ -1,4 +1,4 @@
-// src/models/museglimmer/split_forward.cpp - a split's run over the cards (split_run.hpp): the later cards' scratch and the
+﻿// src/models/museglimmer/split_forward.cpp - a split's run over the cards (split_run.hpp): the later cards' scratch and the
 // hand-off, a window's graphs (one a card), a prompt chunk's or a picture's rows card by card.
 #include "models/museglimmer/session_internal.hpp"
 
@@ -60,7 +60,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     // the hand-off: the flags, then each later card's input (x fp32, act bf16), then the rows back
     const size_t x = (size_t) rows * E * 4, act = (size_t) rows * E * 2, flags = 256;
     int taps = 0;
-    for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(kTapLayers[j]) > 0;
+    for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(m.tap_layer(j)) > 0;
     const size_t bytes = flags + (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
@@ -92,7 +92,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     at += x;
     tap.assign(kTaps, nullptr);
     for (int j = 0; j < kTaps; ++j)
-        if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
+        if (m.has_drafter() && m.card_of(m.tap_layer(j)) > 0) {
             tap[(size_t) j] = reinterpret_cast<float*>(at);
             at += x;
         }
@@ -222,10 +222,10 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
 
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
 // copied to the next card (no rounding at the cut); the main card's stream waits for the last card.
-void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0) {
+void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, int draft_r0) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
-    if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0));
+    if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0), draft_r0);
     else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
     const PromptPath* prev = &sh_->prompt;
     cudaStream_t prev_st = stream_;
@@ -244,7 +244,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
         cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
         cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
-        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
+        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, draft_r0);
         prev = &p;
         prev_st = cd.stream;
     }
@@ -257,3 +257,4 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
 }
 
 }  // namespace basalt::models::museglimmer
+

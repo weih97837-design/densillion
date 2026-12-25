@@ -5,10 +5,12 @@
 #include "serve.hpp"
 
 #include "basalt_version.h"
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flag_table.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -37,7 +39,8 @@ std::optional<int> resolve_adapter(const std::string& path, const model::ModelAd
     }
     const basalt::core::Json* kv = file.meta().get("gguf_kv");
     const basalt::core::Json* arch = kv ? kv->get("general.architecture") : nullptr;
-    const std::string name = arch && arch->is_string() ? arch->s : std::string();
+    std::string name = arch && arch->is_string() ? arch->s : std::string();
+    if (name == "muse-glimmer") name = "museglimmer";
     adapter = model::find_adapter(name);
     if (adapter == nullptr) {
         if (quiet) return std::nullopt;
@@ -65,14 +68,60 @@ std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*&
     return resolve_adapter(path, adapter, identity, saw_help);
 }
 
+// Full `tokenizer.ggml.tokens` of a bare GGUF as a pack-style {text: id} vocabulary.  GgufFile's metadata keeps only a
+// 64-item sample of arrays, so read the KV section directly with a bounds-checked cursor.
+bool gguf_vocab(const std::string& path, basalt::core::Json& vocab, std::string& err) {
+    std::string why;
+    auto mapped = basalt::platform::MappedFile::open_ro(path, &why);
+    if (!mapped) { err = why; return false; }
+    basalt::Cursor c(mapped->data(), mapped->size());
+    if (c.read<uint32_t>() != 0x46554747u) { err = path + ": not a GGUF file"; return false; }
+    const uint32_t version = c.read<uint32_t>();
+    if (version != 3) { err = path + ": GGUF v" + std::to_string(version) + ", not v3"; return false; }
+    const uint64_t n_tensors = c.read<uint64_t>(), n_kv = c.read<uint64_t>();
+    (void) n_tensors;
+    if (n_kv > (c.pos() < mapped->size() ? (mapped->size() - c.pos()) / 13 : 0)) {
+        err = path + ": GGUF metadata is truncated";
+        return false;
+    }
+    vocab = basalt::core::Json{};
+    vocab.type = basalt::core::Json::Type::Object;
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        const std::string key = c.str();
+        const basalt::MetaType t = (basalt::MetaType) c.read<uint32_t>();
+        if (key == "tokenizer.ggml.tokens" && t == basalt::MetaType::ARRAY) {
+            const basalt::MetaType elem = (basalt::MetaType) c.read<uint32_t>();
+            const uint64_t count = c.read<uint64_t>();
+            if (elem != basalt::MetaType::STRING || count > (1u << 22)) {
+                err = path + ": malformed tokenizer.ggml.tokens";
+                return false;
+            }
+            for (uint64_t j = 0; j < count; ++j) {
+                basalt::core::Json v;
+                v.type = basalt::core::Json::Type::Int;
+                v.u = j;
+                vocab.members.emplace(c.str(), std::move(v));
+            }
+            return true;
+        }
+        basalt::skip_value(c, t);
+    }
+    err = path + ": no tokenizer.ggml.tokens";
+    return false;
+}
+
 // What the flags left unset: each id is the pack's own token.
 void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
     basalt::core::ModelFile file;
     std::string err;
     std::vector<uint8_t> text;
     basalt::core::Json vocab;
-    if (!file.open(o.model, err, true) || !file.load_meta(err) || !basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
-        !basalt::core::parse_json((const char*) text.data(), text.size(), vocab, err)) {
+    const bool is_gguf = o.model.size() >= 5 && o.model.compare(o.model.size() - 5, 5, ".gguf") == 0;
+    const bool vocab_ok = is_gguf ? gguf_vocab(o.model, vocab, err)
+        : (file.open(o.model, err, true) && file.load_meta(err) &&
+           basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) &&
+           basalt::core::parse_json((const char*) text.data(), text.size(), vocab, err));
+    if (!vocab_ok) {
         basalt::log::warn("basalt", "the pack's vocabulary cannot be read (%s): no end-of-turn or turn token", err.c_str());
         return;
     }

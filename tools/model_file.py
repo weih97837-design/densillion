@@ -335,8 +335,13 @@ class ModelFile:
     def __init__(self, path: str, versions: tuple[int, ...] = (LEGACY_VERSION, VERSION), one_file: bool = False):
         """`one_file`: for a caller that reads `section()` offsets of `path` itself; a pack of parts is refused."""
         self.path = path
-        label = os.path.basename(path)
+        self.is_gguf = False
+        self._extra: dict[str, bytes] = {}
         head = _read_head(path)
+        if head[:4] == b"GGUF":
+            self._init_gguf(path)
+            return
+        label = os.path.basename(path)
         magic, version, n, file_bytes, part, extra, _, pack_id = HEADER.unpack_from(head, 0)
         if magic != MAGIC:
             raise ValueError(f"{path}: not a .basalt model file")
@@ -381,6 +386,55 @@ class ModelFile:
             self.sections[name] = (off, size, digest)
             self.part_of[name] = pt
 
+    def _init_gguf(self, path: str) -> None:
+        """A bare GGUF, seen as a one-section pack with a synthesized meta and tokenizer sections.
+
+        Nothing is rewritten: the tensor bytes stay in place behind the `gguf` section, while `read()` serves the
+        synthesized bytes from `_extra`. Only `model_config` / `tokenizer_files` use those; the writer tools stay
+        strictly on .basalt packs.
+        """
+        try:
+            from tools.gguf_reader import GGUFFile
+        except ImportError:
+            from gguf_reader import GGUFFile
+        gf = GGUFFile(path)
+        kv = gf.metadata
+        tensors = {}
+        for t in gf.tensors:
+            rec = {"type_id": t.type_id, "shape": t.shape, "offset": t.offset}
+            exp = t.expected_bytes()
+            if exp is not None:
+                rec["bytes"] = exp
+            tensors[t.name] = rec
+        meta = {"name": kv.get("general.name") or os.path.splitext(os.path.basename(path))[0],
+                "gguf_kv": kv, "tensors": tensors}
+        toks = kv.get("tokenizer.ggml.tokens") or []
+        vocab = {tok: i for i, tok in enumerate(toks)}
+        extra = {
+            "meta": json.dumps(meta, ensure_ascii=False).encode("utf-8"),
+            "tokenizer/vocab.json": json.dumps(vocab, ensure_ascii=False).encode("utf-8"),
+            "tokenizer/merges.txt": "\n".join(kv.get("tokenizer.ggml.merges") or []).encode("utf-8"),
+            "tokenizer/token_type.json": json.dumps(kv.get("tokenizer.ggml.token_type") or [], ensure_ascii=False).encode("utf-8"),
+            # the GGUF's own pre (llama4) is a llama.cpp label; this engine tokenizes muse-glimmer with its cased GPT4O split
+            "tokenizer/tokenizer.json": json.dumps({"pre": "museglimmer"}).encode("utf-8"),
+        }
+        if kv.get("tokenizer.chat_template"):
+            extra["tokenizer/chat_template.jinja"] = kv["tokenizer.chat_template"].encode("utf-8")
+        self.is_gguf = True
+        self.version = 3
+        self.parts = [path]
+        size = os.path.getsize(path)
+        self.part_bytes = [size]
+        self.pack_id = b"\0" * 32
+        self._extra = extra
+        self.sections = {}
+        self.part_of = {}
+        for n, b in extra.items():
+            self.sections[n] = (0, len(b), hashlib.sha256(b).digest())
+            self.part_of[n] = 0
+        self.sections["gguf"] = (gf.data_start, size - gf.data_start, b"\0" * 32)
+        self.part_of["gguf"] = 0
+
     @property
     def total_bytes(self) -> int:
         """The size of every part together."""
@@ -399,6 +453,8 @@ class ModelFile:
         return self.parts[self.part_of[name]], off, size
 
     def read(self, name: str) -> bytes:
+        if name in self._extra:
+            return self._extra[name]
         path, off, size = self.at(name)
         with open(path, "rb") as f:
             f.seek(off)

@@ -11,6 +11,7 @@
 #include "models/museglimmer/meta.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split.hpp"
+#include "basalt/core/diag.hpp"
 #include "pretok_cased.hpp"
 
 namespace basalt::models::museglimmer {
@@ -118,7 +119,21 @@ private:
         std::string err;
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
-        return n ? std::min(kRows, (int) n->num()) : 0;
+        if (n) return std::min(kRows, (int) n->num());
+        // a GGUF target: the DFlash 2 GGUF named by --exp draft_case=PATH gives the block
+        if (path.empty()) return 0;
+        try {
+            const GgufFile g(path);
+            const MetaValue* arch = g.get("general.architecture");
+            if (!arch || arch->s != "muse-glimmer") return 0;
+            const std::string dp = core::diagnostics().exp_case;
+            if (dp.size() < 5 || dp.compare(dp.size() - 5, 5, ".gguf") != 0) return 0;
+            const GgufFile dg(dp);
+            const MetaValue* bs = dg.get("dflash.block_size");
+            return bs && bs->is_num() ? std::min(kRows, (int) bs->num()) : 0;
+        } catch (...) {
+            return 0;
+        }
     }
 };
 

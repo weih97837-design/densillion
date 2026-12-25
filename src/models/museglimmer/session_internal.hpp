@@ -23,6 +23,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
@@ -71,6 +72,16 @@ struct Shared {
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     cudaEvent_t draft_order = nullptr;                                   // orders each session's stream before a draft pass (device-side)
+    // a GGUF target's window path: the MLP's gate/up rows, the attention's fp32 gated rows, one weights' norm, one MMQ q8
+    // activation slot, the row map / bounds MMQ reads, and its launch context
+    float *g_gate = nullptr, *g_up = nullptr, *g_act = nullptr, *g_ones = nullptr;
+    void* g_x8 = nullptr;
+    int32_t *g_bounds = nullptr, *g_iota = nullptr;
+    std::unique_ptr<prefill::mmq::Context> g_mmq;
+    // The drafter pass's block body (embed and its five layers) replayed from a CUDA graph per pass shape (batch_draft.cpp):
+    // each shape runs eager once, is recorded on its second call, then replays; cleared whole past 64 shapes.
+    std::map<std::string, core::CapturedGraph> draft_graphs;
+    std::set<std::string> draft_direct;
     int round_slots = 0;                                                 // the slots of the last batch round (round_begin)
     PromptPath prompt;
     std::unique_ptr<Shared> side;
@@ -246,6 +257,8 @@ private:
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
+    /// A GGUF target's window body (same rows in and rows' final norm / logits out, on MMQ's int8 products).
+    void body_gguf(int rows, int head, int64_t full_keys, float* logits, bool tree);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
@@ -269,7 +282,7 @@ private:
     bool split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err);
     void split_card_body(int card, int rows, int64_t full_keys);
     void split_main_body(int rows, int head, int64_t full_keys, float* logits);
-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0);
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int draft_r0 = 0);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold; `tree` (a lone block): its best-first tree too, for a solo window (tree_window)

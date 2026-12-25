@@ -304,6 +304,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
             const std::string name = setting.substr(0, eq);
             const std::string value = setting.substr(eq + 1);
             if (name == "dmtp_case") diag.exp_case = value;
+            else if (name == "draft_case") diag.exp_case = value;
             else diag.exp[name] = std::atof(value.c_str());
         }
         break;

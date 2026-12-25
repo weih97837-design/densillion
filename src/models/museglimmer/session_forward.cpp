@@ -1,9 +1,11 @@
-// src/models/museglimmer/session_forward.cpp - a Muse Glimmer session's forward: a call's staging, the window's graph, the
+﻿// src/models/museglimmer/session_forward.cpp - a Muse Glimmer session's forward: a call's staging, the window's graph, the
 // layers' body and the draw.
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -30,6 +32,10 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
         last = std::max<int64_t>(last, io[R + i]);
     }
     cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
+    if (m_.gguf()) {   // the MMQ product's active rows (the bounds its tile reads at run time, also in a captured window)
+        const int32_t bounds[2] = {0, rows};
+        cudaMemcpyAsync(x_->g_bounds, bounds, 2 * 4, cudaMemcpyHostToDevice, stream_);
+    }
     cudaEventRecord(stage_ev_[slot], stream_);
     staged_h_ = io;
     return full_keys_of(last);
@@ -88,6 +94,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.pos = a.pos + r0;
         g.gate = a.gate + (size_t) r0 * a.ld_gate;
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+        if (a.act32) g.act32 = a.act32 + (size_t) r0 * qd;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
@@ -116,6 +123,10 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16).
 void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
+    if (m_.gguf()) {
+        body_gguf(rows, head, full_keys, logits, tree);
+        return;
+    }
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
@@ -134,6 +145,119 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
 // the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
 // layer's
 constexpr int64_t kWarmKeys = 8192;
+
+namespace {
+
+// One GGUF weight matrix on MMQ: the fp32 rows of `x` (tile rows quantized for the weight's type into the one q8 slot,
+// `rows` of them active through the device bounds) times the matrix into `dst` (row r at dst + r * ld_dst).
+void gguf_prod(Shared& s, prefill::mmq::Context& ctx, const Mat& m, const float* x, int64_t ld_x, int rows, int tile, float* dst,
+               int64_t ld_dst, cudaStream_t st) {
+    prefill::mmq::quantize(x, nullptr, s.g_x8, m.gguf_type, m.K, ld_x, tile, st);
+    prefill::mmq::Product p;
+    p.w = m.w;
+    p.type = m.gguf_type;
+    p.w_rows = m.rows;
+    p.w_cols = m.K;
+    p.expert_bytes = prefill::mmq::matrix_bytes(m.gguf_type, m.rows, m.K);
+    p.n = 1;
+    p.xq = s.g_x8;
+    p.bounds = s.g_bounds;
+    p.ids = s.g_iota;
+    p.total_rows = tile;
+    p.max_rows = tile;
+    p.opt_rows = tile;
+    p.dst = dst;
+    p.ld_dst = ld_dst;
+    ctx.run(p, st);
+}
+
+// The same for activations already quantized for `m`'s type in `xq` (SwiGLU's output feeding the down product).
+void gguf_prod_q(Shared& s, prefill::mmq::Context& ctx, const Mat& m, const void* xq, int tile, float* dst, int64_t ld_dst,
+                 cudaStream_t st) {
+    prefill::mmq::Product p;
+    p.w = m.w;
+    p.type = m.gguf_type;
+    p.w_rows = m.rows;
+    p.w_cols = m.K;
+    p.expert_bytes = prefill::mmq::matrix_bytes(m.gguf_type, m.rows, m.K);
+    p.n = 1;
+    p.xq = xq;
+    p.bounds = s.g_bounds;
+    p.ids = s.g_iota;
+    p.total_rows = tile;
+    p.max_rows = tile;
+    p.opt_rows = tile;
+    p.dst = dst;
+    p.ld_dst = ld_dst;
+    ctx.run(p, st);
+}
+
+}  // namespace
+
+// A GGUF target's window: the same rows as body() through MMQ's int8 products against the weights' ggml blocks (the
+// embedding through iq_embed_rows). The post-norms are the same kernels the NVFP4 stack's add_norm_pack fuses; the
+// attention keeps its Quark/fp16 caches and reads the fused [rows][QG] projections and writes fp32 gated rows (g_act).
+void Session::body_gguf(int rows, int head, int64_t full_keys, float* logits, bool tree) {
+    (void) tree;   // a GGUF target runs path windows only (the drafter's tree is off for it)
+    Shared& x = *x_;
+    const int E = g_.n_embd, n_ff = g_.n_ff;
+    const int qd = g_.n_head * g_.hd, kd = g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
+    const int tile = rows <= 8 ? 8 : kRows;   // dense's mmq_tile: the narrow tile up to 8 rows, else the window's
+    const int32_t* tok = x.io;
+    const int32_t* pos = x.io + x.R;
+    prefill::mmq::Context& ctx = *x.g_mmq;
+    bk::PdlScope pdl(true, true);
+    const Mat& em = m_.embedding();
+    kernels::iq_embed_rows(em.gguf_type, em.w, kernels::iq_row_bytes(em.gguf_type, E), tok, rows, E, x.tmp, stream_);
+    kernels::rms_norm_rows(x.tmp, x.g_ones, x.x, rows, E, g_.rms_eps, stream_);
+    kernels::rms_norm_rows(x.x, m_.layer(0).attn_norm, x.xn, rows, E, g_.rms_eps, stream_);
+    for (int l = 0; l < g_.n_layers; ++l) {
+        const LayerWeights& w = m_.layer(l);
+        const LayerShape& shp = w.sh;
+        // q, gate, k, v into the NVFP4 stack's [rows][QG] row layout (attention reads it as one buffer)
+        gguf_prod(x, ctx, w.q, x.xn, E, rows, tile, x.qg, QG, stream_);
+        gguf_prod(x, ctx, w.g, x.xn, E, rows, tile, x.qg + qd, QG, stream_);
+        gguf_prod(x, ctx, w.k, x.xn, E, rows, tile, x.qg + 2 * qd, QG, stream_);
+        gguf_prod(x, ctx, w.v, x.xn, E, rows, tile, x.qg + 2 * qd + kd, QG, stream_);
+        Prep p;
+        p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        p.pos = pos;
+        p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
+        p.sh = shp;
+        p.kv_type = m_.layer_kv_type(l);
+        p.q_out = x.qp;
+        p.kv = kv_segs(l);
+        p.warm_keys = kWarmKeys;
+        attn_prep(p, rows, stream_);
+        Attn a;
+        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = shp, a.kv_type = m_.layer_kv_type(l);
+        a.kv = p.kv;
+        a.max_keys = shp.window > 0 ? shp.window : full_keys;
+        a.scratch = x.attn_scr;
+        a.act32 = x.g_act;
+        attn_rows(a, qd, rows, stream_);
+        gguf_prod(x, ctx, w.o, x.g_act, qd, rows, tile, x.tmp, E, stream_);
+        add_norm(x.x, x.tmp, w.post_attn, g_.post_eps, rows, E, stream_);
+        kernels::rms_norm_rows(x.x, w.ffn_norm, x.xn, rows, E, g_.rms_eps, stream_);
+        gguf_prod(x, ctx, w.gate, x.xn, E, rows, tile, x.g_gate, n_ff, stream_);
+        gguf_prod(x, ctx, w.up, x.xn, E, rows, tile, x.g_up, n_ff, stream_);
+        prefill::mmq::swiglu_clamped_quantize(x.g_gate, x.g_up, x.g_x8, w.down.gguf_type, tile, n_ff, 0.0f, stream_, nullptr, true);
+        gguf_prod_q(x, ctx, w.down, x.g_x8, tile, x.mlp, E, stream_);
+        add_norm(x.x, x.mlp, w.post_ffw, g_.post_eps, rows, E, stream_);
+        if (l + 1 < g_.n_layers)
+            kernels::rms_norm_rows(x.x, m_.layer(l + 1).attn_norm, x.xn, rows, E, g_.rms_eps, stream_);
+        else
+            kernels::rms_norm_rows(x.x, m_.output_norm(), x.xn, rows, E, g_.rms_eps, stream_);
+        for (int j = 0; j < kTaps; ++j)
+            if (m_.tap_layer(j) == l) drafter_tap(j, x.x, rows);
+    }
+    if (head <= 0) return;
+    const Mat& hm = m_.head();
+    gguf_prod(x, ctx, hm, x.xn, E, rows, tile, x.hraw, hm.rows, stream_);
+    softcap_rows(x.hraw + (size_t) (rows - head) * (size_t) hm.rows, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits,
+                 stream_);
+}
+
 
 void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
     const int E = g_.n_embd;
@@ -187,7 +311,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         }
         ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j) {
-            if (kTapLayers[j] != l) continue;
+            if (m_.tap_layer(j) != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
             else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
         }
@@ -228,3 +352,4 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
 }
 
 }  // namespace basalt::models::museglimmer
+

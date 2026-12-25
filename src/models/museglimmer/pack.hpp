@@ -57,6 +57,7 @@ struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
+    bool gguf = false;   ///< read straight from a GGUF file (tensor types are ggml ids, offsets absolute)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
@@ -65,7 +66,11 @@ struct Pack {
 };
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
-/// engine does not run.
+/// engine does not run. A GGUF file (Meta's / a community quantisation of it) is read directly when its architecture is
+/// `muse-glimmer`; its tensors keep their ggml types.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
+/// Reads a DFlash 2 drafter GGUF (general.architecture `dflash`): its DraftGeometry into `d` and its tensor table into
+/// `tensors` (offsets absolute); `path` is kept for the caller's reads.
+bool open_drafter_gguf(const std::string& path, DraftGeometry& d, std::map<std::string, TensorRef>& tensors, std::string& err);
 
 }  // namespace basalt::models::museglimmer

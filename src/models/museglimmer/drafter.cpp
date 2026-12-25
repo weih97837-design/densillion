@@ -42,31 +42,36 @@ void Session::drafter_tap(int j, const float* x, int rows) {
 
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
 // attention's): only the drafts depend on them.
-void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
-    if (!m_->has_drafter()) return;
+void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st, int r0) {
+    if (!m_->has_drafter() || r0 >= rows) return;
     const int E = m_->geo().n_embd;
+    const int n = rows - r0;
+    uint16_t* dact = static_cast<uint16_t*>(dact_) + (size_t) r0 * E;
+    float* dacc = dacc_ + (size_t) r0 * E;
+    float* mlp = mlp_ + (size_t) r0 * E;
+    const float* xr = x + (size_t) r0 * E;
     if (main_) {   // [split] a later card: the rows to the main card, whose path runs the tap (the staging free once it has)
         int dev = 0;
         cudaGetDevice(&dev);
-        cudaMemcpyPeerAsync(main_->x_rows(), m_->device(), x, dev, (size_t) rows * E * 4, st);
+        cudaMemcpyPeerAsync(main_->x_rows(), m_->device(), xr, dev, (size_t) n * E * 4, st);
         cudaEventRecord(tap_sent_, st);
         {
             const core::OnDevice on(m_->device());
             cudaStreamWaitEvent(main_st_, tap_sent_, 0);
-            main_->drafter_tap(j, main_->x_rows(), rows, main_st_);
+            main_->drafter_tap(j, main_->x_rows(), n, main_st_);
             cudaEventRecord(tap_used_, main_st_);
         }
         cudaStreamWaitEvent(st, tap_used_, 0);
         return;
     }
-    wg::pack(x, E, E, rows, dact_, st);
+    wg::pack(xr, E, E, n, dact, st);
     // the chunk's MLP output is spent once its layer has ended
-    product(m_->drafter().fc[j], j == 0 ? dacc_ : mlp_, E, dact_, rows, st);
-    if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
+    product(m_->drafter().fc[j], j == 0 ? dacc : mlp, E, dact, n, st);
+    if (j > 0) bk::add_scaled(dacc, mlp, nullptr, (int64_t) n * E, st);
 }
 
-void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st) {
-    if (!m_->has_drafter()) return;
+void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, int r0) {
+    if (!m_->has_drafter() || r0 >= rows) return;
     const Geometry& g = m_->geo();
     const DraftWeights& w = m_->drafter();
     struct Ops {   // spec::dflash2::context_layers' products: the prompt path's
@@ -84,12 +89,16 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
         }
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
+    const int64_t E = g.n_embd;
+    const int n = rows - r0;
     Ops ops{*this, w, kd, st};
-    upload_positions(cpos_h_, cpos_, rows, pos0, st);
-    wg::norm_pack(dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
-    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
-                                  ds.dv.data(), pos0, ds.cells, st);
-    note_commit(ds, pos0, rows);
+    uint16_t* dact = static_cast<uint16_t*>(dact_) + (size_t) r0 * E;
+    upload_positions(cpos_h_, cpos_, n, pos0 + r0, st);
+    wg::norm_pack(dacc_ + (size_t) r0 * E, w.hidden_norm, w.g.eps, E, n, dact, nullptr, st);
+    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact, tmp_ + (size_t) r0 * kd,
+                                  tmp_ + (size_t) rows * kd + (size_t) r0 * kd, cpos_, n, ds.dk.data(), ds.dv.data(), pos0 + r0,
+                                  ds.cells, st);
+    note_commit(ds, pos0 + r0, n);
 }
 
 void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s) {

@@ -231,7 +231,8 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     for (int c = 0; c < kMaxChunks; ++c)
         if (c < sp.chunks) A += pv[c] * wt[c];
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
-    static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+    if (a.act32) a.act32[((size_t) r * sh.n_head + head) * hd + d] = o;
+    else static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
 }
 
 // grid (layer, k / v): a block copies its cache's cells of the path in order

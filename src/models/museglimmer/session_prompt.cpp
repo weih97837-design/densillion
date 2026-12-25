@@ -1,7 +1,10 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/vision/video.hpp"
+
+#include <algorithm>
 
 namespace basalt::models::museglimmer {
 
@@ -21,20 +24,29 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
+    // QJet's GLIMMER_PREFILL_CTX_SKIP: the drafter's rings hold only draft_ring_cells(d) positions, and restoring a
+    // checkpoint resets the drafter's context, so rows before the read's stop minus that window never feed a draft.
+    // Skipping their tap/projection and commit saves five feature products and five context layers per skipped chunk.
+    // rows_after < 0 leaves the stop unknown, in which case every row is committed as before.
+    const int64_t draft_keep =
+        ds_ && core::exp_flag("draft_ctx_skip", 1.0) != 0 ? draft_ring_cells(m_.drafter().g) : 0;
+    const int64_t stop = r.rows_after >= 0 ? r.pos + r.n_tokens + r.rows_after : -1;
+    const int64_t keep_from = draft_keep > 0 && stop >= 0 ? std::max<int64_t>(0, stop - draft_keep) : 0;
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+        const int r0 = keep_from > at ? (int) std::min<int64_t>(n, keep_from - at) : 0;
         if (!prepare_quark(at, n, n > kRows ? ps : stream_, err)) return {model::Status::Error, "museglimmer: " + err};
         if (n > kRows) {   // the prompt path
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, r0);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, r0);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
+            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, r0);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -44,13 +56,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             x_ = sh_->side.get();
             const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
             body(n, 0, keys, logits_);
-            draft_commit(x_->draft.dacc, n, at, stream_);
+            if (ds_ && r0 < n) draft_commit(x_->draft.dacc + (size_t) r0 * g_.n_embd, n - r0, at + r0, stream_);
             x_ = sh_.get();
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         } else {
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
-            draft_commit(x_->draft.dacc, n, at, stream_);
+            if (ds_ && r0 < n) draft_commit(x_->draft.dacc + (size_t) r0 * g_.n_embd, n - r0, at + r0, stream_);
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             ++windows;
         }

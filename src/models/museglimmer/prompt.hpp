@@ -37,7 +37,7 @@ public:
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
-               int l1 = -1);
+               int l1 = -1, int draft_r0 = 0);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
@@ -50,19 +50,22 @@ public:
     bool unpark(std::string& err);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
-    /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
-    /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
+    /// The drafter's view of a chunk: tap j is the residual after layer m_->tap_layer(j) (Session::drafter_tap), through
+    /// its block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter. `r0` skips the rows before the
+    /// drafter's context window (QJet's ctx_skip): only rows r0 .. rows - 1 are tapped and added into dacc_ at that offset.
     /// On a split's later card the tap's rows go to the main card's path (taps_to) and its block runs there, in j order.
-    void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
+    void drafter_tap(int j, const float* x, int rows, cudaStream_t st, int r0 = 0);
     /// [split] A later card's taps: into the main card's path `main` (its x_rows() as their staging) on `main_st`.
     void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
-    /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
-    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
+    /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp); `r0` skips the same
+    /// leading rows as drafter_tap, committing rows r0 .. rows - 1 at positions pos0 + r0 ..
+    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, int r0 = 0);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
+    /// `draft_r0` is passed to drafter_tap for each tap layer.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                 bool paced);
+                 bool paced, int draft_r0 = 0);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]

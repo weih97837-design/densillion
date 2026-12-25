@@ -174,6 +174,7 @@ struct Attn {
     int64_t max_keys = 0;
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
+    float* act32 = nullptr;              ///< or the gated output as fp32 rows [rows][n_head * hd] (a GGUF target's next product)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
     /// The rows of a segment share each key tile's reads; true (a parity test's reference, a benchmark's A/B): every row
     /// reads its own keys. The bits are the same either way.

@@ -325,6 +325,44 @@ bool read_head(const std::string& path, uint64_t& actual, std::vector<uint8_t>& 
     return ok;
 }
 
+// GGUF metadata -> the Json shape a .basalt meta uses. Arrays keep the same sample as parse_json (first 64 items plus
+// the real count); the full tokenizer arrays are read straight from GgufFile by the loaders.
+Json gguf_meta_json(const MetaValue& v) {
+    Json out;
+    switch (v.type) {
+        case MetaType::BOOL: out.type = Json::Type::Bool; out.b = v.u != 0; break;
+        case MetaType::STRING: out.type = Json::Type::String; out.s = v.s; break;
+        case MetaType::ARRAY: {
+            out.type = Json::Type::Array;
+            out.count = v.count;
+            for (uint64_t i = 0; i < v.count && i < Json::kJsonArrayKeep; ++i)
+                out.items.push_back(gguf_meta_json(i < v.items.size() ? v.items[(size_t) i] : MetaValue{}));
+            break;
+        }
+        case MetaType::F32:
+        case MetaType::F64: out.type = Json::Type::Float; out.f = v.f; break;
+        case MetaType::I8:
+        case MetaType::I16:
+        case MetaType::I32:
+        case MetaType::I64: {
+            const int64_t s = (int64_t) v.u;
+            out.type = Json::Type::Int;
+            out.neg = s < 0;
+            out.u = out.neg ? (uint64_t(0) - (uint64_t) s) : v.u;
+            break;
+        }
+        default: out.type = Json::Type::Int; out.u = v.u; break;
+    }
+    return out;
+}
+
+Json uint_json(uint64_t u) {
+    Json j;
+    j.type = Json::Type::Int;
+    j.u = u;
+    return j;
+}
+
 }  // namespace
 
 bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts) {
@@ -339,6 +377,60 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     if (actual < kHeaderBytes) { err = path + ": not a .basalt model file (too short)"; return false; }
     std::vector<uint8_t> head;
     if (!read_head(path, actual, head)) { err = "cannot read the header of " + path; return false; }
+    // A bare GGUF: expose the same pack-shaped meta (gguf_kv / tensors) so the CLI and serve accept it without a
+    // .basalt wrapper.  No virtual GGUF view is registered: GgufFile(path) parses this file directly.
+    if (std::memcmp(head.data(), "GGUF", 4) == 0) {
+        try {
+            basalt::GgufFile gf(path);
+            file_bytes_ = actual;
+            pack_bytes_ = actual;
+            part_paths_.push_back(path);
+            Section s;
+            s.name = "gguf";
+            s.offset = gf.data_start();
+            s.bytes = actual - gf.data_start();
+            s.path = path;
+            sections_.push_back(std::move(s));
+            meta_ = Json{};
+            meta_.type = Json::Type::Object;
+            Json kv;
+            kv.type = Json::Type::Object;
+            for (const auto& [k, v] : gf.metadata()) kv.members.emplace(k, gguf_meta_json(v));
+            meta_.members.emplace("gguf_kv", std::move(kv));
+            Json tensors;
+            tensors.type = Json::Type::Object;
+            for (const TensorInfo& t : gf.tensors()) {
+                Json e;
+                e.type = Json::Type::Object;
+                e.members.emplace("type_id", uint_json(t.type));
+                Json shape;
+                shape.type = Json::Type::Array;
+                shape.count = t.shape.size();
+                for (uint64_t d : t.shape)
+                    if (shape.items.size() < Json::kJsonArrayKeep) shape.items.push_back(uint_json(d));
+                e.members.emplace("shape", std::move(shape));
+                e.members.emplace("offset", uint_json(t.offset));
+                if (const uint64_t bytes = basalt::tensor_payload_bytes(t); bytes != 0)
+                    e.members.emplace("bytes", uint_json(bytes));
+                Json sec;
+                sec.type = Json::Type::String;
+                sec.s = "gguf";
+                e.members.emplace("section", std::move(sec));
+                tensors.members.emplace(t.name, std::move(e));
+            }
+            meta_.members.emplace("tensors", std::move(tensors));
+            const size_t dot = name.rfind('.');
+            Json nm;
+            nm.type = Json::Type::String;
+            nm.s = dot == std::string::npos ? name : name.substr(0, dot);
+            meta_.members.emplace("name", std::move(nm));
+            meta_loaded_ = true;
+            return true;
+        } catch (const std::exception& e) {
+            err = path + ": " + e.what();
+            return false;
+        }
+    }
     FileHeader h;
     std::memcpy(&h, head.data(), sizeof h);
     if (std::memcmp(h.magic, kModelMagic, sizeof kModelMagic) != 0) {
@@ -480,6 +572,8 @@ MetaValue meta_value(const Json& j) {
 }  // namespace
 
 bool ModelFile::register_gguf_view(std::string& err) const {
+    // A bare GGUF has no 'meta' section: GgufFile(path) already reads its own metadata and tensors.
+    if (find("meta") == nullptr) return true;
     const Json* kv = meta_.get("gguf_kv");
     const Json* tensors = meta_.get("tensors");
     const Section* gg = find("gguf");

@@ -117,9 +117,12 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
                       "Give the server user write access to the cache parent. In a container, check that /data is writable",
                       str(cdir)) from e
+    arch = (meta.get("gguf_kv") or {}).get("general.architecture")
+    if arch == "muse-glimmer":   # a community GGUF uses the Hugging Face architecture name
+        arch = "museglimmer"
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
            "sampling": sampling_defaults(meta),
-           "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
+           "arch": arch,
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
     if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:

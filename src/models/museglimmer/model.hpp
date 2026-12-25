@@ -16,6 +16,7 @@
 #include "models/museglimmer/vision/encoder.hpp"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,11 +40,13 @@ constexpr int64_t quark_blocks(int64_t positions) {
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
-/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale.
+/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; or, with `gguf_type`
+/// >= 0, a native GGUF weight matrix (`w`: raw ggml blocks [rows][row_bytes(K)], `scale` null; the type is the ggml id).
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    int gguf_type = -1;
 };
 
 struct LayerWeights {
@@ -53,6 +56,9 @@ struct LayerWeights {
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    /// A GGUF target's attention projections as separate matrices (q, gate, k, v; `qgkv` stays null); its fused
+    /// products scatter them into the same [rows][QG] buffer the NVFP4 stack's one call writes.
+    Mat q, g, k, v;
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
@@ -77,6 +83,10 @@ public:
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
+    /// True for a GGUF target (muse-glimmer GGUF read directly; the weights keep their ggml types).
+    bool gguf() const { return pack_.gguf; }
+    /// The target layer whose residual tap j reads (0-based, after that layer): the pack's drafter target list.
+    int tap_layer(int j) const { return pack_.geo.draft.targets[(size_t) j]; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
@@ -119,8 +129,12 @@ private:
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+    bool load_drafter_gguf(const std::string& path, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    // pack.cpp: the GGUF drafter's tensor table and path (empty for a basalt pack)
+    std::map<std::string, TensorRef> draft_gguf_;
+    std::string draft_gguf_path_;
     void* device_buf(uint64_t bytes);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget

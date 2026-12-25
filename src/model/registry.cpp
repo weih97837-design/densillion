@@ -76,7 +76,10 @@ const ModelAdapter* adapter_for(const GgufFile& meta, std::string& err) {
         err = "missing general.architecture";
         return nullptr;
     }
-    const ModelAdapter* a = find_adapter(arch->s);
+    // a community GGUF of Muse Glimmer carries its Hugging Face architecture name
+    std::string name = arch->s;
+    if (name == "muse-glimmer") name = "museglimmer";
+    const ModelAdapter* a = find_adapter(name);
     if (!a) err = unavailable_architecture(arch->s);
     return a;
 }
