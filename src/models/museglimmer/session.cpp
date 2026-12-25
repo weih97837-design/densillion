@@ -31,7 +31,9 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
     // the GGUF window path's scratch (small beside the weights: ~13 MiB for the 30B shapes)
     s.g_gate = f(R * g.n_ff), s.g_up = f(R * g.n_ff), s.g_act = f(R * qd), s.g_ones = f(E);
-    s.g_x8 = a(prefill::mmq::q8_bytes(kRows, g.n_ff));
+    // MMQ's quantize / swiglu_clamped_quantize use a 64-row tile on wide windows and draft passes,
+    // for either E (head / projections) or n_ff (down product); size for the largest of them.
+    s.g_x8 = a(prefill::mmq::q8_bytes(64, std::max(g.n_embd, g.n_ff)));
     s.g_bounds = (int32_t*) a(2 * 4);
     s.g_iota = (int32_t*) a((size_t) kRows * 4);
     if (head && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
