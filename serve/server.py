@@ -473,7 +473,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         has_grammar = known is not None and "--grammar" in known
         if a.grammar and not has_grammar:
             print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
-        gwords = grammar_words(known)
+        # a bare GGUF has no pack grammar vocabulary for the engine's --grammar on; refuse grammar requests instead
+        model_arg = flag_value(engine_args(cfg), "--model") or ""
+        gwords = [] if str(model_arg).lower().endswith(".gguf") else grammar_words(known)
         if not more_samplers and more_samplers_on(sampling_defaults):
             raise ModelError("--more-samplers is off: a default that sets " + ", ".join(more_samplers_on(sampling_defaults))
                              + " needs --more-samplers on")

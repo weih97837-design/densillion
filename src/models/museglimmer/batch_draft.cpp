@@ -4,6 +4,7 @@
 // the attention's split set by the rings' cells alone), so its drafts are its solo drafts; a pass of one block is
 // draft_begin, which also walks the block's best-first tree for a solo window (tree_window).
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
@@ -138,7 +139,13 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
         const auto body = [&]() {
             const Mat& em = m_.embedding();
-            embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
+            if (m_.gguf()) {
+                // a GGUF target's embedding stays in its ggml blocks: dequantize the draft's tokens and norm them
+                kernels::iq_embed_rows(em.gguf_type, em.w, kernels::iq_row_bytes(em.gguf_type, E), d.tok, R, E, d.xn, s);
+                bk::rms_norm_rows(d.xn, sh.g_ones, d.x, R, E, g_.rms_eps, s);
+            } else {
+                embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
+            }
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
         };
         bool via_graph = false;
