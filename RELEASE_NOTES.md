@@ -10,7 +10,7 @@ Densillion v1.1.0 brings large-chunk IQ3/GGUF prompting and a stream-level L2 pe
 | 4×200K prompt + 4096 generated | 4,158 → **4,203 tok/s** | +1.1% | 60.44 → **61.90 tok/s** | **+2.4%** |
 | Single 32K cold prefill | 424.6 → **1,284.8 tok/s** | **3.03×** | — | — |
 
-All runs finished with 0 errors and 0 preempted. Later confirmation passes of 12×90K landed at 154.6–157.1 tok/s decode (run-to-run thermal spread), still above v1.0.0's 149.75 tok/s.
+All primary runs finished with 0 errors and 0 preempted. Confirmation passes of the final v1.1.0 binary landed at 154.6–157.8 tok/s decode on 12×90K (with 0–4 scheduler preemptions) and 60.6–61.0 tok/s on 4×200K with 0 preemptions; GPU stayed at ~255 W / 65 °C with no thermal throttle. One 4×200K pass recorded 56.95 tok/s while unrelated processes contended for the machine; its clean rerun returned 60.60 tok/s. All clean passes remain above the v1.0.0 baseline (149.75 and 60.44 tok/s).
 
 ## What changed
 
