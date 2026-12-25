@@ -46,7 +46,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     // --exp draft_block_adapt=1: a non-tree block runs only the rows it is asked for (the anchor + the drafts asked,
     // instead of the whole 16-row block); draft_block_rows=N caps every block at N rows. --exp draft_graph=1: the block
     // body (embed and its five layers) replays from a CUDA graph per pass shape (the rest of the pass stays eager).
-    static const bool adapt_on = core::exp_flag("draft_block_adapt", 0) != 0;
+    static const bool adapt_on = core::exp_flag("draft_block_adapt", 1) != 0;
     static const int adapt_rows = (int) core::exp_flag("draft_block_rows", 0);
     static const bool graph_on = core::exp_flag("draft_graph", 0) != 0;
     const bool adapt = !tree && (adapt_on || adapt_rows > 0);
