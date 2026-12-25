@@ -2,6 +2,7 @@
 // own buffers, and make_session.
 #include "models/museglimmer/session_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -237,6 +238,19 @@ bool Session::init(std::string& err) {
         err = "out of device memory for the session";
         return false;
     }
+    // Perence-style stream-level L2 persisting window over the hot SWA ring (unpinned during prompt reads).
+    if (core::exp_flag("glimmer_l2_pin", 1.0) != 0) {
+        int l2 = 0;
+        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, m_.device());
+        const size_t want = (size_t) std::min<int>(l2 * 5 / 8, 60 << 20);
+        for (size_t l = 0; l < caches_.size(); ++l)
+            if (g_.swa[(size_t) l] && caches_[l].k) {
+                l2_base_ = caches_[l].k;
+                l2_bytes_ = std::min(want, (size_t) caches_[l].cs * (size_t) caches_[l].cap / 2);
+                break;
+            }
+        if (l2_base_) l2_pin(true);
+    }
     sh_ = std::static_pointer_cast<Shared>(m_.shared().lock());
     if (!sh_) {
         sh_ = std::make_shared<Shared>();
@@ -247,6 +261,17 @@ bool Session::init(std::string& err) {
     x_ = sh_.get();
     if (!quark_init(err) || !quark_sim_init(err)) return false;
     return !m_.cut().split() || split_init(err);
+}
+
+void Session::l2_pin(bool on) {
+    if (!l2_base_ || !stream_) return;
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = const_cast<void*>(l2_base_);
+    attr.accessPolicyWindow.num_bytes = on ? l2_bytes_ : 0;
+    attr.accessPolicyWindow.hitRatio = 1.0f;
+    attr.accessPolicyWindow.hitProp = on ? cudaAccessPropertyPersisting : cudaAccessPropertyNormal;
+    attr.accessPolicyWindow.missProp = on ? cudaAccessPropertyStreaming : cudaAccessPropertyNormal;
+    cudaStreamSetAttribute(stream_, cudaStreamAttributeAccessPolicyWindow, &attr);
 }
 
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err) {

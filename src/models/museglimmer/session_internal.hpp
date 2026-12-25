@@ -299,6 +299,10 @@ private:
     MuseGlimmerModel& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;
+    const void* l2_base_ = nullptr;              // Perence-style stream L2 persisting window over the hot SWA ring
+    size_t l2_bytes_ = 0;
+    bool l2_enabled() const { return l2_base_ != nullptr && l2_bytes_ > 0; }
+    void l2_pin(bool on);
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]

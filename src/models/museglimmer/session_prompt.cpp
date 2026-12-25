@@ -14,6 +14,13 @@ namespace basalt::models::museglimmer {
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
 // no scratch, stream or graph with the windows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    // Give the L2 back to the prompt's GEMMs while it reads, then restore the hot ring's persisting pin.
+    struct L2Restore {
+        Session* s;
+        bool active;
+        explicit L2Restore(Session* s) : s(s), active(s->l2_enabled()) { if (active) s->l2_pin(false); }
+        ~L2Restore() { if (active) s->l2_pin(true); }
+    } l2(this);
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
     if (stale_ && r.pos > 0) return stale();
