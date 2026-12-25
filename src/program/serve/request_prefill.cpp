@@ -1,6 +1,9 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
+#include "basalt/core/diag.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
+
+#include <algorithm>
 
 namespace basalt::program::serve {
 
@@ -90,13 +93,30 @@ Flow Request::read_prompt() {
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
     limit_parts();
+    // Glimmer prompts are often one long document with no turn boundary: without interval checkpoints a second
+    // question on the same document has only the final checkpoint to resume from (and re-reads the whole prompt).
+    // Perence-style tiered prefix snapshots: <=8K every 512, <=32K every 1024, >32K every `every` (8192),
+    // all 64-aligned; `--exp glimmer_checkpoint_every=N` enables it (default off).
+    const double every_d = core::exp_flag("glimmer_checkpoint_every", 0.0);
+    if (every_d >= 512 && runtime_.o.prompt_cache > 0) {
+        const int64_t far = (int64_t) every_d;
+        int64_t p = ((read_from + 63) / 64) * 64;
+        while (p < n - 1) {
+            extra_checkpoints.push_back(p);
+            const int64_t step = p <= 8192 ? 512 : (p <= 32768 ? 1024 : far);
+            p = ((p + step + 63) / 64) * 64;
+        }
+    }
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+    std::vector<int64_t> stops = {root_at, media_prefix_at, media_at, turn_at, n - 1};
+    stops.insert(stops.end(), extra_checkpoints.begin(), extra_checkpoints.end());
+    std::sort(stops.begin(), stops.end());
+    for (const int64_t to : stops) {
         if (to <= at) continue;
         const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
         const auto start = time_media ? Clock::now() : Clock::time_point{};
