@@ -1,3 +1,33 @@
+# v1.1.0
+
+Densillion v1.1.0 brings large-chunk IQ3/GGUF prompting and a stream-level L2 persisting window to the Muse Glimmer 1.5 30B (IQ3_S_RCO + QuarkKV) line; both are measured on the local RTX 5070 Ti 16 GiB.
+
+## Measured gains (RTX 5070 Ti 16 GiB, IQ3_S_RCO full 52 layers + QuarkKV, `--no-kv-ram`, 1024 MiB VRAM reserve)
+
+| Workload | Prefill (aggregate) | Prefill gain | Decode (aggregate) | Decode gain |
+| --- | ---: | ---: | ---: | ---: |
+| 12×90K prompt + 4096 generated | 3,909 → **4,426 tok/s** | **+13.2%** | 149.75 → **163.78 tok/s** | **+9.4%** |
+| 4×200K prompt + 4096 generated | 4,158 → **4,203 tok/s** | +1.1% | 60.44 → **61.90 tok/s** | **+2.4%** |
+| Single 32K cold prefill | 424.6 → **1,284.8 tok/s** | **3.03×** | — | — |
+
+All runs finished with 0 errors and 0 preempted. Later confirmation passes of 12×90K landed at 154.6–157.1 tok/s decode (run-to-run thermal spread), still above v1.0.0's 149.75 tok/s.
+
+## What changed
+
+- **IQ3/GGUF kChunk PromptPath** (`c79d92ce0`): 2048-token chunks with 64-row MMQ tiles replace the old 16-row window for GGUF prompts, plus a `PromptPath` accessor and `draft_commit_from`. Single 32K prefill rose 3.03×; independent-copy verification confirmed both official baselines.
+- **Perence-style stream L2 persisting window** (`183645a23`, default on): pins `min(L2×5/8, 60 MiB)` of the hot FP16 SWA ring on the decode stream via `cudaStreamAttributeAccessPolicyWindow` (Persisting / Streaming, hitRatio=1) without draining concurrent streams. `prefill_chunk` unpins via RAII so prompt GEMMs get the full L2, then restores. Disable with `--exp glimmer_l2_pin=0`.
+- **Tiered prefix snapshots** (`86f25480d`, opt-in): `--exp glimmer_checkpoint_every=8192` adds 64-aligned interval checkpoints (≤8K every 512, ≤32K every 1024, >32K every 8192). On a 27K-token document with a branching second question, the second question re-read 27,011 → 899 tokens (−96%). Default off: enabling it by default slowed the 12×90K baseline by 7.2%, so it is kept as an explicit opt-in.
+
+## Rejected by local measurement (not included)
+
+- `kMaxChunks=128` split-KV: 4×200K decode halved (61.90 → 30.93 tok/s) and 12×90K fell to 156.94 tok/s.
+- `glimmer_prefill_chunk_cap=1024`: 12×90K decode 162.03 vs 163.78 tok/s.
+- Default tiered snapshots: 12×90K decode 152.84 vs 163.78 tok/s.
+
+## Pending verification (5090)
+
+`draft_block_adapt` and `draft_graph` remain default 0 until Tony runs the interleaved 30B A/B described in `5090_drafter_ab.md`.
+
 # v1.0.0
 
 Densillion v1.0.0 brings the Basalt v0.11.0 Glimmer and kernel improvements to the v0.10.5 line, with the solo draft policy retuned from measurements.

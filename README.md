@@ -3,6 +3,18 @@
 Densillion runs **Muse Glimmer 1.5 30B** and **Qwen4-35B-A3B** locally on Windows x64 with an NVIDIA Blackwell GPU.
 The server includes browser chat and monitoring, plus OpenAI- and Anthropic-compatible APIs.
 
+## v1.1.0
+
+**[Download v1.1.0 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v1.1.0/densillion-v1.1.0-windows-x64.zip)** ·
+[Release notes and source](https://github.com/weih97837-design/densillion/releases/tag/v1.1.0)
+
+On an RTX 5070 Ti 16 GiB with Muse Glimmer 1.5 30B (IQ3_S_RCO full 52 layers + QuarkKV, `--no-kv-ram`),
+large-chunk IQ3/GGUF prompting plus a stream-level L2 persisting window raised single 32K cold prefill
+from **424.6 to 1,284.8 tok/s (3.03×)**, 12×90K + 4096 aggregate prefill from **3,909 to 4,426 tok/s**
+and decode from **149.75 to 163.78 tok/s (+9.4%)**, and 4×200K + 4096 decode from **60.44 to 61.90 tok/s**,
+all with 0 errors and 0 preempted. Tiered prefix snapshots are available as an opt-in
+(`--exp glimmer_checkpoint_every=8192`) for branching questions on long documents.
+
 ## v1.0.0
 
 **[Download v1.0.0 for Windows x64](https://github.com/weih97837-design/densillion/releases/download/v1.0.0/densillion-v1.0.0-windows-x64.zip)** ·
