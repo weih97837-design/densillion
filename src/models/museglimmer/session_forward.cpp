@@ -248,8 +248,9 @@ void Session::body_gguf(int rows, int head, int64_t full_keys, float* logits, bo
             kernels::rms_norm_rows(x.x, m_.layer(l + 1).attn_norm, x.xn, rows, E, g_.rms_eps, stream_);
         else
             kernels::rms_norm_rows(x.x, m_.output_norm(), x.xn, rows, E, g_.rms_eps, stream_);
-        for (int j = 0; j < kTaps; ++j)
-            if (m_.tap_layer(j) == l) drafter_tap(j, x.x, rows);
+        if (m_.has_drafter())
+            for (int j = 0; j < kTaps; ++j)
+                if (m_.tap_layer(j) == l) drafter_tap(j, x.x, rows);
     }
     if (head <= 0) return;
     const Mat& hm = m_.head();

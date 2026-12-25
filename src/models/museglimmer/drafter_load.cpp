@@ -130,6 +130,8 @@ bool MuseGlimmerModel::load_drafter_gguf(const std::string& path, std::string& e
     const int64_t V = g.n_vocab;
     auto T = [&](const std::string& n) -> const TensorRef* {
         auto it = draft_gguf_.find(n);
+        // a community DFlash GGUF names its tensors without the pack's "dflash." prefix
+        if (it == draft_gguf_.end() && n.compare(0, 7, "dflash.") == 0) it = draft_gguf_.find(n.substr(7));
         if (it == draft_gguf_.end()) {
             if (err.empty()) err = path + ": the drafter GGUF lacks " + n;
             return nullptr;
