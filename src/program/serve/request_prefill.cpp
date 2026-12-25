@@ -97,7 +97,7 @@ Flow Request::read_prompt() {
     // question on the same document has only the final checkpoint to resume from (and re-reads the whole prompt).
     // Perence-style tiered prefix snapshots: <=8K every 512, <=32K every 1024, >32K every `every` (8192),
     // all 64-aligned; `--exp glimmer_checkpoint_every=N` enables it (default off).
-    const double every_d = core::exp_flag("glimmer_checkpoint_every", 8192.0);
+    const double every_d = core::exp_flag("glimmer_checkpoint_every", 0.0);
     if (every_d >= 512 && runtime_.o.prompt_cache > 0) {
         const int64_t far = (int64_t) every_d;
         int64_t p = ((read_from + 63) / 64) * 64;
