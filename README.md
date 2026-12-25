@@ -14,6 +14,9 @@ from **424.6 to 1,284.8 tok/s (3.03×)**, 12×90K + 4096 aggregate prefill from 
 and decode from **149.75 to 163.78 tok/s (+9.4%)**, and 4×200K + 4096 decode from **60.44 to 61.90 tok/s**,
 all with 0 errors and 0 preempted. Tiered prefix snapshots are available as an opt-in
 (`--exp glimmer_checkpoint_every=8192`) for branching questions on long documents.
+On an RTX 5090 with the official 52-layer 30B NVFP4 pack, `draft_block_adapt` raised
+12-way concurrent decode from **974.35 to 1066.58 tok/s (+9.47%)** with unchanged draft acceptance
+and byte-identical output, and is now default on; `draft_graph` (+0.49%, noise) stays opt-in.
 
 ## v1.0.0
 

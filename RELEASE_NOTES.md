@@ -24,9 +24,17 @@ All primary runs finished with 0 errors and 0 preempted. Confirmation passes of 
 - `glimmer_prefill_chunk_cap=1024`: 12×90K decode 162.03 vs 163.78 tok/s.
 - Default tiered snapshots: 12×90K decode 152.84 vs 163.78 tok/s.
 
-## Pending verification (5090)
+## 5090 verification (final build)
 
-`draft_block_adapt` and `draft_graph` remain default 0 until Tony runs the interleaved 30B A/B described in `5090_drafter_ab.md`.
+Interleaved 3-round A/B on RTX 5090 with the official 52-layer 30B NVFP4 pack, 12 concurrent × 8192 ctx × 256 tok (`BENCH12_SPEC=16`, no `drafts_off_from_slots`), executed by the 5090 agent via Synapse:
+
+| Arm | Median aggregate tok/s | vs ctrl |
+| --- | ---: | ---: |
+| `ctrl` | 974.35 | — |
+| `draft_block_adapt=1` | **1066.58** | **+9.47%** (+9.3~10.3% across all 3 rounds) |
+| `draft_graph=1` | 979.16 | +0.49% (noise) |
+
+All 9 runs: 0 errors, 3072 tokens (256 × 12), `finish=length`, `acc=100%`, `dl=4.9` unchanged, generated text byte-identical to ctrl, no thermal throttle (36.1–53.7 °C, SW/HW Thermal Slowdown 0 us). **`draft_block_adapt` is now default on; `draft_graph` stays default 0.** Full report: `Z:\Densillion测试\v1.1.0-drafter-ab-20261226\Result.md`.
 
 # v1.0.0
 
