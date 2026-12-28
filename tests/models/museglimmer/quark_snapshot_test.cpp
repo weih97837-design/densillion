@@ -1,7 +1,4 @@
-// tests/models/museglimmer/quark_snapshot_test.cpp - parked QuarkKV snapshot save/restore on a Muse Glimmer pack:
-// save_quark_cells writes the 0x514701 BCS v2 image (positions/sealed + sealed records + dense sink/tail), the byte
-// counts match cells_bytes, restore_quark_cells accepts it, and a bad geometry is refused. Needs a pack and a GPU;
-// exits 77 without either. This round does not run the GPU.
+// tests/models/museglimmer/quark_snapshot_test.cpp
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -25,10 +22,10 @@ void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     if (!ok) ++g_failures;
 }
-std::vector<uint8_t> readbuf(const core::ConversationBuffer& b) {
-    std::vector<uint8_t> out(b.size());
-    if (!out.empty()) b.read(out.data(), 0, out.size());
-    return out;
+bool readbuf(const core::ConversationBuffer& b, std::vector<uint8_t>& out) {
+    out.assign(b.size(), 0);
+    if (out.empty()) return true;
+    return b.read(out.data(), 0, out.size());
 }
 }  // namespace
 
@@ -79,8 +76,11 @@ int main(int argc, char** argv) {
     check(!saved.empty(), "saved image is non-empty");
     check(saved.front().format == 0x514701, "saved payload carries the 0x514701 tag");
     check(saved.front().cells == positions, "saved cells == positions");
+    std::vector<uint8_t> hdr;
+    bool hok = readbuf(saved.front().k_scale, hdr);
+    check(hok && hdr.size() == sizeof(int64_t) * 2, "header read succeeds");
     int64_t sealed = 0;
-    saved.front().k_scale.read(&sealed, sizeof(int64_t), sizeof(int64_t));
+    if (hdr.size() == sizeof(int64_t) * 2) std::memcpy(&sealed, hdr.data() + sizeof(int64_t), sizeof(int64_t));
     check(sealed == mg::quark_seal_end(positions), "header sealed matches quark_seal_end(positions)");
     check(mg::quark_blocks(sealed) > 0, "sealed records are non-empty for this geometry");
     check(saved.front().k.size() == (size_t)mg::quark_blocks(sealed) * (size_t)saved.front().heads * mg::kQuarkHeadBytes,
@@ -90,15 +90,13 @@ int main(int argc, char** argv) {
     size_t bytes = 0;
     for (const auto& kv : saved) bytes += kv.k.size() + kv.v.size() + kv.k_scale.size() + kv.v_scale.size();
     check(bytes == s.cells_bytes(positions), "saved byte count matches cells_bytes");
-    // corrupted geometry is refused
     std::vector<core::ConversationKv> bad = saved;
     bad.front().cells = positions + 1;
     const model::Result re = s.restore_cells(bad, positions);
     check(!re.ok(), "restore_cells refuses corrupted geometry");
-    // original restores
+    s.kv_trim(0);
     const model::Result ro = s.restore_cells(saved, positions);
     check(ro.ok(), "restore_cells accepts the saved image");
-    // re-read after restore must match the original image layer by layer
     std::vector<core::ConversationKv> reread;
     const model::Result se2 = s.save_cells(reread, positions);
     check(se2.ok() && reread.size() == saved.size(), "re-read after restore succeeds with same layer count");
@@ -110,10 +108,11 @@ int main(int argc, char** argv) {
             reread[i].k_scale.size() != saved[i].k_scale.size() || reread[i].v_scale.size() != saved[i].v_scale.size())
             identical = false;
         if (identical) {
-            if (readbuf(reread[i].k) != readbuf(saved[i].k) || readbuf(reread[i].v) != readbuf(saved[i].v) ||
-                readbuf(reread[i].k_scale) != readbuf(saved[i].k_scale) ||
-                readbuf(reread[i].v_scale) != readbuf(saved[i].v_scale))
-                identical = false;
+            std::vector<uint8_t> ra, rb, rc, rd, re2, rf, rg, rh;
+            bool rok = readbuf(reread[i].k, ra) && readbuf(saved[i].k, rb) && readbuf(reread[i].v, rc) && readbuf(saved[i].v, rd) &&
+                       readbuf(reread[i].k_scale, re2) && readbuf(saved[i].k_scale, rf) && readbuf(reread[i].v_scale, rg) && readbuf(saved[i].v_scale, rh);
+            check(rok, "re-read buffers readable");
+            if (rok && (ra != rb || rc != rd || re2 != rf || rg != rh)) identical = false;
         }
     }
     check(identical, "re-read after restore is byte-for-byte identical");
