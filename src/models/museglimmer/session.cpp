@@ -220,6 +220,8 @@ Session::~Session() {
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
+    if (ready_ev_) cudaEventDestroy(ready_ev_);
+    if (prompt_ev_) cudaEventDestroy(prompt_ev_);
     if (pipe_ev_) cudaEventDestroy(pipe_ev_);
     if (stream_) cudaStreamDestroy(stream_);
 }
@@ -343,6 +345,8 @@ bool Session::init(std::string& err) {
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && cudaEventCreateWithFlags(&ready_ev_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && cudaEventCreateWithFlags(&prompt_ev_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
         cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
         ok = false;

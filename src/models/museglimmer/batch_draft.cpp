@@ -129,8 +129,20 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     Shared& sh = *sh_;
     DraftScratch& d = sh.draft;
     const cudaStream_t s = ss[act[0].slot]->stream_;
+    // the passes read each session's rings and share the draft scratch, so they wait on every other session's stream
+    // first: record each one's ready event and let `s` wait on them, rather than syncing a host here
+    for (size_t a = 1; a < act.size(); ++a) {
+        Session& x = *ss[act[a].slot];
+        if (x.ready_ev_) {
+            if (cudaEventRecord(x.ready_ev_, x.stream_) != cudaSuccess)
+                return {model::Status::Error, "museglimmer: a session's stream failed"};
+        } else if (cudaStreamSynchronize(x.stream_) != cudaSuccess) {
+            return {model::Status::Error, "museglimmer: a session's stream failed"};
+        }
+    }
     for (size_t a = 1; a < act.size(); ++a)
-        if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
+        if (const cudaEvent_t ev = ss[act[a].slot]->ready_ev_; ev && cudaStreamWaitEvent(s, ev, 0) != cudaSuccess)
+            return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     Session& first = *ss[act[0].slot];

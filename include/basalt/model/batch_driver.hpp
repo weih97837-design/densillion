@@ -84,6 +84,9 @@ protected:
     virtual BatchShared& batch_shared() = 0;
     /// The stream this session's work runs on; a batch runs on its leader's.
     virtual cudaStream_t batch_stream() const = 0;
+    /// An event the session records on its stream for the driver's pre-batch wait, so the leader waits on it instead of
+    /// syncing the session's stream. Null: the driver syncs the stream as before.
+    virtual cudaEvent_t batch_ready_event() const { return nullptr; }
     /// Room for the request's positions in this session's caches, and whatever the session queues on its own stream before
     /// a window (the last window's commit); every session's runs before the driver waits on any (false: the batch is
     /// refused).

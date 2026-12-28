@@ -66,7 +66,7 @@ inline int64_t host_dma_prefix(int64_t min_pos) {
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
-// returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
+// returns, and a batch window waits on every session's stream before it starts) for R rows, and the batch windows' graphs.
 // The main one holds a batch window's rows and the prompt path, and the logits of every window: a solo window writes its
 // head rows at `blog`'s start, a batch window every row there, and each session takes its rows as they lie (no copy).
 // `side` a decode window's, for a slot's short prompt chunk read beside the batch windows (on the reading thread). One
@@ -173,6 +173,7 @@ protected:
     int64_t batch_context() const override { return m_.context(); }
     model::BatchShared& batch_shared() override { return sh_->batch; }
     cudaStream_t batch_stream() const override { return stream_; }
+    cudaEvent_t batch_ready_event() const override { return ready_ev_; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
@@ -442,6 +443,8 @@ private:
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
+    cudaEvent_t ready_ev_ = nullptr;   // this stream's work is queued (batch driver's pre-batch wait, batch_draft)
+    cudaEvent_t prompt_ev_ = nullptr;  // a prompt chunk's work, for the next chunk on the other prompt stream
     cudaEvent_t stage_ev_[kStage] = {};
     cudaEvent_t pipe_ev_ = nullptr;
     int pipe_chain_ = 0;

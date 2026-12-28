@@ -24,14 +24,31 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
     if (!w.build(reqs, n, batch_capacity(), batch_context(), err)) return {Status::Error, who + ": " + err};
     const cudaStream_t st = batch_stream();
     // every session readies first (what each queues on its own stream runs side by side), then the shared scratch and
-    // the caches are the leader's stream's: whatever another session queued has run
+    // the caches are the leader's stream's: whatever another session queued has run. A session with a ready event
+    // records it and the leader waits on it, so no host waits here; a session without one is synced as before.
     for (int i = 0; i < n; ++i)
         if (!ss[(size_t) i]->batch_reserve(reqs[i], err)) return {Status::Refused, who + ": " + err};
-    for (int i = 1; i < n; ++i) {
-        const cudaStream_t si = ss[(size_t) i]->batch_stream();
-        if (si == st) continue;
-        core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
-        if (cudaStreamSynchronize(si) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+    {
+        std::vector<cudaEvent_t> ready;
+        for (int i = 1; i < n; ++i) {
+            const cudaStream_t si = ss[(size_t) i]->batch_stream();
+            if (si == st) continue;
+            if (const cudaEvent_t ev = ss[(size_t) i]->batch_ready_event(); ev) {
+                if (std::find(ready.begin(), ready.end(), ev) == ready.end()) {
+                    if (cudaEventRecord(ev, si) != cudaSuccess)
+                        return {Status::Error, who + ": a session's stream failed"};
+                    ready.push_back(ev);
+                }
+            } else if (cudaStreamSynchronize(si) != cudaSuccess) {
+                return {Status::Error, who + ": a session's stream failed"};
+            }
+        }
+        if (!ready.empty()) {
+            core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the waits, as one sync was
+            for (const cudaEvent_t ev : ready)
+                if (cudaStreamWaitEvent(st, ev, 0) != cudaSuccess)
+                    return {Status::Error, who + ": a session's stream failed"};
+        }
     }
     std::vector<int> head((size_t) n, 0);
     for (int i = 0; i < n; ++i) {

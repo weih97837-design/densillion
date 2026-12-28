@@ -55,12 +55,21 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::vector<PromptPath::PictureRows> pics;    // the piece's
     const std::vector<PromptPath::QuarkShadowView> shadow_views =
         m_.kv_type() == KvType::Quark ? quark_shadow_views() : std::vector<PromptPath::QuarkShadowView>{};
+    cudaStream_t prev_stream = nullptr;   // the last chunk's stream: the next chunk waits on its event when it moves
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
+        // A chunk on the other stream (a short one seals on `stream_`, the prompt path on `ps`) waits for the last
+        // chunk's work on its event; on the same stream the launches already run in order.
+        if (prev_stream && ps != stream_ && prompt_ev_) {
+            if (prev_stream == ps && cudaStreamWaitEvent(stream_, prompt_ev_, 0) != cudaSuccess)
+                return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (prev_stream == stream_ && cudaStreamWaitEvent(ps, prompt_ev_, 0) != cudaSuccess)
+                return {model::Status::Error, "museglimmer: the prompt failed"};
+        }
         if (!prepare_quark(at, n, n > kRows ? ps : stream_, err)) return {model::Status::Error, "museglimmer: " + err};
         pics.clear();
         for (int i = 0; i < r.n_images; ++i) {
@@ -89,7 +98,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
-            if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            // No host wait here: the next chunk's work on `ps` runs in order, a chunk on `stream_` waits on the
+            // event, and the sync at the end of the read covers both streams.
+            if (ps != stream_) {
+                if (prompt_ev_ ? cudaEventRecord(prompt_ev_, ps) != cudaSuccess
+                               : cudaStreamSynchronize(ps) != cudaSuccess)
+                    return {model::Status::Error, "museglimmer: the prompt failed"};
+            }
+            prev_stream = ps;
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
@@ -101,10 +117,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             draft_commit(x_->draft.dacc, n, at, stream_);
             x_ = sh_.get();
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (ps != stream_ && prompt_ev_ && cudaEventRecord(prompt_ev_, stream_) != cudaSuccess)
+                return {model::Status::Error, "museglimmer: the prompt failed"};
+            prev_stream = stream_;
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         } else {
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
             draft_commit(x_->draft.dacc, n, at, stream_);
+            prev_stream = stream_;
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             ++windows;
         }
@@ -116,6 +136,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop) break;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (ps != stream_ && cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
     if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
     return {};
