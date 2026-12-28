@@ -76,6 +76,44 @@ int main(int argc, char** argv) {
         o.kv = "int8", o.spec = 99;
         check(a->finish_flags(o).has_value(), "--spec past the widest window is refused");
     }
+    // --spec by the start's slots (adapter.hpp default_spec): a lone slot takes the drafter's block, two or more slots
+    // kSharedSpec; a --spec N is kept on any start. The rule needs no pack; the wiring (finish_flags, planned_spec)
+    // needs a pack with a drafter: BASALT_MUSEGLIMMER_DRAFTER_PACK, the release's pack or a local fixture (its block_size).
+    {
+        check(mg::default_spec(16, 0) == 16 && mg::default_spec(16, 1) == 16,
+              "a lone slot, or --max-running unset, takes the block's 16");
+        check(mg::default_spec(16, 2) == 6 && mg::default_spec(16, 4) == 6 && mg::default_spec(16, 12) == 6 &&
+                  mg::default_spec(16, 64) == 6,
+              "two, four, twelve or sixty-four slots take 6");
+        check(mg::default_spec(4, 12) == 4 && mg::default_spec(0, 12) == 0,
+              "a shorter block is its own cap; no drafter, no window");
+        check(mg::kSharedSpec >= 2 && mg::kSharedSpec < mg::kRows, "the shared window drafts, inside the block");
+        const char* dpack = std::getenv("BASALT_MUSEGLIMMER_DRAFTER_PACK");
+        if (dpack != nullptr && *dpack != '\0') {
+            program::CommonOptions probe;   // the pack must carry the drafter (a local fixture may not name its block)
+            probe.model = dpack, probe.spec = 16, probe.spec_given = true;
+            if (a->planned_spec(probe) != 16) {
+                std::printf("BASALT_MUSEGLIMMER_DRAFTER_PACK: no drafter block in %s, the --spec wiring check is skipped\n", dpack);
+            } else {
+            for (const int slots : {0, 1, 2, 4, 12}) {
+                const int want = mg::default_spec(16, slots);
+                const std::string at = " at " + std::to_string(slots) + " slots";
+                program::CommonOptions o;   // as parse_options leaves it: --max-running resolved into batch, no --spec
+                o.model = dpack, o.batch = slots, o.serve = true;
+                check(!a->finish_flags(o).has_value() && o.spec == want && a->planned_spec(o) == want,
+                      ("a start resolves --spec to default_spec(16, N)" + at).c_str());
+                program::CommonOptions wide;
+                wide.model = dpack, wide.batch = slots, wide.serve = true, wide.spec = 16, wide.spec_given = true;
+                check(!a->finish_flags(wide).has_value() && wide.spec == 16 && a->planned_spec(wide) == 16,
+                      ("--spec 16 is kept beside other slots" + at).c_str());
+                program::CommonOptions narrow;
+                narrow.model = dpack, narrow.batch = slots, narrow.serve = true, narrow.spec = 6, narrow.spec_given = true;
+                check(!a->finish_flags(narrow).has_value() && narrow.spec == 6 && a->planned_spec(narrow) == 6,
+                      ("--spec 6 is kept alone" + at).c_str());
+            }
+            }
+        }
+    }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
     // single-card placement (shared by plan_memory and live load), host-memory cutoff, failed VRAM query, and split slab accounting

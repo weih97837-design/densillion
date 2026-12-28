@@ -75,10 +75,12 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"quark"}}; }
     bool kv_resident_host() const override { return true; }
     bool kv_resident_auto() const override { return true; }
-    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
+    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode);
+    // a start of two or more slots (--max-running 2 or more, resolved into batch before finish_flags) takes kSharedSpec
+    // by default (default_spec): a round verifies every slot's rows side by side
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
-        return draft_block(o.model);
+        return default_spec(draft_block(o.model), o.batch);
     }
     // QuarkKV parks its sealed blocks into the RAM tier and names the disk tier beside it; another --kv of this model,
     // and every other model's formats, start no tier (what a tier takes is what its reservation actually obtained).
@@ -103,7 +105,7 @@ public:
             basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);
             return 2;
         }
-        if (!o.spec_given) o.spec = block;
+        if (!o.spec_given) o.spec = default_spec(block, o.batch);
         if (o.spec >= 2 && block == 0) {
             basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;

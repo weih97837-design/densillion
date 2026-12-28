@@ -156,7 +156,10 @@ its context from its first drafted round on.
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
-pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
+pass. `--spec 16` is the default with such a pack on a start of one slot, `--spec 6` on a start of two or more
+(`--max-running 2` or more: a round verifies every slot's rows side by side, and a slot's whole block would split the slots
+into groups; a `--spec N` is kept on any start, and the window is the start's, not the round's: a lone request in a
+many-slot start drafts 5) (`--spec 0` decodes plainly); a window checks the drafts against the target,
 so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
 `--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
 single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
