@@ -163,7 +163,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             ds.tok_h[0] = anchors[i];
             for (int t = 1; t < B; ++t) ds.tok_h[t] = dg.mask_id;
             cudaMemcpyAsync(d.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
-            cudaMemcpyAsync(ds.anchor, ds.tok_h, 4, cudaMemcpyHostToDevice, s);
+            // a deferred (combine) pass reads earlier blocks' anchors from ds.anchor; a current pass
+            // reads its own from d.tok + r0[k], the same first token
+            if (combine) cudaMemcpyAsync(ds.anchor, ds.tok_h, 4, cudaMemcpyHostToDevice, s);
             upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
             seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
         }
@@ -193,8 +195,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];
             DraftState& ds = *ss[b.slot]->ds_;
+            const int32_t* anchor = combine ? ds.anchor : d.tok + (a - a0) * (size_t) B;
             if (tree) {   // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
-                draft_tree(ds, d.tok, ds.anchor, B, s);
+                draft_tree(ds, d.tok, anchor, B, s);
                 continue;
             }
             const int row = b.row - base;
@@ -202,7 +205,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
                              d.lp_scratch, s, m_.head().rows);
             bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
-                               ds.anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
+                               anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
         }

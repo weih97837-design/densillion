@@ -189,6 +189,14 @@ struct DraftOps {
         kernels::dyn_conv2_bf16(x, dyn, ld_dyn(), base, abuf, R, g.n_embd, w.g.conv_group, s, segs);
         return abuf;
     }
+    // A post-convolution into the residual with the next norm's pack in one launch (bitwise
+    // dyn_conv2_add then norm_pack): the packed activation for the next product, `xn` its fp32 rows.
+    const void* conv_add_norm(const float* x, const float* dyn, const float* base, float* res, const float* norm_w,
+                              int R, const kernels::WindowSegs* segs) {
+        kernels::dyn_conv2_add_norm_pack(x, dyn, ld_dyn(), base, res, norm_w, w.g.eps, abuf, xn, R, g.n_embd,
+                                         w.g.conv_group, 0, s, segs);
+        return abuf;
+    }
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {

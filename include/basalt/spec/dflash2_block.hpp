@@ -105,6 +105,14 @@ concept FusedGlue = std::is_same_v<X, float> && requires(Ops& o, int l, const fl
     { o.conv_act(Kind::Q, l, p, p, p, l, s) } -> std::convertible_to<const void*>;
 };
 
+/// Whether `Ops` can fuse a post-convolution into the residual with the next norm's pack (bitwise
+/// `dyn_conv2_add` then `norm_pack`): `conv_add_norm` adds `x`'s convolution into `res` and packs the
+/// normed `res` rows (its fp32 rows too, when the model keeps them), returning the packed activation.
+template <class Ops>
+concept ConvAddNorm = requires(Ops& o, const float* p, float* q, const kernels::WindowSegs* s) {
+    { o.conv_add_norm(p, p, p, q, p, 0, s) } -> std::convertible_to<const void*>;
+};
+
 /// The drafter's layers over a pass of S blocks (`segs`, rows r0[k] .. r0[k + 1] - 1 of block k, R rows in all) in
 /// b.x, the input embeddings on entry, the last layer's residual on return. `cells`: the attention scratch's cells.
 template <class Ops, class X>
@@ -121,20 +129,27 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
     const auto conv = [&](const float* x, const float* dyn, const float* base) {
         kernels::dyn_conv2(x, dyn, sh.ld_dyn, base, b.bh, R, H, sh.conv_group, s, &wsegs);
     };
-    // a sublayer's output (b.tmp) through the post-convolution into the residual
-    const auto post_conv = [&](const float* dyn, const float* base) {
-        if constexpr (fused) {
+    // a sublayer's output (b.tmp) through the post-convolution into the residual; when the next norm
+    // can ride in the same launch, returns its packed activation, else null and the caller norms alone
+    const auto post_conv = [&](const float* dyn, const float* base, const float* next_norm) -> const void* {
+        if constexpr (fused && ConvAddNorm<Ops>) {
+            if (next_norm != nullptr) return ops.conv_add_norm(b.tmp, dyn, base, b.x, next_norm, R, &wsegs);
+            kernels::dyn_conv2_add(b.tmp, dyn, sh.ld_dyn, base, b.x, R, H, sh.conv_group, s, &wsegs);
+        } else if constexpr (fused) {
             kernels::dyn_conv2_add(b.tmp, dyn, sh.ld_dyn, base, b.x, R, H, sh.conv_group, s, &wsegs);
         } else {
             conv(b.tmp, dyn, base);
             kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
         }
+        return nullptr;
     };
+    const void* carry = nullptr;   // the FFN post-convolution's packed norm for the next layer's first product
     for (int l = 0; l < n_layers; ++l) {
         const LayerVecs D = ops.layer(l);
         // attention, optionally through the dynamic convolution (DFlash 2)
         if (has_conv) {
-            ops.prod(Kind::ConvA, l, ops.norm(Kind::ConvA, l, b.x, D.attn_norm, R), b.dyn, R);
+            ops.prod(Kind::ConvA, l, carry ? carry : ops.norm(Kind::ConvA, l, b.x, D.attn_norm, R), b.dyn, R);
+            carry = nullptr;
             if constexpr (fused) {
                 ops.qkv(l, nullptr, ops.conv_act(Kind::Q, l, b.xn, b.dyn, D.base_a, R, &wsegs), b.bq, b.bk, b.bv, R);
             } else {
@@ -148,10 +163,6 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
         kernels::GqaWindowSeg gs[kernels::kWindowSegsMax];
         for (int k = 0; k < S; ++k) {
             const Seg& g = segs[k];
-            const size_t q0 = (size_t) r0[k];
-            kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * sh.n_kv * sh.head_dim, b.bv + q0 * sh.n_kv * sh.head_dim,
-                                     D.q_norm, D.k_norm, sh.eps, sh.rope, b.bpos + q0 * 3, g.B, sh.n_head, sh.n_kv,
-                                     b.bqo + q0 * AQ, g.dk[l], g.dv[l], g.pos, s, sh.head_dim, false, g.cap, g.pos_dev);
             gs[k].k_cache = g.dk[l];
             gs[k].v_cache = g.dv[l];
             gs[k].pos0 = g.pos;
@@ -161,6 +172,32 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
             gs[k].cap = g.cap;
             gs[k].min_pos = std::clamp<int64_t>(g.min_pos, 0, g.pos);   // context below min_pos is gone
             gs[k].pos_dev = g.pos_dev;
+        }
+        // every block's q/k preparation in one launch when their ring caps agree: the segs form is
+        // bitwise one call a segment (queries present, so no segment's cap skip applies)
+        bool same_cap = S > 0;
+        for (int k = 1; k < S; ++k) same_cap = same_cap && segs[k].cap == segs[0].cap;
+        if (same_cap) {
+            kernels::PrepSegs ps{};
+            ps.n = S;
+            for (int k = 0; k < S; ++k) {
+                ps.row0[k] = r0[k];
+                ps.kc[k] = segs[k].dk[l];
+                ps.vc[k] = segs[k].dv[l];
+                ps.cell0[k] = segs[k].pos_dev;
+                ps.cell_host[k] = segs[k].pos;
+            }
+            ps.row0[S] = R;
+            kernels::attn_qk_prepare_segs(b.bq, b.bk, b.bv, D.q_norm, D.k_norm, sh.eps, sh.rope, b.bpos, sh.n_head,
+                                          sh.n_kv, b.bqo, ps, s, sh.head_dim, false, segs[0].cap);
+        } else {
+            for (int k = 0; k < S; ++k) {
+                const Seg& g = segs[k];
+                const size_t q0 = (size_t) r0[k];
+                kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * sh.n_kv * sh.head_dim, b.bv + q0 * sh.n_kv * sh.head_dim,
+                                         D.q_norm, D.k_norm, sh.eps, sh.rope, b.bpos + q0 * 3, g.B, sh.n_head, sh.n_kv,
+                                         b.bqo + q0 * AQ, g.dk[l], g.dv[l], g.pos, s, sh.head_dim, false, g.cap, g.pos_dev);
+            }
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         if constexpr (fused) {
@@ -173,8 +210,8 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
         }
         // the FFN, likewise
         if (has_conv) {
-            post_conv(b.dyn + 2 * groups, D.base_a + 2 * H);
-            ops.prod(Kind::ConvF, l, ops.norm(Kind::ConvF, l, b.x, D.ffn_norm, R), b.dyn, R);
+            const void* packed = post_conv(b.dyn + 2 * groups, D.base_a + 2 * H, D.ffn_norm);
+            ops.prod(Kind::ConvF, l, packed ? packed : ops.norm(Kind::ConvF, l, b.x, D.ffn_norm, R), b.dyn, R);
             if constexpr (fused) {
                 ops.swiglu(l, nullptr, ops.conv_act(Kind::Gate, l, b.xn, b.dyn, D.base_f, R, &wsegs), b.h, R);
             } else {
@@ -188,7 +225,10 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
         }
         ops.prod(Kind::Down, l, ops.act(Kind::Down, l, b.h, ops.ff(), R), b.tmp, R);
         if (has_conv) {
-            post_conv(b.dyn + 2 * groups, D.base_f + 2 * H);
+            // the next layer's attention norm rides in this post-convolution; the last layer keeps
+            // its residual alone for the head's norm in the caller
+            carry = post_conv(b.dyn + 2 * groups, D.base_f + 2 * H,
+                              l + 1 < n_layers ? ops.layer(l + 1).attn_norm : nullptr);
         } else {
             kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
         }
