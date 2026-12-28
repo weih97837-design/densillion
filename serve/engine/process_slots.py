@@ -515,10 +515,11 @@ class EngineSlots:
         return meet, turns
 
     def queue_depth(self) -> int:
-        """Requests waiting for the engine or a free slot."""
+        """Requests waiting for the engine, a free slot or KV room: a request the pool sent back (BWAIT) waits in the
+        room line for the next slot end and runs in no slot meanwhile."""
         with self.slot_cv:
             return (self.waiting + getattr(self, "prefix_waiting", 0) + getattr(self, "prompt_waiting", 0)
-                    + len(self.admission))
+                    + len(self.admission) + len(self.admission.room))
 
     def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False,
                   turns=(), prefer: int | None = None) -> int | None:
