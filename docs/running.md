@@ -309,9 +309,10 @@ first: the K/V kept for the next park is dropped, the queued images are written,
 parked first, until there is room. Of those, one at most is written to disk for the step; the others leave only when the disk tier holds
 them already. A step that still finds no room is refused.
 
-At the start the engine prices the disk tier: it measures the cache directory's read speed past the OS file cache and, with the first
-long prompt read, the model's rate, and keeps both for the next start in the folder's `calibration` subfolder. The `CALIB` line says
-what was measured and from which length a parked image is worth the disk; a disk that cannot be measured is a fallback that says so.
+At the start the engine prices the disk tier: it measures the cache directory's read speed past the OS file cache, reads a few
+thousand synthetic tokens through the model's own prefill to price a re-read (and undoes the read), and keeps both for the next
+start in the directory's `calibration` subfolder. The `CALIB` line says what was measured and from which length a parked image is
+worth the disk; a disk or a model rate that cannot be measured is a fallback that says so.
 [calibration](configuration/disk-tier-calibration.md)
 
 ## Sleep: `--idle-sleep`
