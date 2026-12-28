@@ -69,15 +69,15 @@ endforeach()
 # the conversation store's reserved container: the volume's verified reservation, a conversation image written
 # into an allocated range by the store's own format code and read back through it, and the records that survive
 # a close and a reopen (CPU only, both platforms, real file I/O).
-add_executable(conversation_reserve_test
+add_executable(conversation_reserve_container_test
   tests/core/conversation_reserve_test.cpp
   src/core/conversation_store_format.cpp
   src/core/conversation_reserve.cpp)
-target_link_libraries(conversation_reserve_test PRIVATE core_host platform Threads::Threads)
-target_include_directories(conversation_reserve_test PRIVATE src)
-basalt_embed_manifest(conversation_reserve_test)
-basalt_cpu_test(NAME conversation_reserve_test COMMAND conversation_reserve_test)
-set_tests_properties(conversation_reserve_test PROPERTIES TIMEOUT 120)
+target_link_libraries(conversation_reserve_container_test PRIVATE core_host platform Threads::Threads)
+target_include_directories(conversation_reserve_container_test PRIVATE src)
+basalt_embed_manifest(conversation_reserve_container_test)
+basalt_cpu_test(NAME conversation_reserve_container_test COMMAND conversation_reserve_container_test)
+set_tests_properties(conversation_reserve_container_test PROPERTIES TIMEOUT 120)
 
 # A mismatch between cl's /showIncludes output and Ninja's prefix silently drops header dependencies.
 # Check the actual dependency log for a header included directly by the compiler test.

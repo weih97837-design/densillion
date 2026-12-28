@@ -270,6 +270,12 @@ public:
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
+    // QuarkKV's parked conversation is safe to drop piece by piece (its sealed blocks and fp16 tail stand alone), so
+    // the admission empties the tiers before it waits, and waits rather than preempting a running slot; and the RAM
+    // cache's evictions go down the tiers only where a re-read is priced to be worth them (the startup calibration's
+    // figures, else what the serving measures), the rest dropped from RAM and read again if they come back.
+    bool kv_admit_waits_for_room() const override { return m_.kv_type() == KvType::Quark; }
+    bool kv_spill_by_value() const override { return m_.kv_type() == KvType::Quark; }
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
