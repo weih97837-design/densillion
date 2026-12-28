@@ -109,6 +109,19 @@ bool ConversationReserve::open(const std::string& dir, uint64_t want_bytes, std:
     if (!basalt::platform::make_dirs(shared)) return refuse("cannot make " + shared);
     path_ = dir + "/" + kReserveContainerName;
     lock_path_ = dir + "/" + kReserveLockName;
+    // One process at a time decides what the container file is and creates it: a second one recreating the
+    // file under the first's descriptor would leave it writing a file nobody names.
+    basalt::platform::FileLock lock;
+    if (!basalt::platform::lock_file_within(lock_path_, kReserveLockWaitMs, lock,
+                                            [] { basalt::core::progress_beat(); })) {
+        return refuse("cannot lock the reserve (" +
+                      basalt::platform::os_error_text((uint32_t) basalt::platform::lock_errno()) + ", " +
+                      std::to_string(basalt::platform::lock_waited_ms()) + " ms waited)");
+    }
+    struct Release {
+        basalt::platform::FileLock& lock;
+        ~Release() { basalt::platform::unlock_file(lock); }
+    } release{lock};
     const uint64_t existing = file_size_of(path_);
     const uint64_t want_blocks = want_bytes == 0 ? 0 : align_up(want_bytes, kReserveBlock) / kReserveBlock;
     const uint64_t want_toc = toc_blocks_of(records_max_of(want_blocks));
@@ -148,6 +161,7 @@ bool ConversationReserve::open(const std::string& dir, uint64_t want_bytes, std:
         payload_block_ = payload_block_of(toc_blocks_of(records_max_));
         payload_blocks_ = blocks_ - payload_block_;
         records_.clear();
+        dropped_.clear();
         seq_ = 0;
         toc_slot_ = 0;
         state_ = ReserveState::Reserved;
@@ -156,7 +170,7 @@ bool ConversationReserve::open(const std::string& dir, uint64_t want_bytes, std:
         if (!basalt::platform::verify_reserved_bytes(path_, file_bytes_, ranges_, verify_why))
             return refuse("the reservation cannot be verified: " + verify_why);
         std::string commit_why;
-        if (!commit(commit_why)) return refuse(commit_why);   // the empty table and first superblock land here
+        if (!write_table_locked(commit_why)) return refuse(commit_why);   // the empty table and its superblock
         basalt::log::info("basalt serve",
                           "conversation cache: %s holds %.1f MiB of conversations in one reserve", path_.c_str(),
                           (double) held / 1048576.0);
@@ -311,20 +325,21 @@ bool ConversationReserve::commit(std::string& why) {
               std::to_string(basalt::platform::lock_waited_ms()) + " ms waited)";
         return false;
     }
+    struct Release {
+        basalt::platform::FileLock& lock;
+        ~Release() { basalt::platform::unlock_file(lock); }
+    } release{lock};
     // What the other processes committed since this one last looked: their records stand, unless this process
-    // also holds one at the same place, where this process's record wins (it is about to write there).
+    // also holds one at the same place (it is about to write there) or freed that place (it stays free).
     std::vector<Record> merged = records_;
     const int loaded = load_locked(why);
-    if (loaded < 0) {
-        basalt::platform::unlock_file(lock);
-        return false;
-    }
+    if (loaded < 0) return false;
     if (loaded == 1) {
         for (const Record& disk : records_) {
             bool mine = false, freed = false;
             for (const Record& m : merged) mine = mine || m.first_block == disk.first_block;
             for (uint64_t d : dropped_) freed = freed || d == disk.first_block;
-            if (!mine && !freed) merged.push_back(disk);   // a place this process freed stays free
+            if (!mine && !freed) merged.push_back(disk);
         }
         std::sort(merged.begin(), merged.end(), [](const Record& a, const Record& b) {
             return a.first_block != b.first_block ? a.first_block < b.first_block : a.n_blocks < b.n_blocks;
@@ -332,23 +347,29 @@ bool ConversationReserve::commit(std::string& why) {
         for (size_t i = 1; i < merged.size(); ++i)
             if (merged[i - 1].first_block + merged[i - 1].n_blocks > merged[i].first_block) {
                 why = "two records claim the same blocks of " + path_;
-                basalt::platform::unlock_file(lock);
                 return false;
             }
         if (merged.size() > records_max_) {
             why = "the reserve's table is over full";
-            basalt::platform::unlock_file(lock);
             return false;
         }
     }
-    dropped_.clear();   // the table lands what this process holds now, frees and all
-    seq_ = seq_ + 1;                               // load_locked() put the disk's sequence in, when there was one
+    records_ = std::move(merged);
+    if (!write_table_locked(why)) return false;
+    dropped_.clear();   // the table landed what this process holds now, frees and all
+    return true;
+}
+
+// Lands `records_` as the table copy the live superblock does not name, then a superblock naming it with the
+// next sequence number, each flushed before the next goes out.  The shared lock is the caller's.
+bool ConversationReserve::write_table_locked(std::string& why) {
+    seq_ = seq_ + 1;   // load_locked() put the disk's sequence in, when there was one
     const uint64_t slot = super_slot_of(seq_);
-    toc_slot_ = loaded == 1 ? 1 - toc_slot_ : 0;   // always the copy the live superblock does not name
+    toc_slot_ = seq_ == 1 ? 0 : 1 - toc_slot_;   // always the copy the live superblock does not name
     const uint64_t toc_blocks = toc_blocks_of(records_max_);
     std::vector<uint8_t> table(toc_blocks * kReserveBlock, 0);
-    for (size_t i = 0; i < merged.size(); ++i) {
-        const TableRecord t{merged[i].first_block, merged[i].n_blocks, merged[i].tag};
+    for (size_t i = 0; i < records_.size(); ++i) {
+        const TableRecord t{records_[i].first_block, records_[i].n_blocks, records_[i].tag};
         std::memcpy(table.data() + i * sizeof t, &t, sizeof t);
     }
     const uint64_t toc_hash = conversation_store_hash(table.data(), table.size(), kReserveSeedTable);
@@ -356,7 +377,6 @@ bool ConversationReserve::commit(std::string& why) {
     if (!basalt::platform::pwrite_all(fd_, table.data(), table.size(), toc_at) ||
         !basalt::platform::sync_fd(fd_)) {
         why = "cannot write the table of " + path_;
-        basalt::platform::unlock_file(lock);
         return false;
     }
     Super s;
@@ -368,7 +388,7 @@ bool ConversationReserve::commit(std::string& why) {
     s.blocks = blocks_;
     s.toc_blocks = toc_blocks;
     s.payload_block = payload_block_;
-    s.records = merged.size();
+    s.records = records_.size();
     s.seq = seq_;
     s.toc_slot = toc_slot_;
     s.toc_hash = toc_hash;
@@ -378,11 +398,8 @@ bool ConversationReserve::commit(std::string& why) {
     if (!basalt::platform::pwrite_all(fd_, raw, sizeof s, slot * kReserveBlock) ||
         !basalt::platform::sync_fd(fd_)) {
         why = "cannot write the superblock of " + path_;
-        basalt::platform::unlock_file(lock);
         return false;
     }
-    records_ = std::move(merged);
-    basalt::platform::unlock_file(lock);
     return true;
 }
 

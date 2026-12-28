@@ -68,7 +68,8 @@ public:
 
     /// Lands this process's records (allocs and frees since the last one) in the container's table: the other
     /// processes' committed records are read again under the shared lock first, and a location this process
-    /// also holds keeps this process's record of it.  False with `why` when the table could not be written.
+    /// also holds — or has freed — keeps this process's view of it.  False with `why` when the table could not
+    /// be written.
     bool commit(std::string& why);
 
     ReserveState state() const { return state_; }
@@ -91,6 +92,8 @@ private:
     /// file holds no committed one yet (a fresh file, or one a crashed create left), -1 with `why` when what is
     /// there cannot be trusted.
     int load_locked(std::string& why);
+    /// Lands `records_` as the next table copy and superblock; the shared lock is the caller's.
+    bool write_table_locked(std::string& why);
     /// Whether `rec` fits the payload area and no record holds a block of it.
     bool fits_locked(const Record& rec) const;
     /// The table copy `seq` names.
