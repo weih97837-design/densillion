@@ -8,6 +8,7 @@ target_link_libraries(museglimmer_kernels PUBLIC stq_dense_kernels ${_gpu_runtim
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/placement.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
+  src/models/museglimmer/session_quark.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
   src/models/museglimmer/batch_draft.cpp src/models/museglimmer/places.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -73,6 +74,13 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_kv_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_kv_state_test PRIVATE model_museglimmer ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_kv_state COMMAND museglimmer_kv_state_test)
+  # a QuarkKV session end to end on a pack: the sealed blocks crossed, two slots kept apart, a repeat identical, the
+  # host-placement refusal (needs a pack and a device, else skipped)
+  add_executable(museglimmer_quark_session_test tests/models/museglimmer/quark_session_test.cpp)
+  target_include_directories(museglimmer_quark_session_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_quark_session_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_quark_session COMMAND museglimmer_quark_session_test)
+  set_tests_properties(museglimmer_quark_session PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # the prompt path's attention products W4A4 on a pack's weights (needs a pack and a device, else skipped)
   add_executable(museglimmer_attn_w4a4_test tests/models/museglimmer/attn_w4a4_test.cpp)
   target_include_directories(museglimmer_attn_w4a4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

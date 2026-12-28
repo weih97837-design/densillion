@@ -173,8 +173,14 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm) {
     uint64_t n = pool_fixed_bytes(g, drafter, rows);
     for (int l = 0; l < g.n_layers; ++l) {
-        if (kv_host_vmm && !g.swa[(size_t) l]) continue;
-        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
+        const bool window = g.swa[(size_t) l];
+        if (kv == KvType::Quark && !window) {   // the dense region's cap and the sealed blocks, all on the GPU
+            n += 2 * cell_bytes(g, kv, false) * (uint64_t) std::min<int64_t>(context, kQuarkDenseCells);
+            n += (uint64_t) quark_blocks(context) * g.n_kv * kQuarkHeadBytes;
+            continue;
+        }
+        if (kv_host_vmm && !window) continue;
+        n += 2 * cell_bytes(g, kv, window) * (window ? (uint64_t) ring_cells(g) : (uint64_t) context);
     }
     return n;
 }
@@ -279,12 +285,23 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
         full_b = stride(full);
     }
     const uint64_t fixed = main ? pool_fixed_bytes(g, drafter, rows) : 0, ring_b = stride(ring);
+    // A Quark global layer's dense region and sealed blocks grow with the conversation (pool_cells leaves them out).
+    uint64_t quark_dense = 0, quark_block = 0;
+    if (kv == KvType::Quark)
+        for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
+            if (g.swa[(size_t) l]) continue;
+            quark_dense += 2 * cell_bytes(g, kv, false);
+            quark_block += (uint64_t) g.n_kv * kQuarkHeadBytes;
+        }
+    const int64_t stored_cells = quark_blocks(context) * kQuarkBlock;
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
     s.plan.conv = [=](int64_t p) {
         return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
-               core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
+               core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran) +
+               core::kv_pages((uint64_t) std::min<int64_t>(p, kQuarkDenseCells) * quark_dense, gran) +
+               core::kv_pages((uint64_t) std::min<int64_t>(p, stored_cells) * quark_block, gran);
     };
     return s;
 }

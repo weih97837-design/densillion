@@ -297,6 +297,22 @@ private:
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
+    // session_quark.cpp: this session's own QuarkKV state, all of it (blocks, hot ring, sealed cursor, workspace) held
+    // by no other session; a batch window's segments read but never write it
+    struct NativeQuark {
+        int64_t done = kQuarkSink;        // the sealed extent this session has encoded through
+        int64_t dense_from = kQuarkSink;  // the oldest position the FP16 ring still holds (a rewind past it is refused)
+        int32_t* sealed = nullptr;        // device copy of the sealed extent the readers take
+        QuarkStore* device = nullptr;     // the layers' directory the kernels read
+        std::vector<QuarkStore> layers;
+        float *xk = nullptr, *xv = nullptr, *cb = nullptr;   // one pass's gather rows, the codec's tables
+        uint8_t *ck = nullptr, *cv = nullptr;                // one pass's encoded records
+        int8_t* signs = nullptr;
+    } quark_;
+    bool quark_init(std::string& err);
+    bool quark_advance(int64_t pos, int rows, cudaStream_t st, std::string& err);
+    bool prepare_quark(int64_t pos, int rows, cudaStream_t st, std::string& err);
+    model::Result quark_state_refused() const;
     // session_forward.cpp
     void* alloc(size_t bytes, bool& ok);
     void stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const model::BatchView* v = nullptr);

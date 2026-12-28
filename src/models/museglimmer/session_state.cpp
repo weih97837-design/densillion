@@ -89,6 +89,12 @@ size_t Session::cells_bytes(int64_t positions) const {
     return n;
 }
 
+// A Quark session's image (sealed records, then the FP16 sink and tail) is a later integration; refuse a save or a
+// restore rather than mis-save the cells. The generic store keeps serving the other formats untouched.
+model::Result Session::quark_state_refused() const {
+    return {model::Status::Refused, "museglimmer: this integration does not yet save or restore a QuarkKV conversation's cells"};
+}
+
 // A global layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
 int64_t Session::reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const {
     if (!reuses_restored_cells() || positions <= 0 || positions > m_.context() || restored_tokens_ <= 0 ||
@@ -136,6 +142,7 @@ model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv,
 model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
                                   core::ConversationKvReuse* reuse, size_t* reused_bytes) {
     if (reused_bytes) *reused_bytes = 0;
+    if (m_.kv_type() == KvType::Quark) return quark_state_refused();
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -181,6 +188,7 @@ model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (m_.kv_type() == KvType::Quark) return quark_state_refused();
     keep_before(0);
     mirrored_ = 0;
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};

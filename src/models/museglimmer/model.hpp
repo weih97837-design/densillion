@@ -12,6 +12,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/kernels/stq_dense.hpp"
+#include "basalt/kernels/seal_codec.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
@@ -31,6 +32,19 @@ constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;
+/// QuarkKV's dense region: a global layer keeps the sink, the newest cells and two prompt chunks of fp16 cells; the
+/// sealed blocks of the rest live on the GPU (kQuarkHeadBytes per head a block). `quark_seal_end`: the exclusive
+/// position a call's head can seal to (a block once it ends kQuarkLag behind); `quark_blocks`: the blocks a context fills.
+constexpr int kQuarkDenseCells = kQuarkSink + kQuarkLag + 2 * kChunk + kQuarkBlock;
+constexpr int kQuarkFormat = basalt::kernels::seal128::QUARK_K3V2;
+constexpr int kQuarkHeadBytes = basalt::kernels::seal128::head_bytes(kQuarkFormat);
+constexpr int64_t quark_seal_end(int64_t position) {
+    const int64_t end = (position - kQuarkLag) / kQuarkBlock * kQuarkBlock;
+    return end > kQuarkSink ? end : kQuarkSink;
+}
+constexpr int64_t quark_blocks(int64_t positions) {
+    return positions <= kQuarkSink ? 0 : (positions - kQuarkSink + kQuarkBlock - 1) / kQuarkBlock;
+}
 constexpr int kCheckpointGrid = 2048;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
 constexpr int prompt_grid(int64_t interval) {

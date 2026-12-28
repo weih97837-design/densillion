@@ -296,7 +296,7 @@ bool Session::init(std::string& err) {
                 c.k = ring_at[ring_next++];
                 c.v = ring_at[ring_next++];
                 c.cs = c.vcs = ring_cs;
-            } else {
+            } else if (m_.kv_type() != KvType::Quark) {   // a Quark global layer's cells and blocks quark_init hands out
                 const int64_t cb = (int64_t) full[full_next];
                 c.cap = m_.context();
                 c.k = full_at[full_next++];
@@ -308,6 +308,11 @@ bool Session::init(std::string& err) {
     }
     logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());
+    std::string qerr;
+    if (!quark_init(qerr)) {
+        err = qerr;
+        return false;
+    }
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok) {

@@ -32,9 +32,10 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
+// --kv's word as the cache format (the adapter checked it; "quark" reaches only a test entry until its real-device
+// validation, the CLI's list of accepted values does not carry it)
 KvType kv_type_of(const std::string& kv) {
-    return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
+    return kv == "quark" ? KvType::Quark : kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
 
 }  // namespace
@@ -44,6 +45,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     ring.clear();
     ring_cap = ring_cells(g);
     for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
+        if (kv == KvType::Quark && !g.swa[(size_t) l]) continue;   // quark_init reserves its dense cells and blocks
         std::vector<uint64_t>& to = g.swa[(size_t) l] ? ring : full;
         to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
         to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
@@ -362,6 +364,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cudaGetDevice(&device_);
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
+    if (kv_ == KvType::Quark) {
+        if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1)
+            return {model::Status::Refused, "museglimmer: --kv quark runs on one GPU"};
+        if (req.kv_host_vmm)
+            return {model::Status::Refused,
+                    "museglimmer: --kv quark keeps its cells and blocks on the GPU and takes no host KV placement"};
+    }
     kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     if (req.kv_host_vmm && !kv_host_vmm_)
         basalt::log::warn("basalt museglimmer", "--kv-resident %s requested, but host NUMA VMM is unavailable; using VRAM KV cells",
@@ -788,11 +797,12 @@ uint64_t MuseGlimmerModel::position_bytes(int card) const {
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l] && !layer_host_vmm(l) && (card < 0 || card_of(l) == card))
-            n += 2 * cell_bytes(g, kv_, false);
+            n += kv_ == KvType::Quark ? (uint64_t) g.n_kv * kQuarkHeadBytes / kQuarkBlock : 2 * cell_bytes(g, kv_, false);
     return n;
 }
 
 uint64_t MuseGlimmerModel::host_position_bytes(int card) const {
+    if (kv_ == KvType::Quark) return 0;   // a Quark store's blocks live on the GPU
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)

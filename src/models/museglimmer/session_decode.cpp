@@ -10,12 +10,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
-    if (model::Result t; tree_window(r, t)) return t;
     std::string err;
+    if (!prepare_quark(r.pos, std::min<int64_t>(r.n_tokens, m_.verify_rows()), stream_, err))
+        return {model::Status::Error, "museglimmer: " + err};
+    if (model::Result t; tree_window(r, t)) return t;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
     for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
         const int n = std::min(cap, r.n_tokens - t0);
+        if (t0 > 0 && !prepare_quark(r.pos + t0, n, stream_, err)) return {model::Status::Error, "museglimmer: " + err};
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
@@ -34,6 +37,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "museglimmer: copying the logits failed"};
     }
+    if (!prepare_quark(r.pos + r.n_tokens, 0, stream_, err)) return {model::Status::Error, "museglimmer: " + err};
     if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
     return {};
 }
@@ -216,6 +220,13 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             return false;
         }
         return true;
+    }
+    std::string qerr;
+    int64_t head = 0;
+    for (int i = 0; i < v.n; ++i) head = std::max<int64_t>(head, v.reqs[i].pos + v.reqs[i].n_tokens);
+    if (!prepare_quark(head, 0, stream_, qerr)) {
+        err = qerr;
+        return false;
     }
     stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
     if (adapted_) key.push_back(1);
