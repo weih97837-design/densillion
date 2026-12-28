@@ -5,12 +5,21 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cstring>
 
 namespace basalt::models::museglimmer {
+
+namespace {
+// The write side of a products' bf16 buffer: the loader allocates and fills it; Mat holds the read side.
+uint16_t* bf_rows(const Mat& m) {
+    return static_cast<uint16_t*>(static_cast<void*>(const_cast<uint8_t*>(m.w)));
+}
+}  // namespace
 float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) n * 2) {
@@ -90,9 +99,52 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
             return false;
     }
     w->bytes = weight_bytes_ - before;
-    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card as the release stores it",
-                      d.layers, d.block, (double) w->bytes / (double) (1ull << 30));
+    // The prompt path's products (prompt.cpp) read the projections they run as bf16 rows: the five feature-projection
+    // blocks and every draft layer's k and v, one device buffer each, written once the loader's planes are on the card
+    // (expand_drafter_bf16, at the start's end). The NVFP4 planes above stay: the decode window's products read them.
+    for (int j = 0; j < kTaps; ++j) {
+        void* p = device_buf((uint64_t) E * E * 2);
+        if (!p) {
+            err = "out of device memory for the drafter's bf16 products";
+            return false;
+        }
+        w->fc_bf[j] = {static_cast<const uint8_t*>(p), w->fc[j].scale, E, E};
+    }
+    for (DraftLayer& L : w->layers) {
+        void* kb = device_buf((uint64_t) kd * E * 2), *vb = device_buf((uint64_t) kd * E * 2);
+        if (!kb || !vb) {
+            err = "out of device memory for the drafter's bf16 products";
+            return false;
+        }
+        L.k_bf = {static_cast<const uint8_t*>(kb), L.k.scale, kd, E};
+        L.v_bf = {static_cast<const uint8_t*>(vb), L.v.scale, kd, E};
+    }
+    w->bf_bytes = (uint64_t) kTaps * ((uint64_t) E * E * 2) + (uint64_t) w->layers.size() * 2 * ((uint64_t) kd * E * 2);
+    weight_bytes_ += w->bf_bytes;
+    basalt::log::info("basalt museglimmer",
+                      "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card as the release stores it, its products' bf16 rows %.2f MiB",
+                      d.layers, d.block, (double) w->bytes / (double) (1ull << 30), (double) w->bf_bytes / (double) (1ull << 20));
     draft_ = std::move(w);
+    return true;
+}
+
+// The planes are on the card: write the products' bf16 rows once (nvfp4p::to_bf16, the exact expansion a product used
+// to write per call), and complete the launches before the first session reads them.
+bool MuseGlimmerModel::expand_drafter_bf16(std::string& err) {
+    if (!draft_) return true;
+    const core::OnDevice on(device_);
+    const DraftWeights& w = *draft_;
+    for (int j = 0; j < kTaps; ++j)
+        basalt::kernels::nvfp4p::to_bf16(w.fc[j].w, w.fc_bf[j].rows, w.fc_bf[j].K, bf_rows(w.fc_bf[j]), nullptr);
+    for (const DraftLayer& L : w.layers) {
+        basalt::kernels::nvfp4p::to_bf16(L.k.w, L.k_bf.rows, L.k_bf.K, bf_rows(L.k_bf), nullptr);
+        basalt::kernels::nvfp4p::to_bf16(L.v.w, L.v_bf.rows, L.v_bf.K, bf_rows(L.v_bf), nullptr);
+    }
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "cannot expand the drafter's bf16 products";
+        return false;
+    }
     return true;
 }
 

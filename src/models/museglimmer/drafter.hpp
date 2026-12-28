@@ -34,6 +34,7 @@ namespace basalt::models::museglimmer {
 
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
+    Mat k_bf, v_bf;                                      ///< k and v as bf16 rows: the prompt path's products read these
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
@@ -42,11 +43,13 @@ struct DraftLayer {
 struct DraftWeights {
     DraftGeometry g;
     Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
+    Mat fc_bf[kTaps];                                     ///< fc as bf16 rows: the prompt path's products read these
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
     std::vector<DraftLayer> layers;
     uint64_t bytes = 0;
+    uint64_t bf_bytes = 0;                                ///< the products' bf16 rows beside the stored planes
 };
 
 /// Keep a full target window past the visible context so rejected lookup rows cannot overwrite live keys.
