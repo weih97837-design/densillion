@@ -8,7 +8,6 @@
 #include "basalt/log.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/dense_ops.hpp"
-#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -104,7 +103,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+        wb_ = c.take<uint16_t>(E * E);   // [split] a deferred tap's rows, then the slab staging's spare
         blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
         zero_ = c.take<float>(1);
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
@@ -327,10 +326,10 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
-// accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
+// accumulation) from their values written out as bf16 once at the load's end (drafter_load.cpp, exact), the matrix's
+// tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
-    const uint16_t* wb = wb_;
+    const uint16_t* wb = reinterpret_cast<const uint16_t*>(w.w);
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);

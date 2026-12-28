@@ -112,8 +112,8 @@ private:
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
                 size_t min_stage_bytes = 0);
-    /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
-    /// cores.
+    /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (its values as bf16 rows, written out once at the load's
+    /// end, drafter_load.cpp), on the BF16 tensor cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
@@ -145,7 +145,7 @@ private:
     int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
     int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
-    uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
+    uint16_t* wb_ = nullptr;                                    // [split] a deferred tap's rows, then the slab staging's spare
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms

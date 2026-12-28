@@ -319,6 +319,8 @@ private:
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+    /// The products' bf16 rows (drafter_load.cpp): written once the loader's planes are on the card, before any session runs.
+    bool expand_drafter_bf16(std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
@@ -452,8 +454,11 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
 /// Allow wider verification only if both cards have room at the original cut. For explicit shares,
 /// keep that cut in the caller's local copy of the placement request.
 int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, model::GpuCards& cards);
-/// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
+/// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored, and the prompt
+/// path's products' bf16 rows beside them (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
+/// The products' bf16 rows alone: the five feature-projection blocks and every draft layer's k and v, one buffer each.
+uint64_t drafter_bf16_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4
 /// products (an 8-bit pack's, `mx8`, take none) and the drafter's.
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8 = false);

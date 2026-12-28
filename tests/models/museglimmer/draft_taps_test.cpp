@@ -11,6 +11,7 @@
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/pack.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/model_format.hpp"
 #include "basalt/platform/clock.hpp"
 
@@ -242,6 +243,27 @@ int main(int argc, char** argv) {
     }
     // the formal build's constant is the release's, and nothing else is compiled in as a tap set
     check(std::vector<int>(mg::kTapLayers, mg::kTapLayers + mg::kTaps) == kRelease, "kTapLayers is the release's 1, 13, 25, 37, 49");
+
+    // the prompt path's products' bf16 rows, counted where every fit sees them (drafter_card_bytes): the five
+    // feature-projection blocks and every draft layer's k and v as bf16 rows, one cudaMalloc each
+    {
+        const std::string path = write_model(tmp.path / "products_bf.basalt",
+                                             {{"meta", build_meta(52, {}, 6656, 256, drafter(kRelease))},
+                                              {"gguf", std::string(256, '\0')}});
+        mg::Pack p;
+        std::string err;
+        const bool ok = mg::open_pack(path, p, err);
+        check(ok, "the release-shaped pack opens for the products' bf16 count");
+        if (ok) {
+            const int64_t E = p.geo.n_embd, kd = (int64_t) p.geo.draft.n_kv * p.geo.draft.hd;
+            uint64_t want = 0;
+            for (int j = 0; j < mg::kTaps; ++j) want += basalt::core::cuda_malloc_bytes((uint64_t) E * E * 2);
+            want += (uint64_t) p.geo.draft.layers * 2 * basalt::core::cuda_malloc_bytes((uint64_t) kd * E * 2);
+            check(mg::drafter_card_bytes(p) == want,
+                  "drafter_card_bytes counts the products' bf16 rows (none of the drafter's planes are stored here)");
+            check(mg::drafter_bf16_bytes(p) == want, "drafter_bf16_bytes is the products' bf16 rows alone");
+        }
+    }
 
     // a real pack, when one is given (argument or BASALT_MUSEGLIMMER_PACK): opened or refused as above, its taps reported
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");

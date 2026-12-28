@@ -720,6 +720,10 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         if (cudaStreamCreateWithPriority(&clear_streams_[(size_t) c], cudaStreamNonBlocking, hi) != cudaSuccess)
             return {model::Status::Error, "museglimmer: cannot create a stream"};
     }
+    {   // the loader's planes are on the cards: the prompt path's products get their bf16 rows, complete before a session runs
+        std::string err;
+        if (!expand_drafter_bf16(err)) return {model::Status::Error, "museglimmer: " + err};
+    }
     // what one conversation of the whole context maps on card c, its window graphs counted
     const auto one_conv = [&](int c) { return floor_shapes_[(size_t) c].plan.conv(ctx_) + kSessionGraphs; };
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
@@ -947,10 +951,20 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 }
 
 uint64_t drafter_card_bytes(const Pack& pack) {
-    uint64_t n = 0;
+    uint64_t n = drafter_bf16_bytes(pack);
     for (const auto& [name, t] : pack.tensors)
         if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     return n;
+}
+
+// The prompt path's products' bf16 rows (drafter_load.cpp): the five feature-projection blocks and every draft layer's
+// k and v, one device buffer each.
+uint64_t drafter_bf16_bytes(const Pack& pack) {
+    const Geometry& g = pack.geo;
+    if (g.draft.layers <= 0) return 0;
+    const int64_t E = g.n_embd, kd = (int64_t) g.draft.n_kv * g.draft.hd;
+    uint64_t n = (uint64_t) kTaps * core::cuda_malloc_bytes((uint64_t) E * E * 2);
+    return n + (uint64_t) g.draft.layers * 2 * core::cuda_malloc_bytes((uint64_t) kd * E * 2);
 }
 
 }  // namespace basalt::models::museglimmer

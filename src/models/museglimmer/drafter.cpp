@@ -93,7 +93,7 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
 void PromptPath::project_tap(int j, int rows, float* sum, cudaStream_t st) {
     const int E = m_->geo().n_embd;
     // the chunk's MLP output is spent once its layer has ended
-    product(m_->drafter().fc[j], j == 0 ? sum : mlp_, E, dact_, rows, st);
+    product(m_->drafter().fc_bf[j], j == 0 ? sum : mlp_, E, dact_, rows, st);
     if (j > 0) bk::add_scaled(sum, mlp_, nullptr, (int64_t) rows * E, st);
 }
 
@@ -111,8 +111,8 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
             return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
         }
         void kv(int l, const void* a, float* k, float* v, int n) {
-            p.product(w.layers[(size_t) l].k, k, kd, a, n, s);
-            p.product(w.layers[(size_t) l].v, v, kd, a, n, s);
+            p.product(w.layers[(size_t) l].k_bf, k, kd, a, n, s);
+            p.product(w.layers[(size_t) l].v_bf, v, kd, a, n, s);
         }
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
