@@ -10,7 +10,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
 basalt_check_build_tools()
 # Set the default after reading the toolchain and before enabling the languages.
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
-project(basalt VERSION 1.1.0 LANGUAGES C CXX CUDA)
+project(basalt VERSION 1.2.0 LANGUAGES C CXX CUDA)
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
@@ -19,7 +19,7 @@ basalt_check_host_compiler()
 include(cmake/target_arch.cmake)
 # The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
-set(BASALT_PACKAGE_VERSION "${PROJECT_VERSION}" CACHE STRING "Version printed by the packaged binaries")
+set(BASALT_PACKAGE_VERSION "1.2.0-pre1" CACHE STRING "Version printed by the packaged binaries")
 string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" _basalt_package_base "${BASALT_PACKAGE_VERSION}")
 if(NOT _basalt_package_base STREQUAL PROJECT_VERSION OR
    NOT BASALT_PACKAGE_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$")
