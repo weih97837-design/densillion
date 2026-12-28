@@ -5,7 +5,9 @@
 // room (kv_admit_waits_for_room): the RAM cache takes a park before the VRAM goes, a second park makes the room the
 // first could not, a park the RAM refuses stays and the admission BWAITs, nothing idle preempts nothing, a full RAM
 // cache spills its oldest park to the disk tier (FIFO), a full disk tier evicts its least recently used, a park below
-// the spill value is dropped without disk budget, a loan is never spilled, and a refused disk write leaves all consistent.
+// the spill value or with no price for its re-read is dropped without disk budget (each with its own reason), a loan is
+// never spilled, a refused disk write leaves all consistent, and a disk tier without a path creates nothing. Last the
+// two tiers take what the start reserved as their budgets (reserve_tiers): a tier is enabled only with room obtained.
 #include "session_runtime.hpp"
 
 #include "basalt/platform/clock.hpp"
@@ -240,11 +242,14 @@ struct Harness {
     std::unique_ptr<SessionRuntime> rt;
     std::shared_ptr<Shared> sh = std::make_shared<Shared>();
     std::vector<PreemptSession*> sessions;
+    std::vector<basalt::core::ConversationDrop> drop_causes;   // the RAM cache's drops, with their reasons
 
     // A disk tier at `disk_dir` within `disk_budget` bytes (0: none), wired as SessionRuntime's start wires it: the RAM
-    // cache spills to it and asks the runtime what an eviction is worth.
+    // cache spills to it and asks the runtime what an eviction is worth. The two reservers stand in for the start's
+    // reservation of the tiers (Runtime::set_ram_reserver, set_disk_reserver); each tier takes its bytes as its budget.
     explicit Harness(int slots, size_t ram_budget = 64ull << 20, int64_t min_tokens = 1, size_t ram_slots = 8,
-                     const std::string& disk_dir = {}, uint64_t disk_budget = 0) {
+                     const std::string& disk_dir = {}, uint64_t disk_budget = 0, Runtime::RamReserver ram_reserver = nullptr,
+                     Runtime::DiskReserver disk_reserver = nullptr) {
         opts.batch = slots;
         opts.max_context = 524288;
         opts.prompt_cache = 6;
@@ -268,15 +273,22 @@ struct Harness {
             started.sessions.push_back(std::move(s));
         }
         rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
+        if (ram_reserver) rt->set_ram_reserver(std::move(ram_reserver));
+        if (disk_reserver) rt->set_disk_reserver(std::move(disk_reserver));
+        const Runtime::TiersReserved tiers = rt->reserve_tiers({ram_budget, disk_budget, disk_dir});   // as the start
         rt->bs.resize((size_t) slots);
         rt->slot_sampling.resize((size_t) slots);
-        rt->conversations.emplace(ram_budget, ram_slots);
+        rt->conversations.emplace((size_t) tiers.ram.bytes, ram_slots);
         sh->cache = &*rt->conversations;
-        if (!disk_dir.empty()) {
+        rt->conversations->on_drop([this](const basalt::core::SavedConversation&, basalt::core::ConversationDrop cause) {
+            drop_causes.push_back(cause);   // why the RAM cache destroyed a parked conversation, in order
+        });
+        if (tiers.disk.on()) {
             std::string de;
-            CHECK(rt->disk.open(disk_dir, kIdentity, disk_budget, de));
-            rt->conversations->set_spill(true);
-            rt->conversations->set_spill_worth([this](const basalt::core::SavedConversation& image) { return rt->spill_worth(image); });
+            if (rt->disk.open(disk_dir, kIdentity, tiers.disk.bytes, de)) {   // as the start wires it: a folder that cannot be used leaves the tier off
+                rt->conversations->set_spill(true);
+                rt->conversations->set_spill_worth([this](const basalt::core::SavedConversation& image) { return rt->spill_worth(image); });
+            }
         }
         rt->check_pool = 64;
         rt->check_bytes = sizeof(PreemptSession::Head);
@@ -656,6 +668,7 @@ void test_admit_waits_spills_oldest_to_disk() {
     const std::string dir = make_temp_dir("fifo");
     {
         Harness h(5, 2 * one + one / 8, 1, 8, dir, 1ull << 30);   // RAM: two images; disk: a GiB
+        CHECK(h.rt->disk.enabled());
         h.sh->waits = true;
         h.make_idle(1, 90.0, 1000 * 1024);
         h.park_via_admission(4, 1);                                 // A in RAM
@@ -685,6 +698,7 @@ void test_admit_waits_disk_evicts_least_recently_used() {
     const uint64_t per = disk_counted_per_image(dir);
     {
         Harness h(6, one + one / 8, 1, 8, dir + "/store", 2 * per + per / 8);   // RAM: one image; disk: two
+        CHECK(h.rt->disk.enabled());
         h.sh->waits = true;
         h.make_idle(1, 90.0, 1000 * 1024);
         h.park_via_admission(5, 1);                                 // X in RAM
@@ -715,20 +729,23 @@ void test_admit_waits_disk_evicts_least_recently_used() {
 void test_admit_waits_spill_by_value() {
     const size_t one = one_image_bytes();
     const double tokens = 64.0;
-    struct Case { const char* what; Runtime::SpillCost cost; bool measured_rate; bool policy; bool written; };
+    enum class Ends { Written, DroppedValue, DroppedUnpriced };
+    struct Case { const char* what; Runtime::SpillCost cost; bool measured_rate; bool policy; Ends ends; };
     // the read back: one / (one x 1024) = 2^-10 s; the re-read: 64 / (64 x k) = 1/k s
     const Case cases[] = {
-        {"a re-read dearer than the read back is written", {(double) one * 1024.0, tokens * 512.0, 0.0}, false, true, true},
-        {"a re-read as dear as the read back is dropped", {(double) one * 1024.0, tokens * 1024.0, 0.0}, false, true, false},
-        {"a re-read cheaper than the read back is dropped", {(double) one * 1024.0, tokens * 4096.0, 0.0}, false, true, false},
-        {"no rate to price a re-read: written", {0.0, 0.0, 0.0}, false, true, true},
-        {"the measured read rate against the fallback disk rate: written", {0.0, 0.0, 0.0}, true, true, true},
-        {"without the policy: written whatever its value", {(double) one * 1024.0, tokens * 4096.0, 0.0}, false, false, true},
+        {"a re-read dearer than the read back is written", {(double) one * 1024.0, tokens * 512.0, 0.0}, false, true, Ends::Written},
+        {"a re-read as dear as the read back is dropped", {(double) one * 1024.0, tokens * 1024.0, 0.0}, false, true, Ends::DroppedValue},
+        {"a re-read cheaper than the read back is dropped", {(double) one * 1024.0, tokens * 4096.0, 0.0}, false, true, Ends::DroppedValue},
+        {"no rate to price a re-read: not written, and said apart", {0.0, 0.0, 0.0}, false, true, Ends::DroppedUnpriced},
+        {"the measured read rate against the fallback disk rate: written", {0.0, 0.0, 0.0}, true, true, Ends::Written},
+        {"without the policy: written whatever its value", {(double) one * 1024.0, tokens * 4096.0, 0.0}, false, false, Ends::Written},
     };
     for (const Case& c : cases) {
         const std::string dir = make_temp_dir("value");
         {
             Harness h(4, one + one / 8, 1, 8, dir, 1ull << 30);   // RAM: one image
+        CHECK(h.rt->disk.enabled());
+            CHECK(h.rt->disk.enabled());
             h.sh->waits = true;
             h.sh->spill_by_value = c.policy;
             h.rt->set_spill_cost(c.cost);
@@ -740,17 +757,54 @@ void test_admit_waits_spill_by_value() {
             h.rt->disk.flush();
             const auto st = h.rt->disk.stats();
             const int before = g_fail;
-            if (c.written) {
-                CHECK(st.written == 1 && h.rt->conversations->dropped() == 0);
+            if (c.ends == Ends::Written) {
+                CHECK(st.written == 1 && h.rt->conversations->dropped() == 0 && h.drop_causes.empty());
             } else {
                 CHECK(st.written == 0 && st.counted == 0 && st.bytes == 0);   // no disk budget spent
                 CHECK(h.rt->conversations->dropped() == 1);
+                using Drop = basalt::core::ConversationDrop;
+                CHECK((h.drop_causes == std::vector<Drop>{c.ends == Ends::DroppedUnpriced ? Drop::Unpriced : Drop::Value}));   // the reason, observable
             }
             CHECK(h.rt->conversations->size() == 1 && (h.sh->parked_slots == std::vector<int>{1, 2}));
             if (g_fail != before) std::printf("  case: %s\n", c.what);
         }
         std::filesystem::remove_all(dir);
     }
+}
+
+void test_admit_waits_disk_without_a_path_creates_nothing() {
+    const size_t one = one_image_bytes();
+    const std::string dir = make_temp_dir("nopath");
+    const std::string blocked = dir + "/file";   // a folder cannot be made under a file
+    { std::FILE* f = std::fopen(blocked.c_str(), "wb"); CHECK(f != nullptr); if (f) std::fclose(f); }
+    {
+        basalt::core::ConversationStore store;
+        std::string err;
+        CHECK(!store.open(blocked + "/conversations", kIdentity, 1ull << 30, err) && !store.enabled());
+        CHECK(std::filesystem::exists(blocked) && !std::filesystem::exists(blocked + "/conversations"));   // nothing was created
+    }
+    {
+        Harness h(4, one + one / 8, 1, 8, blocked + "/conversations", 1ull << 30);   // the disk tier has no path: it stays off
+        CHECK(!h.rt->disk.enabled());
+        h.sh->waits = true;
+        h.make_idle(1, 90.0, 1000 * 1024);
+        h.park_via_admission(3, 1);                                 // A parks into RAM as before
+        h.make_idle(2, 88.0, 1000 * 1024);
+        h.park_via_admission(3, 2);                                 // C parks; RAM full, A leaves the RAM cache with no tier below
+        CHECK((h.sh->parked_slots == std::vector<int>{1, 2}) && h.rt->conversations->size() == 1);
+        CHECK(h.rt->conversations->dropped() == 1 && (h.drop_causes == std::vector<basalt::core::ConversationDrop>{basalt::core::ConversationDrop::Budget}));
+        CHECK(std::filesystem::exists(blocked) && !std::filesystem::exists(blocked + "/conversations"));   // still nothing on disk
+    }
+    {
+        Harness h(3, 16, 1, 1, blocked + "/conversations", 1ull << 30);   // no disk path, and the RAM tier holds no image
+        h.sh->waits = true;
+        h.rt->bs[0].active = true;
+        h.make_idle(1, 99.0, 2000 * 1024);
+        h.sh->refuse_until_parks = 1;
+        CHECK(h.rt->pool_admit(2, 4096, 4096).status == basalt::model::Status::Refused);   // the admission waits...
+        CHECK(h.rt->bs[1].cached && h.sh->parked_slots.empty() && h.drop_causes.empty());   // ...and the only copy, in VRAM, stays
+    }
+    std::filesystem::remove_all(dir);
 }
 
 void test_admit_waits_loan_is_not_spilled() {
@@ -784,6 +838,7 @@ void test_admit_waits_disk_write_refused() {
     const std::string dir = make_temp_dir("refused");
     {
         Harness h(4, 16, 1, 1, dir + "/small", 16);   // the RAM tier holds no image, and the disk tier's budget none
+        CHECK(h.rt->disk.enabled());
         h.sh->waits = true;
         h.make_idle(1, 99.0, 2000 * 1024);
         h.sh->refuse_until_parks = 1;
@@ -794,6 +849,7 @@ void test_admit_waits_disk_write_refused() {
     }
     {
         Harness h(4, one + one / 8, 1, 8, dir + "/full", 16);   // RAM: one image; the disk tier refuses an eviction
+        CHECK(h.rt->disk.enabled());
         h.sh->waits = true;
         h.make_idle(1, 90.0, 1000 * 1024);
         h.park_via_admission(3, 1);                                 // A in RAM
@@ -805,6 +861,64 @@ void test_admit_waits_disk_write_refused() {
         CHECK(h.disk_tokens(1) == 0);
     }
     std::filesystem::remove_all(dir);
+}
+
+// ---- the two tiers take what the start reserved (reserve_tiers): a tier is enabled only with room obtained --------------
+
+void test_tiers_take_what_the_start_reserved() {
+    using State = Runtime::TierReservation::State;
+    const size_t one = one_image_bytes();
+    {   // no reserver: each budget is taken as reserved, as before, and is the tier's budget
+        Harness h(3);
+        const auto& t = h.rt->tiers_reserved();
+        CHECK(t.ram.state == State::Reserved && t.ram.bytes == (64ull << 20) && t.disk.state == State::Off);
+        CHECK(h.rt->tiers_words() == "ram_cache=reserved disk_cache=off");
+    }
+    {   // reservers that obtained less than asked: the tiers' budgets are what they obtained, nothing more (no second take)
+        const std::string dir = make_temp_dir("reserved");
+        Runtime::RamReserver less_ram = [](uint64_t) { return Runtime::TierReservation{State::Reserved, 2 * one_image_bytes(), ""}; };
+        Runtime::DiskReserver less_disk = [](uint64_t, const std::string&) { return Runtime::TierReservation{State::Reserved, 1ull << 20, ""}; };
+        Harness h(4, 64ull << 20, 1, 8, dir, 1ull << 30, less_ram, less_disk);
+        CHECK(h.rt->conversations->can_fit(2 * one) && !h.rt->conversations->can_fit(2 * one + 1));
+        CHECK(h.rt->disk.enabled() && h.rt->disk.budget() == (1ull << 20));
+        std::filesystem::remove_all(dir);
+    }
+    {   // the RAM reservation failed: nothing parks into RAM, the admission waits, the only copy stays in VRAM
+        Runtime::RamReserver no_ram = [](uint64_t) { return Runtime::TierReservation{State::Failed, 0, "the host would not lock it"}; };
+        Harness h(3, 64ull << 20, 1, 8, "", 0, no_ram);
+        CHECK(h.rt->tiers_reserved().ram.state == State::Failed && h.rt->tiers_words() == "ram_cache=failed disk_cache=off");
+        h.sh->waits = true;
+        h.rt->bs[0].active = true;
+        h.make_idle(1, 99.0, 2000 * 1024);
+        h.sh->refuse_until_parks = 1;
+        CHECK(h.rt->pool_admit(2, 4096, 4096).status == basalt::model::Status::Refused);
+        CHECK(h.rt->bs[1].cached && h.sh->parked_slots.empty() && h.rt->conversations->size() == 0 && h.drop_causes.empty());
+    }
+    {   // the disk reservation failed: the tier is off, nothing is created, and RAM evictions follow the RAM policy alone
+        const std::string dir = make_temp_dir("nodisk");
+        Runtime::DiskReserver no_disk = [](uint64_t, const std::string&) { return Runtime::TierReservation{State::Failed, 0, "the volume has no such room"}; };
+        Harness h(4, one + one / 8, 1, 8, dir + "/store", 1ull << 30, nullptr, no_disk);
+        CHECK(!h.rt->disk.enabled() && h.rt->tiers_words() == "ram_cache=reserved disk_cache=failed");
+        h.sh->waits = true;
+        h.make_idle(1, 90.0, 1000 * 1024);
+        h.park_via_admission(3, 1);
+        h.make_idle(2, 88.0, 1000 * 1024);
+        h.park_via_admission(3, 2);                                 // RAM full: A leaves under the RAM policy, no tier below
+        CHECK(h.rt->conversations->size() == 1 && h.rt->conversations->dropped() == 1);
+        CHECK(!std::filesystem::exists(dir + "/store"));            // nothing was created
+        std::filesystem::remove_all(dir);
+    }
+    {   // a tier asked 0 is off whatever a reserver says; one asked and left unreserved, or reserved with no room, failed
+        Runtime::RamReserver odd_ram = [](uint64_t) { return Runtime::TierReservation{State::Reserved, 1ull << 20, ""}; };
+        Runtime::DiskReserver odd_disk = [](uint64_t, const std::string&) { return Runtime::TierReservation{}; };
+        Harness h(3, 0, 1, 8, "", 1ull << 30, odd_ram, odd_disk);
+        CHECK(h.rt->tiers_reserved().ram.state == State::Off);
+        CHECK(h.rt->tiers_reserved().disk.state == State::Failed && !h.rt->tiers_reserved().disk.why.empty());
+        CHECK(h.rt->tiers_words() == "ram_cache=off disk_cache=failed");
+        Runtime::DiskReserver no_room = [](uint64_t, const std::string&) { return Runtime::TierReservation{State::Reserved, 0, ""}; };
+        Harness g(3, 0, 1, 8, "", 1ull << 30, nullptr, no_room);
+        CHECK(g.rt->tiers_reserved().disk.state == State::Failed && g.rt->tiers_reserved().disk.word() == std::string("failed"));
+    }
 }
 
 }  // namespace
@@ -829,6 +943,8 @@ int main() {
     test_admit_waits_spill_by_value();
     test_admit_waits_loan_is_not_spilled();
     test_admit_waits_disk_write_refused();
+    test_admit_waits_disk_without_a_path_creates_nothing();
+    test_tiers_take_what_the_start_reserved();
     if (g_fail) return 1;
     std::printf("preempt_idle_evict_test: ok\n");
     return 0;

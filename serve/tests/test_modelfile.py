@@ -110,6 +110,8 @@ class Derivation(Tmp):
         self.assertEqual(args("--conversation-cache-dir", "/x"), ["--model", path, "--conversation-cache-dir", "/x"])
         self.assertEqual(args("--conversation-cache-disk-mib", "32768"),
                          ["--model", path, "--conversation-cache-disk-mib", "32768", "--conversation-cache-dir", conv])
+        self.assertEqual(args("--conversation-cache-disk-mib", "131072"),   # the cap is passed as given, the folder resolved beside the model
+                         ["--model", path, "--conversation-cache-disk-mib", "131072", "--conversation-cache-dir", conv])
         self.assertEqual(args("--conversation-cache-disk-mib", "5", "--conversation-cache-dir", "/x"),
                          ["--model", path, "--conversation-cache-disk-mib", "5", "--conversation-cache-dir", "/x"])
 

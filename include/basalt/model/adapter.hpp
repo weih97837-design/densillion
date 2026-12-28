@@ -604,8 +604,9 @@ public:
     virtual bool kv_admit_waits_for_room() const { return false; }
     /// A conversation the RAM cache evicts (the oldest parked first) is written to the disk tier only when reading its
     /// image back would be quicker than reading its tokens again: the image's bytes at the disk tier's rate against
-    /// its tokens at the measured prompt read rate. One that would not is dropped from RAM and read again if it comes
-    /// back. False: every eviction is written, as the disk tier's budget and room allow.
+    /// its tokens at the prompt read rate (the startup calibration's, else the rate the serving measures). One that
+    /// would not, and one whose re-read nothing prices, is dropped from RAM and read again if it comes back.
+    /// False: every eviction is written, as the disk tier's budget and room allow.
     virtual bool kv_spill_by_value() const { return false; }
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
     /// the slots a prompt chunk needs; -1 without an elastic KV.

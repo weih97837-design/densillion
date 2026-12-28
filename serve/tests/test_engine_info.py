@@ -60,6 +60,12 @@ class EngineInfo(unittest.TestCase):
         self.assertEqual(info_facts(line)["lookup"], 3)
         self.assertEqual(info_facts(line)["spec"], 8)
 
+    def test_the_tiers_of_the_conversation_cache_are_facts_of_the_banner(self):
+        # what the start reserved: a tier is shown enabled (reserved) only once it holds its room
+        line = "INFO logit_bias=151936 context=32768 spec=8 mtp_max=6 lookup=3 batch_slots=12 ram_cache=reserved disk_cache=failed engine=0.11.0\n"
+        facts = info_facts(line)
+        self.assertEqual((facts["ram_cache"], facts["disk_cache"]), ("reserved", "failed"))
+
     def test_a_later_info_line_updates_the_fact_and_stays_out_of_the_reply(self):
         with tempfile.TemporaryDirectory() as d:
             script, log = Path(d) / "fake_engine.py", Path(d) / "engine.log"

@@ -128,7 +128,8 @@ the idle conversations leave down the tiers, a conversation no tier keeps stays,
 while none can go the admission waits (BWAIT) and preempts no running slot. With `kv_spill_by_value` the RAM cache's
 evictions are written to the disk tier only when reading the image back would be quicker than reading its tokens again
 (the measured prompt read rate against `SpillCost`'s disk rate, 1.5 GB/s until the start's calibration sets it); the others
-are dropped from RAM and read again if they come back. When every running slot waits, the newest ends with finish `room` and keeps its
+are dropped from RAM and read again if they come back, as is one whose re-read nothing prices (no measured read rate, no
+calibration): the disk tier is not asked for it. When every running slot waits, the newest ends with finish `room` and keeps its
 conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
 `kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's

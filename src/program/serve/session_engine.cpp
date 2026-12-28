@@ -38,8 +38,13 @@ int SessionRuntime::init_before_input() {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);
     }
-    conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
+    // the two tiers take what the start reserved as their budgets; one whose reservation failed is built with nothing
+    const TiersReserved tiers = reserve_tiers({(uint64_t) o.conversation_cache_mib << 20,
+                                               (uint64_t) o.conversation_cache_disk_mib << 20, o.conversation_cache_dir});
+    conversations.emplace((size_t) tiers.ram.bytes, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
+    if (tiers.ram.state == TierReservation::State::Failed)
+        basalt::log::warn("basalt serve", "conversation cache in RAM off: %s", tiers.ram.why.c_str());
     conversations->on_drop([](const basalt::core::SavedConversation& gone, basalt::core::ConversationDrop cause) {
         basalt::log::info("basalt serve", "conversation cache: dropped a parked conversation of %zu tokens (%.0f MiB): %s",
                           gone.live.ids.size(), (double) gone.bytes() / 1048576.0, basalt::core::conversation_drop_text(cause));
@@ -49,7 +54,9 @@ int SessionRuntime::init_before_input() {
     // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
     // and every restore is paid for in major faults.
     if (o.conversation_cache_page_lock) conversations->enable_default_lock();
-    if (o.conversation_cache_disk_mib > 0) {
+    if (tiers.disk.state == TierReservation::State::Failed) {
+        basalt::log::warn("basalt serve", "conversation cache on disk off: %s", tiers.disk.why.c_str());
+    } else if (tiers.disk.on()) {
         const auto t0 = Clock::now();
         std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
         if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
@@ -66,7 +73,7 @@ int SessionRuntime::init_before_input() {
                 const uint64_t identity = basalt::core::conversation_store_hash_file(
                     o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
                 std::string de;
-                if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
+                if (!disk.open(o.conversation_cache_dir, identity, tiers.disk.bytes, de)) {
                     basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
                 } else {
                     conversations->set_spill(true);
@@ -76,7 +83,7 @@ int SessionRuntime::init_before_input() {
                                       "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
                                       "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
                                       (double) st.bytes / 1073741824.0,
-                                      (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
+                                      (long long) (tiers.disk.bytes >> 20), (long long) o.conversation_cache_disk_queue_mib,
                                       park_mode_text(),
                                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                 }
@@ -166,9 +173,9 @@ void SessionRuntime::print_info() {
                                           : std::string();
     const std::string resident = o.resident_budget_given
         ? " resident_budget_requested_bytes=" + std::to_string(o.resident_budget) : std::string();
-    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
+    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s %s engine=" BASALT_VERSION "\n",
                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
-                slots.c_str(), resident.c_str());
+                slots.c_str(), resident.c_str(), tiers_words().c_str());
     std::printf("INFO prefix_min=%lld%s\n", (long long) prefix_min(), o.batch > 0 ? " left=1" : "");
 }
 

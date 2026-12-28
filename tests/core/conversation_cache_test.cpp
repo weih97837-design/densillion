@@ -428,15 +428,25 @@ int run_conversation_cache_test() {
         ConversationCache cache(one + one / 8, 4);   // room for one of two
         cache.set_spill(true);
         check(cache.put(std::move(first)), "park the first (spilling on, a worth asked)");
+        std::vector<ConversationDrop> causes;
+        cache.on_drop([&](const SavedConversation&, ConversationDrop cause) { causes.push_back(cause); });
         size_t asked = 0;
-        cache.set_spill_worth([&](const SavedConversation& e) { ++asked; return !e.live.ids.empty() && e.live.ids.front() == 9; });
+        cache.set_spill_worth([&](const SavedConversation& e) {
+            ++asked;
+            return !e.live.ids.empty() && e.live.ids.front() == 9 ? ConversationCache::Spill::Write : ConversationCache::Spill::NotWorth;
+        });
         check(cache.put(image({9, 8, 7})), "the second parks, the first leaving for room");
         check(asked == 1 && cache.take_spilled().empty(), "the worth refused the eviction: nothing waits for the tier below");
         check(cache.dropped() == 1 && cache.evictions() == 1 && cache.size() == 1, "it is counted dropped on the spot");
+        check(causes == std::vector<ConversationDrop>{ConversationDrop::Value}, "a refused eviction is dropped for its value");
         check(cache.put(image({5, 6, 7})), "a third parks, the second leaving for room");
         const auto spilled = cache.take_spilled();
         check(spilled.size() == 1 && spilled[0].live.ids == std::vector<int32_t>{9, 8, 7}, "the eviction worth the tier below waits for it");
-        check(cache.dropped() == 1 && cache.evictions() == 2, "a handed-down eviction is not a drop");
+        check(cache.dropped() == 1 && cache.evictions() == 2 && causes.size() == 1, "a handed-down eviction is not a drop");
+        cache.set_spill_worth([](const SavedConversation&) { return ConversationCache::Spill::Unpriced; });
+        check(cache.put(image({4, 3, 2})), "a fourth parks, the third leaving for room, its re-read unpriced");
+        check(cache.take_spilled().empty() && cache.dropped() == 2, "an unpriced eviction is not written");
+        check(causes == std::vector<ConversationDrop>{ConversationDrop::Value, ConversationDrop::Unpriced}, "and is told apart from a low-value one");
     }
     {   // retained K/V belongs to the session it was restored into
         int s0 = 0, s1 = 0;

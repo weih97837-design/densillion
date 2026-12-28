@@ -129,6 +129,32 @@ void Runtime::note_read_rate(int64_t tokens, double ms) {
     read_tok_s_ = read_tok_s_ > 0 ? 0.5 * (read_tok_s_ + rate) : rate;   // the running mean of the long reads
 }
 
+Runtime::TiersReserved Runtime::reserve_tiers(const TierAsk& ask) {
+    using State = TierReservation::State;
+    const TierReservation ram = ask.ram_bytes && ram_reserver_ ? ram_reserver_(ask.ram_bytes) : TierReservation{State::Reserved, ask.ram_bytes, {}};
+    const TierReservation disk = ask.disk_bytes && disk_reserver_ ? disk_reserver_(ask.disk_bytes, ask.disk_dir)
+                                                                  : TierReservation{State::Reserved, ask.disk_bytes, {}};
+    const auto settle = [](TierReservation t, uint64_t asked) {
+        if (asked == 0) return TierReservation{};   // 0 asked is off, whatever a reserver says
+        if (t.state == State::Off) {   // asked for and left unreserved: not a tier
+            t.why = "the reservation left it unreserved";
+            t.state = State::Failed;
+        } else if (t.state == State::Reserved && t.bytes == 0) {   // room obtained is what enables a tier
+            t.state = State::Failed;
+            t.why = "the reservation obtained no room";
+        } else if (t.on() && t.bytes > asked) {
+            t.bytes = asked;   // no tier holds more than it asked for
+        }
+        return t;
+    };
+    tiers_ = {settle(ram, ask.ram_bytes), settle(disk, ask.disk_bytes)};
+    return tiers_;
+}
+
+std::string Runtime::tiers_words() const {
+    return "ram_cache=" + std::string(tiers_.ram.word()) + " disk_cache=" + std::string(tiers_.disk.word());
+}
+
 double Runtime::busy_now() const {
     return busy_s + (busy_on ? std::chrono::duration<double>(Clock::now() - busy_from).count() : 0.0);
 }

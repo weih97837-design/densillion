@@ -75,6 +75,7 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
 }
 
 bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit) {
+    if (tiers_reserved().ram.state == TierReservation::State::Failed) return false;   // the start reserved none of it: nothing parks into RAM
     if (!conversations->enabled()) return true;
     // Charge the checkpoints before moving them out of a still-live conversation. The solo prefix merge can
     // retain at most all its checkpoints; reserve their metadata so capture cannot exceed this bound on append.

@@ -192,11 +192,11 @@ public:
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
     bool batch_running() const;
-    /// Whether an eviction of the RAM cache (its oldest parked conversation) is worth the disk tier: true without
-    /// kv_spill_by_value, and with nothing to price a re-read at (the eviction is written, as before); else the image's
-    /// bytes read back at the disk rate against its restorable tokens read again at the prefill rate, an equal cost not
-    /// worth it. The rates are spill_cost's, a zero taking kDiskReadBytesPerSecond and the measured read_tok_s().
-    bool spill_worth(const basalt::core::SavedConversation& image) const;
+    /// Whether an eviction of the RAM cache (its oldest parked conversation) is worth the disk tier: Write without
+    /// kv_spill_by_value; else the image's bytes read back at the disk rate against its restorable tokens read again at
+    /// the prefill rate, an equal cost NotWorth; Unpriced when nothing prices a re-read, and then the disk tier is not
+    /// asked. The rates are spill_cost's, a zero taking kDiskReadBytesPerSecond and the measured read_tok_s().
+    basalt::core::ConversationCache::Spill spill_worth(const basalt::core::SavedConversation& image) const;
     /// The startup calibration's figures for spill_worth; a zero keeps its fallback.
     void set_spill_cost(Runtime::SpillCost cost) { spill_cost = cost; }
 

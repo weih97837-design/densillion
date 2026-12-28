@@ -390,6 +390,40 @@ public:
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
+    /// A conversation cache tier as the start reserved it. Off: its budget is 0. Reserved: it holds `bytes` of room,
+    /// the budget the tier is built with. Failed: nothing was obtained (`why`): the start log and the INFO line say so,
+    /// nothing is parked into it, and a park that would go there stays in VRAM or waits.
+    struct TierReservation {
+        enum class State { Off, Reserved, Failed };
+        State state = State::Off;
+        uint64_t bytes = 0;
+        std::string why;
+        bool on() const { return state == State::Reserved; }
+        const char* word() const { return state == State::Reserved ? "reserved" : state == State::Failed ? "failed" : "off"; }
+    };
+    /// The two tiers after the start's reservation (reserve_tiers).
+    struct TiersReserved { TierReservation ram, disk; };
+    /// What the start asks for: the configured budgets in bytes, and the disk tier's folder.
+    struct TierAsk {
+        uint64_t ram_bytes = 0, disk_bytes = 0;
+        std::string disk_dir;
+    };
+    /// Each tier's reservation is its own (set_ram_reserver, set_disk_reserver): asked for the budget it should
+    /// obtain, the disk tier's with its folder. Unset, a budget is taken as reserved, as before.
+    using RamReserver = std::function<TierReservation(uint64_t asked_bytes)>;
+    using DiskReserver = std::function<TierReservation(uint64_t asked_bytes, const std::string& dir)>;
+    /// The start's reservation of the two tiers, called once before they are built; each takes its bytes as its
+    /// budget. A tier asked 0 is off whatever a reserver says; one asked and left unreserved, or reserved with no
+    /// room, has failed; and no tier holds more than it asked for.
+    TiersReserved reserve_tiers(const TierAsk& ask);
+    void set_ram_reserver(RamReserver r) { ram_reserver_ = std::move(r); }
+    void set_disk_reserver(DiskReserver r) { disk_reserver_ = std::move(r); }
+    const TiersReserved& tiers_reserved() const { return tiers_; }
+    /// The INFO line's words for the two tiers, as the server and the console read them.
+    std::string tiers_words() const;
+    RamReserver ram_reserver_;
+    DiskReserver disk_reserver_;
+    TiersReserved tiers_;
     virtual int64_t disk_min_tokens() const = 0;
     // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
     int64_t disk_min_floor() const;

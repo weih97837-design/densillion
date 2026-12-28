@@ -334,9 +334,13 @@ public:
 
     /// With spilling on, what make_room evicts waits in take_spilled() for the tier below (the disk) instead of going.
     void set_spill(bool on) { spill_ = on; }
-    /// With spilling on, which evictions the tier below is worth: one `worth` refuses is destroyed on the spot, as
-    /// without spilling (its conversation is read again if it comes back), and counts in `dropped`. Unset: every one goes.
-    using SpillWorth = std::function<bool(const SavedConversation&)>;
+    /// With spilling on, which evictions the tier below is worth. Write: it waits in take_spilled() for the tier below.
+    /// NotWorth: reading it back would be no quicker than reading its tokens again. Unpriced: nothing prices its
+    /// re-read (no prompt read measured, no calibration). The last two are destroyed on the spot, as without spilling
+    /// (the conversation is read again if it comes back), each counted in `dropped` under its own ConversationDrop.
+    /// Unset: every eviction is written, as before.
+    enum class Spill { Write, NotWorth, Unpriced };
+    using SpillWorth = std::function<Spill(const SavedConversation&)>;
     void set_spill_worth(SpillWorth worth) { spill_worth_ = std::move(worth); }
     std::vector<SavedConversation> take_spilled() { return std::exchange(spilled_, {}); }
 

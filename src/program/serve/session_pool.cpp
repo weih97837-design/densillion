@@ -421,13 +421,14 @@ int64_t restorable_tokens(const basalt::core::SavedConversation& image) {
     return n;
 }
 
-bool SessionRuntime::spill_worth(const basalt::core::SavedConversation& image) const {
-    if (sessions_.empty() || !sessions_.front()->kv_spill_by_value()) return true;
+basalt::core::ConversationCache::Spill SessionRuntime::spill_worth(const basalt::core::SavedConversation& image) const {
+    using Spill = basalt::core::ConversationCache::Spill;
+    if (sessions_.empty() || !sessions_.front()->kv_spill_by_value()) return Spill::Write;
     const double disk_bps = spill_cost.disk_bytes_per_second > 0 ? spill_cost.disk_bytes_per_second : kDiskReadBytesPerSecond;
     const double prefill_tps = spill_cost.prefill_tokens_per_second > 0 ? spill_cost.prefill_tokens_per_second : read_tok_s();
-    if (!(prefill_tps > 0) || !(disk_bps > 0)) return true;   // nothing prices a re-read: the eviction is written
+    if (!(prefill_tps > 0) || !(disk_bps > 0)) return Spill::Unpriced;   // nothing prices a re-read: the disk tier is not asked
     const double read_back_s = (double) image.bytes() / disk_bps + std::max(0.0, spill_cost.restore_overhead_s);
-    return (double) restorable_tokens(image) / prefill_tps > read_back_s;   // equal: not worth the disk tier
+    return (double) restorable_tokens(image) / prefill_tps > read_back_s ? Spill::Write : Spill::NotWorth;   // equal: not worth it
 }
 
 /// Before slot `b` backs `positions` positions: while the model's experts want room back (kv_room_wanted), ripe idle
