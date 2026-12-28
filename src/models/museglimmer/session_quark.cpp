@@ -77,6 +77,20 @@ bool Session::quark_init(std::string& err) {
         caches_[(size_t) l] = {dense[2 * i], dense[2 * i + 1], cap, stride, stride, quark_.device + i};
         ++i;
     }
+    // Resident fp16 shadow planes for the prompt path, one pair per global layer, at the cap the
+    // engine-wide budget gives this session count (the cap admission counted); a plane that does not
+    // fit stays null and its chunks keep the borrowed staging plane.
+    const int64_t shadow_cap = quark_shadow_cap(m_.context(), globals, g_.n_kv, g_.hd, m_.sessions());
+    if (shadow_cap > 0) {
+        quark_.shadow.resize((size_t) globals);
+        const size_t plane_bytes = (size_t) shadow_cap * (size_t) g_.n_kv * (size_t) g_.hd * sizeof(uint16_t);
+        for (auto& plane : quark_.shadow) {
+            bool ok_k = true, ok_v = true;
+            void* k = alloc(plane_bytes, ok_k);
+            void* v = alloc(plane_bytes, ok_v);
+            if (k && v) plane = {k, v, shadow_cap, 0, 0};
+        }
+    }
     float cb[sc::CODEBOOK];
     int8_t signs[sc::D];
     sc::build_codebook(cb);
@@ -96,6 +110,9 @@ bool Session::quark_init(std::string& err) {
 
 bool Session::quark_advance(int64_t pos, int rows, cudaStream_t st, std::string& err) {
     const int64_t target = quark_seal_end(pos);
+    // A rewind seals less than the plane holds: the prefix past the new sealed extent is stale.
+    for (auto& plane : quark_.shadow)
+        if (plane.decoded_to > target || plane.valid_end > target) plane.decoded_to = plane.valid_end = 0;
     const int64_t dense_cap = std::min<int64_t>(std::max<int64_t>(m_.context(), kQuarkSink + kQuarkBlock), kQuarkDenseCells);
     if (pos == 0) quark_.dense_from = kQuarkSink;
     if (target < quark_.dense_from) {
@@ -135,6 +152,31 @@ bool Session::quark_advance(int64_t pos, int rows, cudaStream_t st, std::string&
 bool Session::prepare_quark(int64_t pos, int rows, cudaStream_t st, std::string& err) {
     if (m_.kv_type() != KvType::Quark) return true;
     return quark_advance(pos, rows, st, err);
+}
+
+void Session::quark_shadow_reset() {
+    for (auto& plane : quark_.shadow) plane.decoded_to = plane.valid_end = 0;
+}
+
+void Session::quark_shadow_invalidate_before(int64_t pos) {
+    for (auto& plane : quark_.shadow)
+        if (plane.decoded_to > pos || plane.valid_end > pos) plane.decoded_to = plane.valid_end = 0;
+}
+
+std::vector<PromptPath::QuarkShadowView> Session::quark_shadow_views() {
+    std::vector<PromptPath::QuarkShadowView> views((size_t) g_.n_layers);
+    for (int l = 0, i = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        if ((size_t) i < quark_.shadow.size()) {
+            const auto& plane = quark_.shadow[(size_t) i];
+            if (plane.k && plane.v) {
+                views[(size_t) l] = {plane.k, plane.v, plane.cap_cells, &quark_.shadow[(size_t) i].decoded_to,
+                                     &quark_.shadow[(size_t) i].valid_end};
+            }
+        }
+        ++i;
+    }
+    return views;
 }
 
 }  // namespace basalt::models::museglimmer

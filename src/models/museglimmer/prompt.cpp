@@ -301,7 +301,8 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
-                       int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics) {
+                       int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics,
+                       std::span<const QuarkShadowView> shadow, int64_t shadow_sealed) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
@@ -323,7 +324,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     for (const PictureRows& p : pics)
         cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4, cudaMemcpyHostToDevice, st);
     const int32_t* pos = io_ + kChunk;
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only);
+    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only, shadow, shadow_sealed);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -400,7 +401,8 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
-                         cudaStream_t st, bool paced, int adapter, bool taps, bool kv_only) {
+                         cudaStream_t st, bool paced, int adapter, bool taps, bool kv_only,
+                         std::span<const QuarkShadowView> shadow, int64_t shadow_sealed) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const bool mx8 = m.pack().mx8;
@@ -568,6 +570,16 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 // The packed down input is idle until the feed-forward step.
                 a.stage_state = mx8 ? mxh_ : a4d_;
                 a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
+            }
+            if (a.kv_type == KvType::Quark && (size_t) l < shadow.size()) {
+                const QuarkShadowView& sv = shadow[(size_t) l];
+                if (sv.k && sv.v && sv.decoded_to && sv.valid_end) {
+                    a.shadow_k = sv.k, a.shadow_v = sv.v, a.shadow_cap_cells = sv.cap_cells;
+                    a.shadow_bytes = (size_t) sv.cap_cells * (size_t) s.n_kv * (size_t) s.hd * sizeof(__half);
+                    a.shadow_decoded_to = *sv.decoded_to, a.shadow_valid_end = *sv.valid_end;
+                    a.shadow_sealed = shadow_sealed, a.shadow_use = true;
+                    a.shadow_decoded_to_out = sv.decoded_to, a.shadow_valid_end_out = sv.valid_end;
+                }
             }
         }
         attn_prompt(a, rows, st);

@@ -52,8 +52,18 @@ public:
         int at, n;
         const float* rows;
     };
+    /// A global layer's resident Quark shadow plane for a chunk, indexed by layer (-1: none): the session owns
+    /// the planes and the decoded/valid cursors the prompt path advances only on a staged decode.
+    struct QuarkShadowView {
+        void* k = nullptr;
+        void* v = nullptr;
+        int64_t cap_cells = 0;
+        int64_t* decoded_to = nullptr;
+        int64_t* valid_end = nullptr;
+    };
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
-               int l1 = -1, int adapter = -1, bool taps = true, bool kv_only = false, std::span<const PictureRows> pics = {});
+               int l1 = -1, int adapter = -1, bool taps = true, bool kv_only = false, std::span<const PictureRows> pics = {},
+               std::span<const QuarkShadowView> shadow = {}, int64_t shadow_sealed = 0);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
@@ -91,7 +101,8 @@ public:
     /// stop: no head runs on it, and the rows after it read its keys and values alone). That layer, when it is among
     /// these and no tap taken here follows it, ends at its keys and values, and x_rows() is then not the residual.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                 bool paced, int adapter = -1, bool taps = true, bool kv_only = false);
+                 bool paced, int adapter = -1, bool taps = true, bool kv_only = false,
+                 std::span<const QuarkShadowView> shadow = {}, int64_t shadow_sealed = 0);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))

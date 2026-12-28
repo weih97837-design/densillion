@@ -11,6 +11,7 @@
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/window_segs.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -105,6 +106,59 @@ struct SegKv {
     int64_t cs = 0, vcs = 0;
     const QuarkStore* quark = nullptr;
 };
+
+/// A global layer's resident fp16 shadow plane for the prompt path: [cap_cells][n_kv][hd] keys and values decoded
+/// once from the sealed prefix, read directly by the prompt attention. The session owns it; `decoded_to` and
+/// `valid_end` are the exclusive sealed extent the plane holds, and advance only to the sealed extent a staged
+/// decode used. A plane whose cap, state or sealed extent does not cover a chunk is re-decoded whole or the
+/// chunk falls back to the borrowed staging plane / inline Quark read.
+struct QuarkShadowPlane {
+    void* k = nullptr;
+    void* v = nullptr;
+    int64_t cap_cells = 0;
+    int64_t decoded_to = 0;
+    int64_t valid_end = 0;
+};
+
+/// The shadow planes' cap: at most 32768 cells a layer, halved until every session's global layers' pairs
+/// fit in an engine-wide 2 GiB budget shared across `sessions` (so `sessions` planes never take more than
+/// that in total), and 0 (no shadow plane) below 4096 cells. Planning (kv_floor_shape / conv_bytes) and
+/// Session::quark_init call this with the same session count, so admission counts what runtime allocates.
+inline constexpr int64_t kQuarkShadowMaxCells = 32768;
+inline constexpr int64_t kQuarkShadowMinCells = 4096;
+inline constexpr uint64_t kQuarkShadowBudgetBytes = uint64_t(2) << 30;
+
+inline uint64_t quark_shadow_plane_bytes(int64_t cap_cells, int n_kv, int hd) {
+    return uint64_t(cap_cells > 0 ? cap_cells : 0) * uint64_t(n_kv > 0 ? n_kv : 0) * uint64_t(hd > 0 ? hd : 0) *
+           uint64_t(2);  // fp16 bytes per element
+}
+
+/// One session's shadow planes in total (both planes of every global layer) at `cap_cells`.
+inline uint64_t quark_shadow_session_bytes(int64_t cap_cells, int globals, int n_kv, int hd) {
+    return uint64_t(globals > 0 ? globals : 0) * 2 * quark_shadow_plane_bytes(cap_cells, n_kv, hd);
+}
+
+inline int64_t quark_shadow_cap(int64_t context, int globals, int n_kv, int hd, int sessions = 1) {
+    int64_t cap = std::min(context, kQuarkShadowMaxCells);
+    if (globals <= 0 || n_kv <= 0 || hd <= 0) return 0;
+    const uint64_t per_session = kQuarkShadowBudgetBytes / uint64_t(sessions > 0 ? sessions : 1);
+    while (cap >= kQuarkShadowMinCells && quark_shadow_session_bytes(cap, globals, n_kv, hd) > per_session)
+        cap /= 2;
+    return cap >= kQuarkShadowMinCells ? cap : 0;
+}
+
+/// The first cell a staged Quark decode must write: `decoded_to` when the plane's [0, decoded_to) was decoded
+/// from sealed records at or below the current sealed extent and the chunk fits the plane, else 0 (decode the
+/// whole prefix again). Returns false when the full decode is required, so the caller advances the state only
+/// from a staged decode, never from a fallback read.
+inline bool quark_shadow_range(int64_t decoded_to, int64_t valid_end, int64_t sealed, int64_t end, int64_t cap_cells,
+                               int64_t* first_out) {
+    if (first_out) *first_out = 0;
+    if (!first_out || cap_cells <= 0 || end <= 0 || end > cap_cells || sealed < 0 || sealed > end) return false;
+    if (decoded_to < 0 || decoded_to > sealed || valid_end != decoded_to || valid_end > sealed) return false;
+    *first_out = decoded_to;
+    return true;
+}
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
@@ -251,6 +305,19 @@ struct AttnPrompt {
     size_t stage_state_bytes = 0;
     bool host_vmm = false;              ///< global KV backed in host NUMA VMM (gates raw staging)
     bool prefetched = false;            ///< the host prefix and tail are together in a packed device cache
+    /// A resident Quark shadow plane for this layer (session-owned): decode only [decoded_to, end) into it and
+    /// read it directly; on a staged decode the out-pointers advance to `shadow_sealed`. Absent or invalid
+    /// state falls back to the borrowed staging plane, then the inline Quark read.
+    void* shadow_k = nullptr;
+    void* shadow_v = nullptr;
+    size_t shadow_bytes = 0;            ///< capacity of each shadow plane
+    int64_t shadow_cap_cells = 0;
+    int64_t shadow_decoded_to = 0;
+    int64_t shadow_valid_end = 0;
+    int64_t shadow_sealed = 0;          ///< the sealed extent the current chunk was prepared to
+    bool shadow_use = false;
+    int64_t* shadow_decoded_to_out = nullptr;
+    int64_t* shadow_valid_end_out = nullptr;
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 

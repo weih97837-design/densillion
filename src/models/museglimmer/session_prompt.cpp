@@ -53,6 +53,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         m_.pair_encoder().release();
     }
     std::vector<PromptPath::PictureRows> pics;    // the piece's
+    const std::vector<PromptPath::QuarkShadowView> shadow_views =
+        m_.kv_type() == KvType::Quark ? quark_shadow_views() : std::vector<PromptPath::QuarkShadowView>{};
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
@@ -74,7 +76,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool kv_only = at + n < end;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics,
+                                       shadow_views, quark_.done);
                 staged = next > 0;
                 if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
                 else if (ds_) note_skip(*ds_, at, n);
@@ -130,6 +133,7 @@ model::Result Session::lend_encoder() {
     const bool drop_graphs = m_.kv_host_vmm() && m_.kv_alias_prompt() && alone();
     enc.set_lender({[this, sh, spare, drop_graphs](uint64_t want, std::string& e) {
                         if (drop_graphs) clear_graphs();
+                        quark_shadow_reset();   // the prompt path is parked: the shadow cursors do not survive it
                         sh->prompt.park();
                         size_t free_b = 0, total_b = 0;
                         core::gpu_mem_info(&free_b, &total_b);
@@ -279,6 +283,7 @@ model::Result Session::encode_large_image_pair(const std::vector<uint8_t>& first
     const bool park_prompt = room.first_region > room.first_scratch;
     if (park_prompt) {
         if (m_.kv_host_vmm() && m_.kv_alias_prompt() && alone()) clear_graphs();
+        quark_shadow_reset();   // the prompt path is parked: the shadow cursors do not survive it
         sh_->prompt.park();
         resources.prompt_parked = true;
         const uint64_t spare = room.first_spare;

@@ -261,6 +261,7 @@ void Session::evict_graphs(uint64_t keep_bucket) {
 }
 
 void Session::kv_trim(int64_t positions) {
+    quark_shadow_invalidate_before(positions);
     keep_before(positions);
     mirrored_ = std::clamp<int64_t>(positions, 0, mirrored_);
     nocapture_.clear();   // each request may find the memory for a graph that an earlier one did not
