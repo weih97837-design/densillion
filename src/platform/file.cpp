@@ -7,6 +7,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
@@ -26,6 +27,7 @@
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
 #include <sys/file.h>  // ::flock
 #include <sys/stat.h>  // ::stat
+#include <sys/statfs.h>  // ::statfs
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 #endif
 
@@ -634,6 +636,36 @@ uint64_t disk_free_bytes(const std::string& path) {
     std::error_code ec;
     const auto s = std::filesystem::space(fs_path(path), ec);
     return ec ? 0 : (uint64_t) s.available;
+}
+
+bool volume_identity(const std::string& path, std::string& out) {
+#if defined(_WIN32)
+    // The volume's GUID name stays with the volume whatever path it is mounted at; the call takes the root of the
+    // path's own absolute spelling.
+    std::string absolute;
+    if (!absolute_path(path, absolute)) return false;
+    const std::filesystem::path root = std::filesystem::path(fs_path(absolute)).root_path();
+    if (root.empty()) return false;
+    const std::wstring mount = root.wstring();
+    wchar_t name[64];
+    if (!GetVolumeNameForVolumeMountPointW(mount.c_str(), name, 64)) return false;
+    out = to_utf8(name);
+    return !out.empty();
+#else
+    // The file system's id, as its bytes: a volume formatted or replaced behind one path has another.
+    struct statfs st {};
+    if (::statfs(path.c_str(), &st) != 0) return false;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(&st.f_fsid);
+    std::string id;
+    for (size_t i = 0; i < sizeof(st.f_fsid); ++i) {
+        char b[3];
+        std::snprintf(b, sizeof b, "%02x", bytes[i]);
+        id += b;
+    }
+    if (id.find_first_not_of('0') == std::string::npos) return false;   // a file system that names itself in zeros names nothing
+    out = id;
+    return true;
+#endif
 }
 
 bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {

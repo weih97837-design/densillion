@@ -209,4 +209,9 @@ int64_t file_time_now();
 /// Bytes this process may still write on the volume that holds `path`; 0 when the OS does not say.
 uint64_t disk_free_bytes(const std::string& path);
 
+/// An identity of the volume that holds `path`: what stays with a formatted volume whatever path it is mounted at
+/// (Windows: the volume's GUID name; Linux: the file system's id), so a caller notices another volume behind the
+/// same path. False when the platform cannot name it; the caller then has the path alone.
+bool volume_identity(const std::string& path, std::string& out);
+
 }  // namespace basalt::platform
