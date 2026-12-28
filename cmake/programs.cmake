@@ -41,6 +41,7 @@ add_executable(basalt src/program/generate.cpp
                        src/program/generate/adapter.cpp
                        src/program/generate/configure.cpp
                        src/program/cli/arguments.cpp
+                       src/program/cli/calibrate.cpp
                        src/program/cli/serve.cpp
                        src/program/cli/startup.cpp
                        src/program/cli/gpu.cpp)

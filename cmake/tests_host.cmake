@@ -513,6 +513,13 @@ target_link_libraries(serve_err_line_test PRIVATE core_host warnings)
 basalt_embed_manifest(serve_err_line_test)
 basalt_cpu_test(NAME serve_err_line_test COMMAND serve_err_line_test)
 set_tests_properties(serve_err_line_test PROPERTIES TIMEOUT 60)
+# `basalt calibrate` on a scratch cache directory: its exit codes, the record it keeps and the second run's reuse, on
+# the machine's own volume (the real probe; CPU only, no model)
+add_executable(calibrate_entry_test tests/program/calibrate_entry_test.cpp src/program/cli/calibrate.cpp)
+target_include_directories(calibrate_entry_test PRIVATE src/program/cli include)
+target_link_libraries(calibrate_entry_test PRIVATE core_host warnings)
+basalt_cpu_test(NAME calibrate_entry_test COMMAND calibrate_entry_test)
+set_tests_properties(calibrate_entry_test PROPERTIES TIMEOUT 120)
 # the lines the server reads from the engine: the conversation cache's figures and the context-overflow ERR
 add_executable(protocol_lines_test tests/program/protocol_lines_test.cpp)
 target_include_directories(protocol_lines_test PRIVATE include)
