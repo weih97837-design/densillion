@@ -2,13 +2,12 @@
 // (basalt/models/museglimmer/kernels.hpp, KvSim), and the QuarkKV block store: fresh records into place, then sealed.
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/kernels/seal_codec.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -17,7 +16,7 @@ constexpr int kSealRows = 16;   // cells of a seal block
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 // A block per row block: its 16 cells' kHeadDim values of one head, keys and values. `back`: the rows into the cells.
@@ -47,7 +46,7 @@ __global__ void __launch_bounds__(256) kv_sim_kernel(KvSim s, int64_t first, int
 template <bool BACK>
 void launch(const KvSim& s, int64_t first, int blocks, float* xk, float* xv, void* stream, const char* what) {
     if (blocks <= 0 || s.n <= 0) return;
-    if (s.n > kTreeLayers || s.n_kv < 1 || first < 0) throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported caches");
+    if (s.n > kTreeLayers || s.n_kv < 1 || first < 0) basalt::throw_invalid("museglimmer %s: unsupported caches", what);
     const unsigned grid = (unsigned) (s.n * s.n_kv * blocks);
     kv_sim_kernel<BACK><<<grid, 256, 0, (cudaStream_t) stream>>>(s, first, blocks, xk, xv);
     check(what);

@@ -38,16 +38,14 @@ constexpr size_t SEAL_VITERBI_SMEM =
 
 inline void seal_check(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("basalt seal: ") + what + ": " +
-                                 cudaGetErrorString(err));
+        basalt::throw_runtime("basalt seal: %s: %s", what, cudaGetErrorString(err));
     }
 }
 
 inline void seal_check_last(const char* what) {
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("basalt seal: ") + what + ": " +
-                                 cudaGetErrorString(err));
+        basalt::throw_runtime("basalt seal: %s: %s", what, cudaGetErrorString(err));
     }
 }
 
@@ -554,7 +552,7 @@ void encode_blocks(const float* x, int n_blocks, int b, const float* cb,
                    bool unbiased) {
     if (n_blocks <= 0) return;
     if (b < 2 || b > 4)
-        throw std::runtime_error("basalt seal: unsupported bit width");
+        basalt::throw_runtime("basalt seal: unsupported bit width");
 
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const size_t mean_smem =
@@ -599,7 +597,7 @@ void decode_blocks(const uint8_t* in, int n_blocks, int b, const float* cb,
                    const int8_t* signs, float* out, void* stream) {
     if (n_blocks <= 0) return;
     if (b < 2 || b > 4)
-        throw std::runtime_error("basalt seal: unsupported bit width");
+        basalt::throw_runtime("basalt seal: unsupported bit width");
 
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const size_t smem = 2 * SEAL_D * sizeof(float);
