@@ -33,8 +33,9 @@ int self_test() {
     char probe[] = "--probe-mib", bad[] = "zero";
     char* bad_argv[] = {prog, sub, probe, bad, nullptr};
     check(basalt::program::cli::calibrate_subcommand(4, bad_argv) == 2, "a probe size that is not a number is a usage error");
-    // a scratch cache directory: the entry measures the volume behind it or says why, and keeps its record
-    const std::string dir = pf::temp_dir() + "/basalt-calibrate-entry-" + std::to_string(pf::now_us());
+    // a scratch cache directory: the entry measures the volume behind it or says why, and keeps its record; its name
+    // has spaces in it, as a user's directory may
+    const std::string dir = pf::temp_dir() + "/basalt calibrate entry " + std::to_string(pf::now_us());
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     check(pf::make_dirs(dir), "the scratch cache directory is created");
@@ -50,8 +51,9 @@ int self_test() {
     cal::Request shape;
     shape.scope.model = "acceptance entry";
     shape.scope.format = "probe";
-    std::string absolute;
-    shape.scope.device = pf::absolute_path(dir, absolute) ? absolute : dir;
+    std::string absolute, volume;
+    shape.scope.device = (pf::absolute_path(dir, absolute) ? absolute : dir) +
+                         ((pf::volume_identity(dir, volume) && !volume.empty()) ? " volume=" + volume : " volume=unknown");
     shape.scope.config = "probe entry";
     const uint64_t key = shape.scope.key();
     if (rc == 0) {

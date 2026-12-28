@@ -7,10 +7,12 @@
 #include "basalt/log_text.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace basalt::program::cli {
 
@@ -87,7 +89,8 @@ int calibrate_subcommand(int argc, char** argv) {
     if (basalt::platform::absolute_path(dir, absolute)) dir = absolute;   // the scope names the directory as the OS does
     req.scope.model = "acceptance entry";
     req.scope.format = "probe";
-    req.scope.device = dir;
+    std::string volume;
+    req.scope.device = dir + ((basalt::platform::volume_identity(dir, volume) && !volume.empty()) ? " volume=" + volume : " volume=unknown");
     req.scope.config = "probe entry";
     req.max_context = (int64_t) max_context;
     req.step = 1;   // a linear image has no step to sample around
@@ -97,6 +100,20 @@ int calibrate_subcommand(int argc, char** argv) {
     const cal::Calibration c = cal::calibrate(dir, req);
     std::printf("%s\n", cal::line_text(c).c_str());
     std::fflush(stdout);
+    if (!c.pass_us.empty()) {
+        // the reads as they were measured: every timed pass's bytes and time, the spread of the pieces and of the small reads
+        std::string passes;
+        for (const auto& [bytes, us] : c.pass_us) passes += (passes.empty() ? "" : " / ") + std::to_string(bytes) + " B in " + std::to_string(us) + " us";
+        std::vector<uint32_t> pieces = c.piece_us, small = c.latency_us;
+        std::sort(pieces.begin(), pieces.end());
+        std::sort(small.begin(), small.end());
+        char raw[512];
+        std::snprintf(raw, sizeof raw, "measured at %lld: %s; pieces %u/%u/%u us (min/median/max); small reads %u/%u/%u us over %d; "
+                                       "the same bytes hot through the OS cache %.2f GB/s",
+                      (long long) c.measured_at, passes.c_str(), pieces.front(), pieces[pieces.size() / 2], pieces.back(), small.front(),
+                      small[small.size() / 2], small.back(), c.latency_samples, c.page_cache_bytes_per_second / 1e9);
+        basalt::log::info(kTag, "%s", raw);
+    }
     if (!c.detail.empty()) basalt::log::info(kTag, "%s", c.detail.c_str());
     return c.rates.disk_measured ? 0 : 3;
 }
