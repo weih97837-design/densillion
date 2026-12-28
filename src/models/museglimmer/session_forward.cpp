@@ -169,6 +169,26 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     wg::gemm(c, act, rows, x.ws, st);
 }
 
+// The head over `head` rows of `act` into the logits ([head][n_vocab], a row times out_mult and softcapped). An NVFP4 pack's
+// product caps in its epilogue and writes the logits straight from its accumulators: no raw row is written and read back,
+// and the matrix's rows past the vocabulary (its padding) are left out. An 8-bit pack's head kernel has no epilogue: its
+// raw rows (`raw`, the matrix's padded width) pass softcap_rows.
+void Session::head_logits(const Shared& x, const Mat& hm, int head, const void* act, float* raw, float* logits, cudaStream_t st) {
+    if (m_.pack().mx8) {
+        product(x, hm, raw, hm.rows, head, act, st);
+        softcap_rows(raw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, st);
+        return;
+    }
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4;
+    c.K = hm.K;
+    c.m[0] = {hm.w, hm.rows, hm.scale, logits, g_.n_vocab};
+    c.n = 1;
+    c.epi = wg::Epilogue::Softcap;
+    c.softcap_mult = g_.out_mult, c.softcap_cap = g_.softcap;
+    wg::gemm(c, act, head, x.ws, st);
+}
+
 // An 8-bit pack's MLP over the bf16 rows in x.act into x.mlp: gate and up (the two halves of ffn_gate_up) in one launch on
 // one Q8_1 input, their SwiGLU rounded to Q8_1, then down.
 void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st) {
@@ -190,8 +210,9 @@ void Session::adapt(const Shared& x, int l, std::initializer_list<std::pair<At, 
 }
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
-// head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
-// weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
+// head over the last `head` rows into `logits` ([head][V], scaled and softcapped, written by the product itself: head_logits).
+// Every product is the release's NVFP4 weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against
+// those rows rounded to Q8_1.
 void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_prefix) {
     Shared& x = *x_;
     const int E = g_.n_embd;
@@ -210,9 +231,7 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
-    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    head_logits(x, m_.head(), head, x.act, x.hraw, logits, stream_);
 }
 
 // Stage `[0..prefix-1]` via DMA (Prefix), `[prefix..last]` via SM kernel (Tail), or `[0..last]` (Full) into `x.kv_k[buf]`.

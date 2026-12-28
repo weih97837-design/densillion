@@ -65,6 +65,8 @@ enum class Epilogue {
     Add,      // y += scale * W x
     AddBf16,  // y16 = bf16(float(y16) + scale * W x): a BF16 residual, the add in fp32, rounded once
     SwiGLU,   // two matrices of the same rows (gate, up): m[0].y = silu(s_g gate x) * (s_u up x)
+    Softcap,  // one NVFP4 matrix: y = cap * tanh(scale * W x * mult / cap) over its first ld_y rows (a head into logits
+              // of n_vocab columns, the matrix's rows from ld_y on padding); no other epilogue leaves rows out
 };
 
 constexpr int kMaxMatrices = 3;
@@ -77,6 +79,8 @@ struct Call {
     int n = 1;
     Epilogue epi = Epilogue::Store;
     void* act_out = nullptr;   // SwiGLU: h also as bf16 rows for the next product ([16][rows], act_bytes(rows)); m[0].y may be null
+    float softcap_mult = 0.f;  // Softcap: the product's factor before the cap, and the cap
+    float softcap_cap = 0.f;
 };
 
 /// The device whose SM count plans every call (its K slices, so its rounding); -1 (the default): the current one.  A card

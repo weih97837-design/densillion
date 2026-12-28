@@ -1,10 +1,13 @@
-// tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (add_norm, add_norm_pack, ffn_end) and the decode
-// attention's merge against plain references (a thread per value walking the row in a loop, thread 0 walking the chunks):
-// the same bits, at window widths and at a prompt chunk's rows.
+// tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (add_norm, add_norm_pack, ffn_end), the decode
+// attention's merge against plain references (a thread per value walking the row in a loop, thread 0 walking the chunks),
+// and the head's product with its softcap epilogue against the stored product under the cap kernel and the double
+// reference: the same bits, at window widths and at a prompt chunk's rows.
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
+#include <cuda_fp8.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -17,6 +20,7 @@
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
+namespace wg = basalt::kernels::wgemm;
 
 namespace {
 
@@ -286,6 +290,118 @@ void softcap(int rows, int n, int ld, int offset, std::mt19937& g) {
     cudaFree(dst);
 }
 
+float e4m3(uint8_t b) {
+    __nv_fp8_e4m3 v;
+    std::memcpy(&v, &b, 1);
+    return (float) v;
+}
+float e2m1(unsigned n) {
+    static const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    return (n & 8) ? -mag[n & 7] : mag[n & 7];
+}
+template <class T>
+std::vector<T> down(const T* d, size_t n) {
+    std::vector<T> h(n);
+    cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    return h;
+}
+
+// The head over T rows of an NVFP4 matrix [rows][K] through the Softcap epilogue: the logits are the bits the stored
+// product gives under the cap kernel (what the separate pass wrote), the matrix's rows past the vocabulary stay as they
+// were, a row is the same whatever the window's width, and the whole is against the double reference.
+void head_softcap(int T, int64_t rows, int64_t n, int64_t K, std::mt19937& g) {
+    namespace np = basalt::kernels::nvfp4p;
+    constexpr float mult = 0.673f, cap = 30.f;
+    std::normal_distribution<float> nd;
+    std::vector<uint8_t> w((size_t) np::bytes(rows, K));
+    const size_t so = np::scale_offset(rows, K);
+    for (size_t i = 0; i < so; ++i) w[i] = (uint8_t) g();
+    for (size_t i = so; i < w.size(); ++i) w[i] = (uint8_t) (g() % 0x7f);   // positive, finite scales
+    std::vector<float> x((size_t) T * K);
+    for (auto& v : x) v = nd(g);
+    uint8_t* d_w = up(w);
+    float* d_x = up(x);
+    void* act;
+    cudaMalloc(&act, wg::act_bytes(K));
+    wg::pack(d_x, K, K, T, act, nullptr);
+    float* d_raw = zeros<float>((size_t) T * rows);
+    float* d_ref = zeros<float>((size_t) T * n);
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4, c.K = K, c.n = 1;
+    c.m[0] = {d_w, rows, nullptr, d_raw, rows};
+    size_t p, t;
+    wg::workspace_need(c, p, t);
+    wg::Workspace ws;
+    ws.partial_floats = p, ws.tickets_n = t;
+    cudaMalloc(&ws.partial, p * 4);
+    cudaMalloc(&ws.tickets, t * 4);
+    cudaMemset(ws.tickets, 0, t * 4);
+    wg::gemm(c, act, T, ws, nullptr);   // the product as Store leaves it
+    ref_softcap<<<dim3((unsigned) ((n + 255) / 256), T), 256>>>(d_raw, (int) rows, (int) n, mult, cap, d_ref);
+    const std::vector<float> raw = down(d_raw, (size_t) T * rows);
+    const std::vector<float> ref = down(d_ref, (size_t) T * n);
+    std::vector<float> fill((size_t) T * rows, -12345.f);
+    float* d_out = up(fill);
+    c.epi = wg::Epilogue::Softcap, c.softcap_mult = mult, c.softcap_cap = cap;
+    c.m[0].y = d_out, c.m[0].ld_y = n;
+    wg::gemm(c, act, T, ws, nullptr);
+    char what[96];
+    std::snprintf(what, sizeof what, "head softcap epilogue == store then the cap kernel, %d rows", T);
+    ok(what, T, ref.data(), d_out, (size_t) T * n * 4);
+    const std::vector<float> out = down(d_out, (size_t) T * rows);
+    int touched = 0;
+    for (int r = 0; r < T; ++r)
+        for (int64_t i = n; i < rows; ++i) touched += out[(size_t) r * rows + i] != -12345.f;
+    std::printf("%s head softcap leaves the matrix's rows past the vocabulary untouched\n", touched ? "FAIL" : "ok  ");
+    fails += touched != 0;
+    // the double reference: the planes' values times the packed (bf16) activations, the cap in double
+    const auto hb = down((const uint16_t*) act, (size_t) T * K);
+    const int64_t step = rows > 4096 ? 503 : 1;
+    double worst_abs = 0, worst_rel = 0;
+    for (int r = 0; r < T; ++r)
+        for (int64_t i = 0; i < n; i += step) {
+            const uint8_t* code = w.data() + (size_t) i * (K / 2);
+            double s = 0;
+            for (int64_t k = 0; k < K; ++k) {
+                const uint8_t sc = w[so + (size_t) np::scale_index(i, k / 16, K)];
+                const double v = (double) e2m1((k & 1) ? code[k / 2] >> 4 : code[k / 2] & 15) * (double) e4m3(sc);
+                union { uint32_t u; float f; } bf;
+                bf.u = (uint32_t) hb[(size_t) r * K + k] << 16;
+                s += v * (double) bf.f;
+            }
+            const double want = (double) cap * std::tanh(s * (double) mult / (double) cap);
+            const double got = out[(size_t) r * rows + i], store = raw[(size_t) r * rows + i];
+            worst_abs = std::max(worst_abs, std::fabs(got - want));
+            worst_rel = std::max(worst_rel, std::fabs(got - want) / std::max(std::fabs(store), 1e-30));
+        }
+    const bool close = worst_rel < 1e-4;
+    std::printf("%s head softcap vs double: max abs %.3g, rel %.3g%s\n", close ? "ok  " : "FAIL", worst_abs, worst_rel, close ? "" : "  FAIL");
+    fails += !close;
+    // a row's bits do not depend on the window's width: the first rows of the wide window are a narrow window's
+    int differ = 0;
+    for (int t : {1, 2, 3, 5, 8, 16})
+        if (t < T) {
+            std::vector<float> x2(x.begin(), x.begin() + (size_t) t * K);
+            float* d_x2 = up(x2);
+            wg::pack(d_x2, K, K, t, act, nullptr);
+            cudaMemset(d_out, 0xFF, (size_t) t * rows * 4);
+            wg::gemm(c, act, t, ws, nullptr);
+            const std::vector<float> narrow = down(d_out, (size_t) t * n);
+            differ += std::memcmp(narrow.data(), out.data(), (size_t) t * n * 4) != 0;
+            cudaFree(d_x2);
+        }
+    std::printf("%s head softcap rows bitwise across window widths\n", differ ? "FAIL" : "ok  ");
+    fails += differ != 0;
+    cudaFree(d_w);
+    cudaFree(d_x);
+    cudaFree(act);
+    cudaFree(d_raw);
+    cudaFree(d_ref);
+    cudaFree(d_out);
+    cudaFree(ws.partial);
+    cudaFree(ws.tickets);
+}
+
 }  // namespace
 
 int main() {
@@ -304,6 +420,9 @@ int main() {
     softcap(3, 777, 789, 0, g);
     softcap(5, 1024, 1025, 0, g);
     softcap(2, 1024, 1024, 1, g);
+    head_softcap(64, 202112, 202048, 6656, g);   // the head at a full batch window, at one row
+    head_softcap(1, 202112, 202048, 6656, g);
+    head_softcap(16, 1024, 1000, 2048, g);
     merge(16, 2048, 8184, mg::KvType::I8, g);   // the path straddles the end of the ring
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));

@@ -271,9 +271,7 @@ void Session::split_head_body(int rows, int head, float* logits) {
     bk::copy_from_mapped(x.xn + (size_t) (rows - head) * E, sp.ret + (size_t) (rows - head) * E, (int64_t) head * E, stream_);
     bk::PdlScope pdl(true, true);
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
-    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    head_logits(x, m_.head(), head, x.act, x.hraw, logits, stream_);
 }
 
 // A later card: the rows of the card before it, its layers, the rows on to the next card or (the last) back to the main one.
@@ -488,13 +486,11 @@ bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) 
             bk::copy_from_mapped(sp.head_xn, pc.ret, (int64_t) pc.head * E, hst);
             bk::PdlScope pdl(true, true);
             wg::pack(sp.head_xn, E, E, pc.head, sp.head_act, hst);
-            const Mat& hm = m_.head();
             Shared proxy;
             proxy.mx_in = sp.head_mx_in;
             proxy.mx_q = sp.head_mx_q;
             proxy.ws = sp.head_ws;
-            product(proxy, hm, sp.head_hraw, hm.rows, pc.head, sp.head_act, hst);
-            softcap_rows(sp.head_hraw, hm.rows, pc.head, g_.n_vocab, g_.out_mult, g_.softcap, pc.blog, hst);
+            head_logits(proxy, m_.head(), pc.head, sp.head_act, sp.head_hraw, pc.blog, hst);
         }
         if (pc.commit)
             batch_commit(v, pc.dacc, sp.head_act, sp.head_dk, sp.head_dv, pc.cpos, pc.io0, &sp.head_ws);

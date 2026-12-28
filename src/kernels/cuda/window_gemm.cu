@@ -465,6 +465,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
+    if (c.epi == Epilogue::Softcap && (c.fmt != Format::Nvfp4 || c.n != 1 || c.m[0].ld_y <= 0 || c.m[0].ld_y > c.m[0].rows))
+        refuse("a softcap head is one NVFP4 matrix capped over at most its rows", c);
     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);
@@ -517,6 +519,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     a.cps = p.cps;
     a.nchunks = p.nchunks;
     a.epi = (int) c.epi;
+    a.softcap_mult = c.softcap_mult;
+    a.softcap_cap = c.softcap_cap;
     a.act = (const uint16_t*) act;
     a.act_out = (uint16_t*) c.act_out;
     a.partial = ws.partial;

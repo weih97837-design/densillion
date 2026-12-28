@@ -49,6 +49,7 @@ struct Args {
     int n;
     int64_t K, part_rows;
     int T, tiles, ks, cps, nchunks, epi;
+    float softcap_mult, softcap_cap;   // Softcap
     int groups;            // kRows-row groups of the T rows: group j is rows 64j .. 64j + 63, with its own workspace part
     const uint16_t* act;   // bf16 rows
     uint16_t* act_out;     // SwiGLU: h as the next product's bf16 rows ([16][rows]), or null
@@ -577,6 +578,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             const float sc = a.scale[mat] ? *a.scale[mat] : 1.0f;
             float* y = a.y[mat];
             const int64_t ld = a.ld_y[mat];
+            const float sc_mult = a.softcap_mult, sc_cap = a.softcap_cap;   // Softcap: 1 / cap rounded once, as the cap is applied
+            const float sc_inv = a.epi == (int) Epilogue::Softcap ? 1.0f / a.softcap_cap : 0.f;
             // Choose the output operation once for a tensor-copy tile. The cooperative kernels use fewer
             // registers in wide windows when the operation stays in the loop.
             auto write = [&](int epi) {
@@ -598,6 +601,12 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                                     __fadd_rn(__bfloat162float(__ushort_as_bfloat16(*d16)), __fmul_rn(acc[mt][t][j], sc))));
                                 continue;
                             }
+                            if constexpr (TM) {   // the head's softcap runs on the tensor-copy kernels; a matrix row past ld_y is padding
+                                if (epi == (int) Epilogue::Softcap) {
+                                    if (r < ld) y[cg * ld + r] = sc_cap * tanhf(v * sc_mult * sc_inv);
+                                    continue;
+                                }
+                            }
                             float* dst = y + cg * ld + r;
                             // Add, pinned as the compiler contracted it: one tile of columns rounds the product, then
                             // adds; wider tiles fuse the two (a row's bits differ between the widths)
@@ -612,6 +621,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                 write((int) Epilogue::AddBf16);
             } else if (a.epi == (int) Epilogue::Add) {
                 write((int) Epilogue::Add);
+            } else if (a.epi == (int) Epilogue::Softcap) {
+                write((int) Epilogue::Softcap);
             } else {
                 write((int) Epilogue::Store);
             }

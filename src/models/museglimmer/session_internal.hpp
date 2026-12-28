@@ -358,6 +358,9 @@ private:
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
     void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);
+    // the head over the last `head` rows of `act` (window_gemm.hpp's packed normed states) into the logits ([head][n_vocab],
+    // a row times out_mult and softcapped); `raw` takes an 8-bit pack's raw head rows, which softcap_rows then caps
+    void head_logits(const Shared& x, const Mat& hm, int head, const void* act, float* raw, float* logits, cudaStream_t st);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
