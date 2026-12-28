@@ -3,6 +3,7 @@
 // counts match cells_bytes, restore_quark_cells accepts it, and a bad geometry is refused. Needs a pack and a GPU;
 // exits 77 without either. This round does not run the GPU.
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -69,6 +70,9 @@ int main(int argc, char** argv) {
     check(!saved.empty(), "saved image is non-empty");
     check(saved.front().format == 0x514701, "saved payload carries the 0x514701 tag");
     check(saved.front().cells == positions, "saved cells == positions");
+    check(mg::quark_blocks(positions) > 0, "sealed records are non-empty for this geometry");
+    check(saved.front().k.size() > 0 && saved.front().v.size() > 0 && saved.front().v_scale.size() > 0, "sink and dense tail buffers are non-empty");
+    check(saved.front().k_scale.size() == sizeof(int64_t) * 2, "image header carries positions and sealed");
     size_t bytes = 0;
     for (const auto& kv : saved) bytes += kv.k.size() + kv.v.size() + kv.k_scale.size() + kv.v_scale.size();
     check(bytes == s.cells_bytes(positions), "saved byte count matches cells_bytes");
