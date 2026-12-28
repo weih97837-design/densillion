@@ -823,3 +823,78 @@ class ParallelSlots(test_parallel.ParallelCase):
         for s in range(writers):
             self.assertEqual(drafts[s][0], rounds)
         self.assertEqual(ProcessEngine.slot_drafts, {})
+
+
+class TwelveSlots(test_parallel.ParallelCase):
+    """--max-running 12 through the real ProcessEngine and Service, the fake engine behind them: twelve requests decode
+    together in the twelve slots, and a thirteenth that arrives meanwhile waits in the engine's slot line for one of them
+    to end. It is the server's admission over the engine protocol that is checked here; whether the engine's twelve slots
+    advance together is the engine's own (a GPU run: tools/batch_identity.py)."""
+
+    LONG = "ok, " + "la " * 15 + "done."
+
+    def test_twelve_decode_together_and_the_thirteenth_waits_for_a_slot(self):
+        # a continuous engine, as a model with a KV pool is: every request runs in a slot, a lone one too
+        self.start(12, multi=1, slot_cache=True, continuous=True)
+        e = self.engine
+        self.assertEqual(e.batch, 12)
+        m = self.get("/metrics")
+        self.assertEqual((m["engine"]["batch_slots_asked"], m["engine"]["batch_slots_granted"]), (12, 12))
+        self.assertEqual((m["live"]["slots"]["total"], m["live"]["slots"]["active"]), (12, 0))
+        self.assertEqual(len(self.get("/slots")), 12)
+        out, errors = {}, []
+
+        def go(text):
+            try:
+                out[text] = self.chat(text, max_tokens=64)["choices"][0]["message"]["content"]
+            except Exception as ex:   # noqa: BLE001 - reported below
+                errors.append(ex)
+
+        twelve = [f"LONGREPLY please {i}" for i in range(12)]    # 60 tokens each, one a window: about 1.2 s a request
+        threads = [threading.Thread(target=go, args=(t,)) for t in twelve]
+        for th in threads:
+            th.start()
+        deadline = time.monotonic() + 30
+        active = 0
+        while sum(e.slot_busy) < 12 and time.monotonic() < deadline:
+            time.sleep(0.005)
+            active = max(active, self.get("/metrics")["live"]["slots"]["active"])
+        self.assertEqual(sum(e.slot_busy), 12, "the twelve requests hold the twelve slots together")
+        self.assertEqual([b for b, busy in enumerate(e.slot_busy) if busy], list(range(12)))
+        active = max(active, self.get("/metrics")["live"]["slots"]["active"])
+        self.assertEqual(active, 12, "/metrics showed twelve active slots")
+        # the thirteenth arrives while the twelve decode
+        thirteen = "thirteenth, waiting for a slot"
+        thirteenth = threading.Thread(target=go, args=(thirteen,))
+        thirteenth.start()
+        deadline = time.monotonic() + 10
+        while len(e.admission) < 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(len(e.admission), 1, "the thirteenth waits in the engine's slot line")
+        self.assertTrue(thirteenth.is_alive())
+        self.assertEqual(sum(e.slot_busy), 12, "still twelve slots busy: no thirteenth running slot")
+        slots = self.get("/metrics")["live"]["slots"]
+        self.assertEqual((slots["total"], slots["active"]), (12, 12), slots)
+        self.assertGreaterEqual(slots["queue_depth"], 1, slots)
+        concurrency = self.get("/v1/status")["concurrency"]
+        self.assertEqual((concurrency["serving"], concurrency["requested"], concurrency["running"]), (12, 12, 12), concurrency)
+        self.assertGreaterEqual(concurrency["queued"], 1, concurrency)
+        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()].count("BGEN"), 12, "nothing admitted for it yet")
+        for th in threads + [thirteenth]:
+            th.join(60)
+        self.assertEqual(errors, [])
+        self.assertEqual([out[t] for t in twelve], [self.LONG] * 12)
+        self.assertEqual(out[thirteen], "ok, done.")
+        self.assertFalse(any(e.slot_busy))
+        # BGEN <slot> <prompt> <slots active at this admission>: the first twelve went to twelve slots, each finding the
+        # ones before it active (0..11); the thirteenth found at most eleven, so one of the twelve had ended
+        admissions = [x.split() for x in self.log.read_text().splitlines() if x.startswith("BGEN")]
+        self.assertEqual(len(admissions), 13, admissions)
+        self.assertEqual(sorted(int(x[1]) for x in admissions[:12]), list(range(12)), admissions)
+        self.assertEqual(sorted(int(x[3]) for x in admissions[:12]), list(range(12)), admissions)
+        self.assertLessEqual(int(admissions[12][3]), 11, admissions)
+        # every request recorded its own row (the twelve long replies and the thirteenth's short one); nothing is left
+        with self.svc.status_lock:
+            self.assertEqual(sorted(r["output_tokens"] for r in self.svc.history), [10] + [len(self.LONG) + 1] * 12)
+            self.assertEqual(self.svc.live_reqs, {})
+            self.assertFalse(self.svc.status["busy"])

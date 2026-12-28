@@ -529,6 +529,41 @@ int run_batch_plan_test() {
         const Groups g = batch_groups(big, 16);
         check(g == Groups({{0}, {1, 3}, {2}}), "oversized windows run alone and are never dropped");
     }
+    {
+        // A round of 12 slots (a 64-row cap): every slot gets a row, the shares fill the cap, and the first-fit groups
+        // hold all 12 windows in one batch, so one pass serves the whole round
+        constexpr int kSlots = 12, kCap = 64;
+        Joint twelve((size_t) kSlots);
+        for (int i = 0; i < kSlots; ++i) twelve[(size_t) i] = {0.9 / (i + 1), 0.5 / (i + 1), 0.3 / (i + 1)};
+        const Rows plain = batch_shares(twelve, kCap);
+        const Rows confident = batch_confident_shares(twelve, kSlots, kCap);
+        const Rows wide((size_t) kSlots, 16);   // each slot's whole 16-row draft window
+        const Rows fair = batch_fair_shares(wide, kCap);
+        bool twelve_ok = plain.size() == kSlots && confident.size() == kSlots && fair.size() == kSlots;
+        int plain_sum = 0, confident_sum = 0, fair_sum = 0, fair_lo = kCap, fair_hi = 0;
+        for (int i = 0; i < kSlots && twelve_ok; ++i) {
+            const size_t s = (size_t) i;
+            twelve_ok = twelve_ok && plain[s] >= 1 && confident[s] >= 1 && fair[s] >= 1 && fair[s] <= wide[s];
+            plain_sum += plain[s];
+            confident_sum += confident[s];
+            fair_sum += fair[s];
+            fair_lo = std::min(fair_lo, fair[s]);
+            fair_hi = std::max(fair_hi, fair[s]);
+        }
+        check(twelve_ok && plain_sum == kCap, "12 slots: the plain shares give every slot a row and fill the cap");
+        check(twelve_ok && confident_sum <= kCap, "12 slots: the confident shares keep a row a slot within the cap");
+        check(twelve_ok && fair_sum == kCap && fair_hi <= fair_lo + 1, "12 slots: 16-row windows share the cap within a row of each other");
+        const Groups gc = batch_groups(confident, kCap), gf = batch_groups(fair, kCap);
+        check(twelve_ok && sound(confident, gc, kCap) && gc.size() == 1 && gc[0].size() == kSlots,
+              "12 slots: one batch window holds every slot's confident share, and nothing more");
+        check(twelve_ok && sound(fair, gf, kCap) && gf.size() == 1 && gf[0].size() == kSlots,
+              "12 slots: one batch window holds every slot's fair share, and nothing more");
+        check(full_window_rows(kCap, kSlots) >= 1, "12 slots: a full draft round leaves every slot a row");
+        // the same windows as a round of one row a slot (a drafter off, or past the one-row slot count) pack the same way
+        const Rows one((size_t) kSlots, 1);
+        const Groups g1 = batch_groups(one, kCap);
+        check(sound(one, g1, kCap) && g1.size() == 1 && g1[0].size() == kSlots, "12 slots: one row a slot is one batch");
+    }
 
     bool all = true;
     for (int cap : {4, 9, 16})

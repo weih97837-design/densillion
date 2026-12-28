@@ -8,6 +8,7 @@ import io
 import json
 import socket
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -261,6 +262,52 @@ class SeveralSlots(SlotLimits):
         self.finish(running + waiting)
         self.assertEqual({k: v[0] for k, v in replies.items()}, {"run0": 200, "run1": 200, "q1": 200})
         self.assertEqual(self.router.refused, {"full": 1, "timeout": 0})
+
+
+class TwelveSlotsNoLimit(SlotLimits):
+    """--max-running 12 with no queue limit: the router takes no place in the slot line. Fifteen requests all answer 200,
+    none is refused, and the slot cap is the engine's own admission (test_parallel_slots.TwelveSlots runs it)."""
+
+    def setUp(self):
+        super().setUp()
+        self.engines["A"].batch = 12                            # --max-running 12
+
+    def test_fifteen_requests_all_answer_and_none_is_refused(self):
+        running, replies = self.hold(n=12)
+        self.assertEqual(self.engines["A"].generating, 12)
+        waiting = [self.chat_later("A", replies, f"w{i}") for i in range(3)]
+        self.wait_until(lambda: self.engines["A"].generating == 15)
+        time.sleep(0.1)
+        self.assertEqual(self.queued(), [])                     # no limit set: no router place
+        self.finish(running + waiting)
+        self.assertEqual({k: v[0] for k, v in replies.items()},
+                         {**{f"run{i}": 200 for i in range(12)}, "w0": 200, "w1": 200, "w2": 200})
+        self.assertEqual(self.router.refused, {"full": 0, "timeout": 0})
+
+
+class TwelveSlotsQueueFull(SlotLimits):
+    """--max-running 12 with max-queue 1: the thirteenth waits at the router for a slot, a fourteenth is answered 429 at
+    once, and the twelve running are not touched."""
+
+    MAX_QUEUE = 1
+
+    def setUp(self):
+        super().setUp()
+        self.engines["A"].batch = 12                            # --max-running 12
+
+    def test_twelve_run_one_waits_and_the_fourteenth_gets_429(self):
+        running, replies = self.hold(n=12)
+        waiting = self.queue_up("A", replies, ["q1"])
+        status, text, headers = self.raw("/v1/chat/completions", {**ROUTES["/v1/chat/completions"], "model": "A"})
+        self.assertEqual((status, headers.get("Retry-After")), (429, "5"))
+        self.assertEqual(json.loads(text)["error"]["code"], "rate_limit_exceeded")
+        self.assertEqual(self.engines["A"].generating, 12)     # the twelve keep running
+        self.assertEqual(self.router.refused, {"full": 1, "timeout": 0})
+        self.assertEqual(self.queued(), ["A"])
+        self.assertIn("[server] queue    full: A refused, 1 waiting (max-queue)", self.out.getvalue())
+        self.finish(running + waiting)
+        self.assertEqual({k: v[0] for k, v in replies.items()}, {**{f"run{i}": 200 for i in range(12)}, "q1": 200})
+        self.assertEqual(self.queued(), [])
 
 
 class SwapThenSlot(SlotLimits):
