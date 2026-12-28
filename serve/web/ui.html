@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Densillion v1.0.0 | Native QuarkKV for NVIDIA Blackwell</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
+<link rel="stylesheet" href="web/ui.css">
+<script src="web/logs.js" defer></script>
+<script src="web/ui.js" defer></script>
+<script src="web/ui-views.js" defer></script>
+<script src="web/ui-chat.js" defer></script>
+<script src="web/ui-monitor.js" defer></script>
+</head>
+<body>
+
+<aside class="side">
+  <a class="brand" href="#overview"><img src="web/logo.png" alt="Densillion"></a>
+  <nav class="nav" aria-label="Sections">
+    <a href="#overview" data-v="overview"><svg viewBox="0 0 16 16"><path d="M2 2h5v5H2zM9 2h5v5H9zM2 9h5v5H2zM9 9h5v5H9z"/></svg><span>Overview</span></a>
+    <a href="#slots" data-v="slots"><svg viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/></svg><span>Slots</span></a>
+    <a href="#hardware" data-v="hardware"><svg viewBox="0 0 16 16"><path d="M4 4h8v8H4zM6 1v3M10 1v3M6 12v3M10 12v3M1 6h3M1 10h3M12 6h3M12 10h3"/></svg><span>Hardware</span></a>
+    <a href="#requests" data-v="requests"><svg viewBox="0 0 16 16"><path d="M2 5h10l-3-3M14 11H4l3 3"/></svg><span>Requests</span></a>
+    <a href="#logs" data-v="logs"><svg viewBox="0 0 16 16"><path d="M3 2h10v12H3zM5.5 5.5h5M5.5 8h5M5.5 10.5h3"/></svg><span>Logs</span><em id="warns" hidden></em></a>
+    <a href="#chat" data-v="chat"><svg viewBox="0 0 16 16"><path d="M2 3h12v8H7l-3.5 3V11H2z"/></svg><span>Chat</span></a>
+  </nav>
+  <dl class="facts">
+    <div><dt>Address</dt><dd id="host"></dd></div>
+    <div><dt>Context per slot</dt><dd id="f-ctx">-</dd></div>
+    <div><dt>Uptime</dt><dd id="f-up">-</dd></div>
+  </dl>
+</aside>
+
+<div class="page">
+  <header class="bar">
+    <h1 id="title">Overview</h1>
+    <span class="grow"></span>
+    <span class="modelname" id="model"></span>
+    <select id="models" aria-label="Model" hidden></select>
+    <span class="pill" id="state" data-s="offline">Connecting</span>
+    <button type="button" class="btn" id="unload" hidden>Unload</button>
+  </header>
+  <div class="progress" id="pbar" hidden><i></i></div>
+
+  <form class="auth" id="auth" hidden>
+    <label for="key">API key</label>
+    <input id="key" type="password" autocomplete="off" placeholder="Required by this server">
+    <button class="btn primary">Connect</button>
+  </form>
+
+  <main>
+    <section class="view" id="v-overview" hidden></section>
+    <section class="view" id="v-slots" hidden></section>
+    <section class="view" id="v-hardware" hidden></section>
+
+    <section class="view requests" id="v-requests" hidden>
+      <div class="mon">
+        <section class="mon-idx" aria-label="Requests">
+          <input id="search" type="search" autocomplete="off" aria-label="Filter requests" placeholder="Filter by id, path or model">
+          <div class="mon-tools-row">
+            <div class="tog" id="mfilter" role="group" aria-label="Show">
+              <button type="button" data-f="all" aria-pressed="true">All <em id="n-all"></em></button>
+              <button type="button" data-f="active" aria-pressed="false">Active <em id="n-active"></em></button>
+              <button type="button" data-f="error" aria-pressed="false">Errors <em id="n-error"></em></button>
+            </div>
+            <button type="button" class="btn" id="clear">Clear all</button>
+          </div>
+          <div class="mon-list" id="rows" role="listbox" aria-label="Requests"></div>
+          <p class="mon-foot" id="foot"></p>
+        </section>
+        <article class="mon-read" id="read" aria-label="Request">
+          <div class="mon-none" id="empty"></div>
+          <div class="mon-page" id="sel" hidden>
+            <div class="mon-col">
+              <button type="button" class="mon-back" id="back">Requests</button>
+              <div class="mon-kick" id="d-kick"></div>
+              <nav class="tabs" aria-label="Request content">
+                <div id="mtabs" role="tablist"></div>
+                <span class="grow"></span>
+                <button type="button" class="jump" id="copy">Copy</button>
+              </nav>
+              <div id="d-body"></div>
+              <p class="mon-colo" id="d-colo"></p>
+            </div>
+            <dl class="mon-side" id="d-side"></dl>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="view logs" id="v-logs" hidden>
+      <div class="card logcard">
+        <div class="loghead">
+          <span class="muted" id="log-status">Connecting</span>
+          <span class="grow"></span>
+          <div class="tog" id="lfilter" role="group" aria-label="Log level">
+            <button type="button" data-f="all" aria-pressed="true">All</button>
+            <button type="button" data-f="warn" aria-pressed="false">Warnings</button>
+          </div>
+          <button type="button" class="btn" id="jump" hidden>Jump to latest</button>
+        </div>
+        <div id="log" role="log" aria-live="off" tabindex="0"></div>
+      </div>
+    </section>
+
+    <section class="view" id="v-chat" hidden></section>
+  </main>
+</div>
+
+<dialog id="pricing-dlg" class="dlg">
+  <form method="dialog">
+    <h3>Pricing and totals</h3>
+    <p class="muted">Rates in US dollars per million tokens, used for the cost shown on Overview.</p>
+    <label>Input<input id="p-in" type="number" min="0" step="any"></label>
+    <label>Output<input id="p-out" type="number" min="0" step="any"></label>
+    <label>Cache write<input id="p-cw" type="number" min="0" step="any" placeholder="as input"></label>
+    <label>Cache hit<input id="p-ch" type="number" min="0" step="any" placeholder="as input"></label>
+    <p class="muted" id="p-msg" role="status"></p>
+    <div class="row">
+      <button type="button" class="btn" id="p-reset">Reset totals</button>
+      <span class="grow"></span>
+      <button type="submit" class="btn">Close</button>
+      <button type="button" class="btn primary" id="p-save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+</body>
+</html>

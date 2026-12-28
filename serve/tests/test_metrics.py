@@ -225,8 +225,15 @@ class Http(unittest.TestCase):
                 pages[path] = r.read()
         self.assertEqual(len(set(pages.values())), 1)        # one document, whichever URL
         body = pages["/"]
-        for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
+        # Densillion original monitor UI (compat entry) must be served on / and /api-monitor.
+        for part in (b"web/ui-monitor.js", b"web/ui.css", b"web/logo.png", b'data-v="requests"', b'data-v="chat"'):
             self.assertIn(part, body)
+        # Upstream console remains available as explicit compat route.
+        with urllib.request.urlopen(self.base + "/console", timeout=10) as r:
+            self.assertEqual(r.status, 200)
+            console = r.read()
+        for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
+            self.assertIn(part, console)
 
     def test_monitor_keeps_timings_with_the_request_that_ran(self):
         body = {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
@@ -239,7 +246,9 @@ class Http(unittest.TestCase):
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
             self.assertEqual(r.status, 200)
-            self.assertIn(b"monitor.js", r.read())          # the page is inert without the API, hence no auth
+            page = r.read()
+            self.assertIn(b"ui-monitor.js", page)            # Densillion original monitor UI, no auth
+            self.assertIn(b'data-v="requests"', page)
         status, body = self.call("/api/monitor")
         self.assertEqual(status, 200)
         self.assertIsInstance(body["requests"], list)       # always on: no switch and no off state

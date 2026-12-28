@@ -491,8 +491,25 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
-            if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
-                asset = web_files.page(api_script)          # api_script: split ports, before any script, where the client APIs are
+            if path == "/console":                          # upstream console kept as explicit compat route
+                asset = web_files.page(api_script)
+                if asset is None:
+                    return self._json(404, {"error": {"message": "not found"}})
+                return self._static(asset, "text/html; charset=utf-8", "no-cache",
+                                    {"Content-Security-Policy": frame_ancestors(shared.trusted_origins)})
+            if path in ("", "/api-monitor"):                # Densillion original entry (ui.html); upstream console at /console
+                ui = web_files.WEB / "ui.html"
+                if ui.is_file():
+                    if api_script:
+                        body = ui.read_bytes().replace(b"<script", api_script + b"<script", 1)
+                        asset = web_files._asset(body, ".html", None)
+                    else:
+                        asset = web_files.load(ui)
+                    if asset is None:
+                        return self._json(404, {"error": {"message": "not found"}})
+                    return self._static(asset, "text/html; charset=utf-8", "no-cache",
+                                        {"Content-Security-Policy": frame_ancestors(shared.trusted_origins)})
+                asset = web_files.page(api_script)          # fallback to upstream console when ui.html is absent
                 if asset is None:
                     return self._json(404, {"error": {"message": "not found"}})
                 return self._static(asset, "text/html; charset=utf-8", "no-cache",
