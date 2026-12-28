@@ -429,7 +429,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
         }
         for (int j = 0; j < kTaps; ++j) {
-            if (!do_taps || kTapLayers[j] != l) continue;
+            if (!do_taps || g_.draft.tap(j) != l) continue;
             if (m_.card_of(l) == 0) {
                 if (dacc) drafter_tap_into(j, x.x, rows, x.draft.dact, dacc, x.draft.dtmp, x.ws, st);
                 else drafter_tap(j, x.x, rows);

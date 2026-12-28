@@ -137,7 +137,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, Shared& main_sh, int rows, std
     // the hand-off: each later card's input (x fp32, act bf16), then the rows back, then later-card drafter taps
     const size_t x = (size_t) rows * E * 4, act = (size_t) rows * E * 2;
     int taps = 0;
-    for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(kTapLayers[j]) > 0;
+    for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(m.geo().draft.tap(j)) > 0;
     const size_t per_chain = (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
     const size_t bytes = (size_t) chains * per_chain;
     void* p = nullptr;
@@ -169,7 +169,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, Shared& main_sh, int rows, std
         if (ch == 0) ret = r;
         pipe[ch].ret = r;
         for (int j = 0; j < kTaps; ++j) {
-            if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
+            if (m.has_drafter() && m.card_of(m.geo().draft.tap(j)) > 0) {
                 float* tp = reinterpret_cast<float*>(at);
                 at += x;
                 if (ch == 0) tap[(size_t) j] = tp;

@@ -19,6 +19,16 @@ struct DraftGeometry {
     int conv_kernel = 0, conv_group = 0, rank = 0, top_k = 0;
     float eps = 1e-5f, rope_base = 0.f;
     std::vector<int> targets;   ///< the target layers whose outputs it reads, in its fc's order
+
+    /// The layer whose residual output tap j reads. `targets` as open_pack admitted it (model.hpp: the release's taps,
+    /// or in a test-fixture build the local fixture's), which is why the gather reads it and no constant of its own.
+    int tap(int j) const { return targets[(size_t) j]; }
+    /// Whether a tap follows layer `l`.
+    bool tap_after(int l) const {
+        for (int t : targets)
+            if (t == l) return true;
+        return false;
+    }
 };
 
 struct Geometry {
@@ -114,5 +124,12 @@ bool text_table(Pack& p, std::string& err);
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
 /// engine does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
+
+/// Whether `g` is, whole, the local 32-layer scheduling fixture whose drafter taps a build with
+/// BASALT_MUSEGLIMMER_TEST_FIXTURE=ON admits beside the release's (fixture_profile.cpp): its 32 layers and their window
+/// pattern, the text model's width and heads, the vocabulary, and the drafter's shape with its taps 1, 9, 17, 25, 29 —
+/// every field the loader and the gather read of it, so that nothing but that pack is taken for it. `why`: the first
+/// field that is not the fixture's. A formal build answers false for every pack: it does not run the fixture.
+bool fixture_profile(const Geometry& g, std::string& why);
 
 }  // namespace basalt::models::museglimmer

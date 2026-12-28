@@ -9,7 +9,7 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
   src/models/museglimmer/placement.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/session_quark.cpp src/models/museglimmer/session_quark_state.cpp
-  src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
+  src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp src/models/museglimmer/fixture_profile.cpp
   src/models/museglimmer/batch_draft.cpp src/models/museglimmer/places.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -48,6 +48,14 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_mx8_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_mx8_pack_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
   basalt_cpu_test(NAME museglimmer_mx8_pack COMMAND museglimmer_mx8_pack_test)
+  # the DFlash 2 drafter's taps: a formal build opens the release's 1, 13, 25, 37, 49 alone and refuses the local 32-layer
+  # fixture by name; a build with BASALT_MUSEGLIMMER_TEST_FIXTURE opens the fixture too, whole profile only (its taps
+  # 1, 9, 17, 25, 29 with its 32 layers, width, heads, vocabulary and drafter), and refuses a pack that has the taps
+  # without the rest. The admitted taps are what the geometry hands the gather. (CPU, synthetic packs of both shapes)
+  add_executable(museglimmer_draft_taps_test tests/models/museglimmer/draft_taps_test.cpp)
+  target_include_directories(museglimmer_draft_taps_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_draft_taps_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
+  basalt_cpu_test(NAME museglimmer_draft_taps COMMAND museglimmer_draft_taps_test)
   # a pack's greedy tokens and repeat bits (needs the pack in BASALT_MUSEGLIMMER_PACK and a device, else skipped)
   add_executable(museglimmer_forward_test tests/models/museglimmer/forward_test.cpp)
   target_include_directories(museglimmer_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

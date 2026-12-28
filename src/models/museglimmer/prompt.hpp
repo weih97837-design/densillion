@@ -68,8 +68,8 @@ public:
     bool unpark(std::string& err);
     /// The stream a chunk read beside decode windows runs on (the lowest priority: decode windows take the card first).
     cudaStream_t beside_stream() const { return beside_; }
-    /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
-    /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
+    /// The drafter's view of a chunk: tap j is the residual after layer g.draft.tap(j), the pack's admitted target j
+    /// (Session::drafter_tap), through its block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
     /// On a split's later card the tap's packed rows go to the main card's path (taps_to) and its block runs there, in j order.
     void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
     /// [split] A later card's taps: into the main card's activation buffer on `main_st`.

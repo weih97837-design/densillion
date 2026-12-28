@@ -1,7 +1,8 @@
 // src/models/museglimmer/drafter.hpp - Muse Glimmer's DFlash 2 drafter (the pack's dflash.* tensors, Meta's assistant
 // release: tools/convert/checkpoint_museglimmer_drafter.py) on the main card beside the model.
 //
-// Its context: the residual after each of the model's layers 1, 13, 25, 37 and 49 (the taps), per row, projected by that
+// Its context: the residual after each of the model's tap layers (the pack's target layers, DraftGeometry::targets: the
+// release's 1, 13, 25, 37 and 49; a test-fixture build's 32-layer fixture 1, 9, 17, 25 and 29), per row, projected by that
 // layer's block of the feature projection as the layer ends (fc.J, NVFP4) and summed, then normed (hidden_norm) and, per
 // drafter layer, keyed (k, k_norm, RoPE) and valued (v) into the session's ring of that layer at the row's position. Every
 // row a window reads is committed (a rejected draft's row sits at a position the next block writes before it attends),

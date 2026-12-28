@@ -46,6 +46,13 @@ option(BASALT_KV_TEST "Accept the experimental test-only --kv values in the flag
 if(BASALT_KV_TEST)
   add_compile_definitions(BASALT_KV_TEST=1)
 endif()
+# The local 32-layer Muse Glimmer scheduling fixture beside the release: its DFlash 2 drafter's taps 1, 9, 17, 25, 29
+# (src/models/museglimmer/fixture_profile.cpp). Off in shipped builds, which refuse the fixture and run the release's
+# taps 1, 13, 25, 37, 49 only; a test build opens it when the whole pack is the verified fixture's profile.
+option(BASALT_MUSEGLIMMER_TEST_FIXTURE "Open the local 32-layer Muse Glimmer test fixture beside the release" OFF)
+if(BASALT_MUSEGLIMMER_TEST_FIXTURE)
+  add_compile_definitions(BASALT_MUSEGLIMMER_TEST_FIXTURE=1)
+endif()
 # A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
 if(BASALT_NVTX)
   find_path(BASALT_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)

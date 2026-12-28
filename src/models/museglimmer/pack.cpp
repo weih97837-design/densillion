@@ -187,13 +187,21 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.gguf_kv lacks " + missing;
             return false;
         }
-        bool targets_ok = (int) d.targets.size() == kTaps;
-        for (int j = 0; targets_ok && j < kTaps; ++j) targets_ok = d.targets[(size_t) j] == kTapLayers[j];
+        bool release_taps = (int) d.targets.size() == kTaps;   // the release's taps ...
+        for (int j = 0; release_taps && j < kTaps; ++j) release_taps = d.targets[(size_t) j] == kTapLayers[j];
+        bool in_range = release_taps;                          // ... every one a layer of this pack: a tap past its last layer never fires
+        for (int j = 0; in_range && j < kTaps; ++j) in_range = d.targets[(size_t) j] >= 0 && d.targets[(size_t) j] < g.n_layers;
+        std::string fixture_why;   // a test-fixture build: the local 32-layer fixture, whole (its taps 1, 9, 17, 25, 29 are in range)
+        const bool targets_ok = in_range || fixture_profile(g, fixture_why);
         if (d.layers < 1 || d.block < 2 || d.block > kRows || d.mask_id < 0 || d.mask_id >= g.n_vocab || !targets_ok ||
             d.conv_kernel != 2 || d.conv_group < 1 || g.n_embd % d.conv_group || d.hd != 128 || d.n_kv < 1 || d.n_head % d.n_kv ||
             d.rank % 32 || d.rank < 32 || d.top_k < 1 || d.top_k > 64 || d.window < 1 || d.rope_base <= 0.f || d.eps <= 0.f) {
             err = path + ": a Muse Glimmer drafter this engine does not run (target layers 1, 13, 25, 37, 49, heads of 128, two-tap "
-                  "convolutions, blocks of at most " + std::to_string(kRows) + " rows)";
+                  "convolutions, blocks of at most " + std::to_string(kRows) + " rows";
+            if (release_taps && !in_range)
+                err += "; layer " + std::to_string(kTapLayers[kTaps - 1]) + " is not one of this pack's " + std::to_string(g.n_layers) + " layers";
+            if (!fixture_why.empty()) err += "; nor the 32-layer test fixture: " + fixture_why;
+            err += ")";
             return false;
         }
     }

@@ -472,7 +472,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         return true;
     };
     // the last layer's rows have no reader: it ends at its keys and values, and no cells are fetched for its attention
-    const bool cut_last = kv_only && l1 == g.n_layers && !(taps && tap_after(l1 - 1));
+    const bool cut_last = kv_only && l1 == g.n_layers && !(taps && g.draft.tap_after(l1 - 1));
     const auto next_global = [&](int from) {
         for (int k = from; k < l1 - (cut_last ? 1 : 0); ++k)
             if (m.layer_host_vmm(k)) return k;
@@ -626,7 +626,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (l + 1 < g.n_layers) attn_input(l + 1);
         }
         for (int j = 0; taps && j < kTaps; ++j)
-            if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+            if (g.draft.tap(j) == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }

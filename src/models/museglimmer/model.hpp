@@ -79,15 +79,12 @@ int lookup_limit(const Pools& pools, int64_t pos) {
     return limit;
 }
 
-/// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
+/// The layers whose residual outputs the release's DFlash 2 drafter reads (its target_layer_ids): tap j after layer
+/// kTapLayers[j], the 52-layer Muse Glimmer. open_pack admits a pack whose taps (DraftGeometry::targets) are exactly these,
+/// and in a build with BASALT_MUSEGLIMMER_TEST_FIXTURE=ON the local 32-layer fixture's as well (fixture_profile). The
+/// gather reads DraftGeometry::tap, never this array: what it reads is what open_pack checked.
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
-/// Whether a tap follows layer `l`.
-constexpr bool tap_after(int l) {
-    for (int j = 0; j < kTaps; ++j)
-        if (kTapLayers[j] == l) return true;
-    return false;
-}
 
 // Copying a full prefix does not pay for a short reply. Scale the minimum reply budget
 // by the fraction still missing. A warm mirror can catch up a narrow window even at the tail.
@@ -105,7 +102,7 @@ inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
     if (pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
     if (!draft) return true;
     int taps = 0;
-    for (int l : kTapLayers) taps += l >= cut.begin(1);
+    for (int l : pack.geo.draft.targets) taps += l >= cut.begin(1);   // the pack's taps, as open_pack admitted them
     return (taps - 1) * kChunk <= pack.geo.n_embd;
 }
 
