@@ -219,10 +219,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::late_edit_checkpoint: o.late_edit_checkpoint = true; break;
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
-    case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; break;
+    case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; o.conversation_cache_mib_given = true; break;
     case Flag::conversation_cache_page_lock: o.conversation_cache_page_lock = text == "on"; break;
     case Flag::conversation_cache_min_free_mib: o.conversation_cache_min_free_mib = v.number; break;
-    case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
+    case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; o.conversation_cache_disk_mib_given = true; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
     case Flag::conversation_cache_min_tokens: o.conversation_cache_min_tokens = (int) v.number; break;
     case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;

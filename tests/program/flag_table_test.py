@@ -73,6 +73,10 @@ CASES = [
     ("deepseek41", ["--ple-row-cache", "4294967296"], 2, "--ple-row-cache must fit"),
     ("-", ["--ple-row-cache", "0"], 2, "unknown argument: --ple-row-cache"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
+    ("-", [], None, "conversation_cache_mib_given=false"),                            # the tiers unset: a model's default may fill them
+    ("-", ["--conversation-cache-mib", "0"], None, "conversation_cache_mib_given=true"),  # given 0 is given: the RAM tier off
+    ("-", ["--conversation-cache-disk-mib", "131072"], None, "conversation_cache_disk_mib=131072"),
+    ("-", ["--conversation-cache-disk-mib", "0"], None, "conversation_cache_disk_mib_given=true"),   # the disk tier off
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),

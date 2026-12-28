@@ -45,5 +45,22 @@ int main() {
     check(low_vram_advice(0) == reserve && low_vram_advice(1) == reserve, "solo and pooled single slot: reserve advice only");
     check(low_vram_advice(2) == "With 2 slots loaded, try --max-running 1 first. " + reserve, "two slots: suggest one first");
     check(low_vram_advice(3) == "With 3 slots loaded, try --max-running 2 first. " + reserve, "three slots: suggest two first");
+    // the conversation cache's tiers for a KV format that defaults them: unset takes the default, given keeps its value, 0 too
+    {
+        int64_t ram = 0, disk = 0;
+        resolve_conversation_tiers(ram, false, 49152, disk, false, 131072);
+        check(ram == 49152 && disk == 131072, "tiers unset: the format's defaults, 48 GiB RAM and 128 GiB disk in MiB");
+        resolve_conversation_tiers(ram, true, 49152, disk, true, 131072);
+        check(ram == 49152 && disk == 131072, "tiers given at the defaults: kept");
+        ram = 0, disk = 0;
+        resolve_conversation_tiers(ram, true, 49152, disk, false, 131072);
+        check(ram == 0 && disk == 131072, "given 0 stays off while the other tier takes its default");
+        ram = 8192, disk = 4096;
+        resolve_conversation_tiers(ram, true, 49152, disk, true, 131072);
+        check(ram == 8192 && disk == 4096, "given values override the defaults");
+        ram = 0, disk = 0;
+        resolve_conversation_tiers(ram, false, 0, disk, false, 0);
+        check(ram == 0 && disk == 0, "a format without defaults: both tiers stay off");
+    }
     return failures != 0;
 }

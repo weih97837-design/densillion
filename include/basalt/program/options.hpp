@@ -195,6 +195,7 @@ struct CommonOptions {
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
     int64_t conversation_cache_prefault_mib = model::flag_default::conversation_cache_prefault_mib;   // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = model::flag_default::conversation_cache_mib;   // opt-in host RAM for independent conversations
+    bool conversation_cache_mib_given = false;   // --conversation-cache-mib was on the command line (0 too: off)
     bool conversation_cache_page_lock = true;
     int conversation_cache_slots = model::flag_default::conversation_cache_slots;
     int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
@@ -209,6 +210,7 @@ struct CommonOptions {
     std::string conversation_cache_dir;
     /// byte budget of the disk tier, least recently used first; above 0 turns it on
     int64_t conversation_cache_disk_mib = model::flag_default::conversation_cache_disk_mib;
+    bool conversation_cache_disk_mib_given = false;   // --conversation-cache-disk-mib was on the command line (0 too: off)
     /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
     /// its copy off the card until its files are written).  A conversation whose image is larger is not written that
     /// way: a park the RAM tier cannot hold may instead be written from the session (--conversation-cache-park-mode).

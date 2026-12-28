@@ -15,6 +15,15 @@ inline int resolve_batch_slots(int max_running, bool serve, bool pooled) {
     return serve && pooled ? 1 : 0;
 }
 
+/// The conversation cache's two tiers for a model whose KV format defaults them (its adapter's finish_flags, with the
+/// format's figures): a tier the command line gave keeps what it was given, 0 included (off); one it left out takes
+/// the default. The MiB budgets are caps on what the tiers hold, never allocations.
+inline void resolve_conversation_tiers(int64_t& ram_mib, bool ram_given, int64_t ram_default,
+                                       int64_t& disk_mib, bool disk_given, int64_t disk_default) {
+    if (!ram_given) ram_mib = ram_default;
+    if (!disk_given) disk_mib = disk_default;
+}
+
 /// What `--vram-reserve-mib` comes to on a model: the VRAM the main card leaves free.
 struct VramReserve {
     int mib = 0;
