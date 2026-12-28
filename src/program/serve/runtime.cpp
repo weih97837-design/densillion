@@ -1,4 +1,5 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
+#include "disk_tier_calibration.hpp"
 #include "state.hpp"
 #include "prompt_parts.hpp"
 
@@ -690,6 +691,7 @@ int Runtime::execute() {
     if (const int code = init_before_input()) { trace_error_dump(); return code; }
     if (const int code = init_protocol()) { trace_error_dump(); return code; }
     if (const int code = announce()) { trace_error_dump(); return code; }
+    calibrate_disk_tier(*this);   // the disk tier's read-back cost against a re-read, once per model, format and disk; never fails the start
     if (const int code = init_after_input()) { trace_error_dump(); return code; }
     const int code = run_requests();
     if (code != 0) trace_error_dump();   // the ERR path that ends the engine; a clean exit (0) dumps nothing

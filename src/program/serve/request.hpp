@@ -193,6 +193,8 @@ protected:
     Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
     double read_ms{};
+    /// A restore from disk: the ms its image's file read took, for the disk tier's calibration (0: none).
+    double disk_read_ms{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// How a held conversation and its pictures meet this prompt; `shared`: the ids the two share from the start.
     HeldMeet meets(const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;

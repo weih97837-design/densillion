@@ -10,7 +10,7 @@ add_library(serve_policy STATIC src/program/serve/batch_plan.cpp src/program/ser
 target_include_directories(serve_policy PUBLIC include)
 target_link_libraries(serve_policy PUBLIC platform warnings)
 
-add_library(serve_shared STATIC src/program/serve/commands.cpp
+add_library(serve_shared STATIC src/program/serve/commands.cpp src/program/serve/disk_tier_calibration.cpp
             src/program/serve/runtime_state.cpp
             src/program/serve/batch_round.cpp
             src/program/serve/slot_window.cpp

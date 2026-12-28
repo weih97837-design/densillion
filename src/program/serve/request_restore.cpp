@@ -1,4 +1,5 @@
 // src/program/serve/request_restore.cpp - request restore operations.
+#include "disk_tier_calibration.hpp"
 #include "err_line.hpp"
 #include "prefix_anchor.hpp"
 #include "prompt_parts.hpp"
@@ -418,6 +419,7 @@ Flow Request::restore() {
                               "dropped", de.c_str());
         } else {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            disk_read_ms = ms;   // the file read's own time: what the restore pays beyond it is the disk tier's calibration overhead
             if (incoming_kv) {
                 uint64_t kv_bytes = 0;
                 for (size_t i = 0; i < incoming_kv->layers(); ++i)
@@ -600,6 +602,7 @@ Flow Request::restore() {
     if (incoming) {
         drop_incoming();   // its running state and checkpoints are in the session now
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
+        calibration_note_restore(disk_read_ms, restore_ms);   // from disk: what it paid beyond the file read, measured
         basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
                      (long long) resume, from_live ? "live" : "checkpoint", restore_ms,
                      runtime_.conversations->size(), runtime_.conversations->bytes());
