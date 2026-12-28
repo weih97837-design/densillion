@@ -21,6 +21,9 @@ Protocol (one line each):
     `disk_whole_bytes`, `disk_read_bytes`, `disk_restored`, `disk_evicted`, `disk_dropped`, the streamed-path subset
     `disk_streamed`, `disk_streamed_bytes` and `disk_kv_in_files`, and the gate refusals `disk_refused_budget`,
     `disk_refused_volume` and `disk_refused_queue`.
+  * with the disk tier on, at the start and again when a first long read or a restore completes it: `CALIB outcome=<calibrated|reused|disk_only|fallback> reason=<none|locked|no_room|not_device_read|probe_failed|timed_out> disk_measured=N prefill_measured=N restore_overhead_measured=N fallback=N bypassed_cache=N disk_latency_ms=X disk_gbps=X prefill_tok_s=X prefill_source=<none|read|given> restore_overhead_ms=X crossover=<N|none|insufficient> max_context=N probe_bytes=N latency_samples=N passes=N key=<hex>`,
+    the cache directory's read speed measured past the OS file cache and the length from which a parked image is worth
+    the disk (none up to the context, or insufficient while a rate is not measured); never a reply line, like INFO.
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]`, a newline, then
     nbytes of raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text; pre-tokenizing starts
     afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with
@@ -96,7 +99,7 @@ from serve.engine.progress import narrate_start, start_errors, start_failure_hin
 from serve.engine.process_lines import (conversation_config, engine_line, frame_pipes,
                                         info_facts, info_kv_floors, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         print_request, request_lines, stamped_writer)
-from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_facts, request_err  # noqa: F401
+from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, calibration_facts, conversation_facts, request_err  # noqa: F401
 from serve.engine.process_control import slot_progress  # noqa: F401
 from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
@@ -176,6 +179,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
     info = _run_field("info")
     conversation = _run_field("conversation")
     conversation_totals = _run_field("conversation_totals")
+    calibration = _run_field("calibration")
     load_status = _run_field("load_status")
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
@@ -840,5 +844,6 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                         self.proc = None
                         self.ended = True
                 self.progress, self.last, self.conversation, self.conversation_totals = None, {}, {}, None
+                self.calibration = {}
         if not exited and self.proc is proc:
             raise EngineStuck("the engine is still releasing GPU/RAM; retry unloading after it exits")

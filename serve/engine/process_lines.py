@@ -66,6 +66,21 @@ def conversation_facts(line: str) -> dict:
     return facts
 
 
+def calibration_facts(line: str) -> dict:
+    """The facts of a `CALIB` line (`CALIB outcome=... reason=... disk_measured=N ... crossover=N|none|insufficient ... key=<hex>`):
+    the conversation cache's disk tier calibrated at the start and completed by a first long read or restore. Integers
+    as ints, the rates and times as floats, the words (outcome, reason, prefill_source, a crossover that is none or
+    insufficient, the scope's key) as they came."""
+    facts = {}
+    for kv in line.split()[1:]:
+        k, _, v = kv.partition("=")
+        try:
+            facts[k] = int(v)
+        except ValueError:
+            facts[k] = float(v) if k in ("disk_latency_ms", "disk_gbps", "prefill_tok_s", "restore_overhead_ms") else v
+    return facts
+
+
 def conversation_config(args: list[str]) -> dict:
     """The tiers the engine was started with, as the page reads them: `cache_mib`/`cache_slots` for the RAM tier and
     `disk_mib` for the disk tier, 0 meaning that tier is off.  An absent flag takes the engine's own default

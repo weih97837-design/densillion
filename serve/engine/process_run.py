@@ -6,7 +6,7 @@ import time
 
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.process_control import slot_progress
-from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_facts, engine_line, info_facts, log_unparsed
+from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, calibration_facts, conversation_facts, engine_line, info_facts, log_unparsed
 
 
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
@@ -29,6 +29,7 @@ class EngineRun:
         self.load_status = {}
         self.conversation = {}
         self.conversation_totals = None
+        self.calibration = {}                # the last CALIB line's facts: the disk tier's calibration
         self.console = ConsoleLines()
         self.preempts = PreemptClock()
         self.slot_q = []
@@ -118,6 +119,9 @@ class EngineRun:
                         ct["restored_tokens"] += int(facts["restored"])
                         ct["restored_ms"] += float(facts.get("restored_ms") or 0.0)
                         self.conversation_totals = ct
+                    continue
+                if line.startswith("CALIB "):             # the disk tier's calibration; never a reply line
+                    self.calibration = calibration_facts(line)
                     continue
                 if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
                     trace_q.put(line)
