@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -42,13 +43,15 @@ __global__ void compare_store_rows(mg::SegKv cache, const __half* ref, int posit
     const int cell = mg::kQuarkSink + (int) blockIdx.x / (2 * kKv);
     if (cell >= mg::kQuarkSink + positions) return;
     const int head = blockIdx.x / 2 % kKv;
-    const bool value = blockIdx.x % 2;
+    const int value = blockIdx.x % 2;
     const int lane = (int) threadIdx.x;
     __half got[4];
-    mg::quark_row4(cache, cell, kKv, head, value, true, lane, got);
+    mg::quark_row4(cache, cell, kKv, head, value != 0, true, lane, got);
     const int d = lane * 4;
     for (int j = 0; j < 4; ++j) {
-        const size_t at = ((size_t) (cell - mg::kQuarkSink) * kKv + head) * kHd + d + j;
+        // the image's first plane is the keys', the second the values': a cell's K and V rows are different records,
+        // and the dump takes the same plane, never one cell's K and V rows over each other
+        const size_t at = ((size_t) (value * positions + (cell - mg::kQuarkSink)) * kKv + head) * kHd + d + j;
         if (dump) dump[at] = got[j];
         const float a = __half2float(got[j]), b = __half2float(ref[at]);
         if (fabsf(a - b) > 0.02f * (0.5f + fabsf(b))) atomicAdd(mismatches, 1u);
@@ -154,116 +157,152 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
     mg::quark_store(hot, 0, kBlocks, kKv, ck, cv, nullptr);
     mg::quark_set_sealed(sealed_dev, mg::kQuarkSink + kPos, nullptr);
     check_at((int) 151, cudaDeviceSynchronize());
-    // the device encode's records against the host's own rotate + encode, byte for byte: a difference here names the
-    // encoder, agreement names the reader
-    {
-        std::vector<float> xkh((size_t) kBlocks * kKv * sc::BLOCK * kHd);
-        check_at((int) 156, cudaMemcpy(xkh.data(), xk, xkh.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        // the gather's rows against the fp16 cells it should have read: a difference names the gather, agreement
-        // (with the records differing at head 1 only) names the encoder's per-head handling
+    // 1) the gather's rows (keys and values) against the fp16 cells they should have read: a difference names the
+    //    gather. The device encode's records against the host's own rotate + encode of those rows, byte for byte: a
+    //    difference names the encoder. 2) The store's records against the encoder's output at their offset in the
+    //    block (every head's keys, then every head's values): a difference names the store's copy. Agreement names
+    //    the reader, asked in 3) below.
+    constexpr int kKb = sc::block_bytes(sc::key_bits(kFmt)), kVb = sc::block_bytes(sc::value_bits(kFmt));
+    const size_t floats = (size_t) kBlocks * kKv * sc::BLOCK * kHd;
+    std::vector<float> xkh(floats), xvh(floats);
+    std::vector<uint8_t> ck_host((size_t) kBlocks * kKv * kKb), cv_host((size_t) kBlocks * kKv * kVb);
+    std::vector<uint8_t> kr(ck_host.size()), vr(cv_host.size());   // the host's records of the gathered rows
+    std::vector<uint8_t> store_bytes((size_t) kBlocks * kStride);
+    check_at((int) 156, cudaMemcpy(xkh.data(), xk, floats * sizeof(float), cudaMemcpyDeviceToHost));
+    check_at((int) 157, cudaMemcpy(xvh.data(), xv, floats * sizeof(float), cudaMemcpyDeviceToHost));
+    check_at((int) 158, cudaMemcpy(ck_host.data(), ck, ck_host.size(), cudaMemcpyDeviceToHost));
+    check_at((int) 159, cudaMemcpy(cv_host.data(), cv, cv_host.size(), cudaMemcpyDeviceToHost));
+    check_at((int) 160, cudaMemcpy(store_bytes.data(), store.blocks, store_bytes.size(), cudaMemcpyDeviceToHost));
+    // the differing bytes of two records; the first one's place and both its bytes
+    auto compare_bytes = [](const uint8_t* a, const uint8_t* b, int n, int& first, int& a0, int& b0) {
+        int bad = 0;
+        first = -1;
+        for (int i = 0; i < n; ++i)
+            if (a[i] != b[i]) {
+                if (first < 0) {
+                    first = i;
+                    a0 = a[i];
+                    b0 = b[i];
+                }
+                ++bad;
+            }
+        return bad;
+    };
+    for (bool value : {false, true}) {
+        const char* name = value ? "values" : "keys";
+        const int bits = value ? sc::value_bits(kFmt) : sc::key_bits(kFmt), rb = sc::block_bytes(bits);
+        const std::vector<float>& x = value ? xvh : xkh;
+        const std::vector<uint8_t>& enc = value ? cv_host : ck_host;
+        std::vector<uint8_t>& host = value ? vr : kr;
         int gather_bad = 0;
         for (int h = 0; h < kKv; ++h)
-            for (int b = 0; b < kBlocks; ++b)
-                for (int t = 0; t < sc::BLOCK; ++t)
+            for (int b = 0; b < kBlocks; ++b) {
+                float block[sc::BLOCK * kHd];
+                for (int t = 0; t < sc::BLOCK; ++t) {
                     for (int d = 0; d < kHd; ++d) {
-                        const int p = b * sc::BLOCK + t;
-                        const float orig = __half2float(dense[(size_t) ((mg::kQuarkSink + p) * kKv + h) * kHd + d]);
-                        const float got = xkh[(size_t) ((h * kBlocks + b) * sc::BLOCK + t) * kHd + d];
-                        if (fabsf(got - orig) > 1e-3f) {
+                        const size_t at = (size_t) ((h * kBlocks + b) * sc::BLOCK + t) * kHd + d;
+                        const float orig =
+                            __half2float(dense[(size_t) ((mg::kQuarkSink + b * sc::BLOCK + t) * kKv + h) * kHd + d]);
+                        if (fabsf(x[at] - orig) > 1e-3f) {
                             if (gather_bad < 3)
-                                std::printf("gather differs: head %d block %d row %d dim %d got %.5f orig %.5f\n", h, b, t,
-                                            d, got, orig);
+                                std::printf("gather differs: %s head %d block %d row %d dim %d got %.5f orig %.5f\n", name,
+                                            h, b, t, d, x[at], orig);
                             ++gather_bad;
                         }
-                    }
-        std::printf("gather rows: %d differences of %d (%s)\n", gather_bad, kBlocks * kKv * sc::BLOCK * kHd,
-                    gather_bad == 0 ? "gather agrees with the cells" : "gather disagrees");
-        std::vector<uint8_t> ck_host((size_t) kBlocks * kKv * sc::block_bytes(sc::key_bits(kFmt)));
-        check_at((int) 177, cudaMemcpy(ck_host.data(), ck, ck_host.size(), cudaMemcpyDeviceToHost));
-        int bad_bytes = 0;
-        for (int h = 0; h < kKv; ++h) {
-            int head_bad = 0;
-            for (int b = 0; b < kBlocks; ++b) {
-                float block[sc::BLOCK * kHd];
-                for (int t = 0; t < sc::BLOCK; ++t) {
-                    for (int d = 0; d < kHd; ++d) {
-                        const size_t at = (size_t) ((h * kBlocks + b) * sc::BLOCK + t) * kHd + d;
-                        block[t * kHd + d] = xkh[at];
-                    }
-                    sc::rotate(block + t * kHd, signs.data());
-                }
-                std::vector<uint8_t> record(sc::block_bytes(sc::key_bits(kFmt)), 0xEE);
-                sc::encode_block(block, sc::key_bits(kFmt), cb.data(), record.data(), true);
-                const size_t at = (size_t) (h * kBlocks + b) * sc::block_bytes(sc::key_bits(kFmt));
-                for (size_t i = 0; i < record.size(); ++i)
-                    if (ck_host[at + i] != record[i]) ++head_bad;
-            }
-            std::printf("record bytes: head %d differing %d of %d\n", h, head_bad,
-                        kBlocks * sc::block_bytes(sc::key_bits(kFmt)));
-            bad_bytes += head_bad;
-        }
-    }
-
-    // the expected image: the same encode and decode on the host, over the gathered rows - rotate before the
-    // encode, and the codec's unrotate after the decode, as the reader's butterfly undoes the rotation
-    std::vector<float> xkh((size_t) kBlocks * sc::BLOCK * kHd), xvh(xkh.size());
-    check_at((int) 205, cudaMemcpy(xkh.data(), xk, xkh.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    check_at((int) 206, cudaMemcpy(xvh.data(), xv, xvh.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    std::vector<__half> want((size_t) kPos * kKv * kHd);
-    for (bool value : {false, true}) {
-        const int bits = value ? sc::value_bits(kFmt) : sc::key_bits(kFmt);
-        const std::vector<float>& x = value ? xvh : xkh;
-        for (int h = 0; h < kKv; ++h)
-            for (int b = 0; b < kBlocks; ++b) {
-                float block[sc::BLOCK * kHd];
-                for (int t = 0; t < sc::BLOCK; ++t) {
-                    for (int d = 0; d < kHd; ++d) {
-                        const size_t at = (size_t) ((h * kBlocks + b) * sc::BLOCK + t) * kHd + d;
                         block[t * kHd + d] = x[at];
                     }
                     sc::rotate(block + t * kHd, signs.data());
                 }
-                uint8_t record[sc::block_bytes(sc::key_bits(kFmt))];
+                uint8_t* record = host.data() + (size_t) (h * kBlocks + b) * rb;
+                std::memset(record, 0xEE, (size_t) rb);
                 sc::encode_block(block, bits, cb.data(), record, true);
-                sc::decode_block(record, bits, cb.data(), block);
+            }
+        std::printf("gather rows (%s): %d differences of %d (%s)\n", name, gather_bad, (int) floats,
+                    gather_bad == 0 ? "the gather agrees with the cells" : "the gather disagrees");
+        for (int h = 0; h < kKv; ++h) {
+            int enc_bad = 0, enc_blocks = 0, st_bad = 0, st_blocks = 0;
+            for (int b = 0; b < kBlocks; ++b) {
+                const uint8_t* e = enc.data() + (size_t) (h * kBlocks + b) * rb;
+                const uint8_t* r = host.data() + (size_t) (h * kBlocks + b) * rb;
+                const size_t store_at =
+                    (size_t) b * kStride + (value ? (size_t) kKv * kKb + (size_t) h * kVb : (size_t) h * kKb);
+                int first = -1, e0 = 0, r0 = 0;
+                const int bad = compare_bytes(e, r, rb, first, e0, r0);
+                enc_bad += bad, enc_blocks += bad != 0;
+                if (bad && enc_blocks <= 2)
+                    std::printf("encode bytes differ: %s head %d block %d byte %d (row %d): %d of %d bytes, device %02x "
+                                "host %02x\n", name, h, b, first, first / sc::code_bytes(bits), bad, rb, e0, r0);
+                const int sbad = compare_bytes(store_bytes.data() + store_at, e, rb, first, e0, r0);
+                st_bad += sbad, st_blocks += sbad != 0;
+                if (sbad && st_blocks <= 2)
+                    std::printf("store bytes differ: %s head %d block %d offset %zu byte %d: %d of %d bytes, store %02x "
+                                "encoder %02x\n", name, h, b, store_at, first, sbad, rb, e0, r0);
+            }
+            std::printf("encode bytes (%s): head %d differing %d of %d in %d blocks\n", name, h, enc_bad, kBlocks * rb,
+                        enc_blocks);
+            std::printf("store bytes (%s): head %d differing %d of %d in %d blocks\n", name, h, st_bad, kBlocks * rb,
+                        st_blocks);
+        }
+    }
+
+    // the expected image, a plane a kind: the host's own decode of its records of the gathered rows, the codec's
+    // unrotate after the decode, as the reader's butterfly undoes the rotation (the keys at 3 bits and the values at
+    // 2 bits are different images of the same cells, so each is held against its own)
+    constexpr size_t kPlane = (size_t) kPos * kKv * kHd;
+    std::vector<__half> want(2 * kPlane);
+    for (int value = 0; value < 2; ++value) {
+        const int bits = value ? sc::value_bits(kFmt) : sc::key_bits(kFmt);
+        const std::vector<uint8_t>& host = value ? vr : kr;
+        for (int h = 0; h < kKv; ++h)
+            for (int b = 0; b < kBlocks; ++b) {
+                float block[sc::BLOCK * kHd];
+                sc::decode_block(host.data() + (size_t) (h * kBlocks + b) * sc::block_bytes(bits), bits, cb.data(), block);
                 for (int t = 0; t < sc::BLOCK; ++t) {
                     sc::unrotate(block + t * kHd, signs.data());
-                    for (int d = 0; d < kHd; ++d) {
-                        const int p = b * sc::BLOCK + t;
-                        const size_t at = ((size_t) p * kKv + h) * kHd + d;
-                        want[at] = __float2half_rn(block[t * kHd + d]);
-                    }
+                    for (int d = 0; d < kHd; ++d)
+                        want[value * kPlane + ((size_t) (b * sc::BLOCK + t) * kKv + h) * kHd + d] =
+                            __float2half_rn(block[t * kHd + d]);
                 }
             }
     }
     const auto want_dev = dev.upload(want);
     auto* mismatches_dev = dev.upload(std::vector<unsigned>{0});
-    auto* dump_dev = dev.alloc<__half>((size_t) kPos * kKv * kHd);
+    auto* dump_dev = dev.alloc<__half>(2 * kPlane);
+    // the RAM store's blocks are the host's copy of the device's, as a session that spilled them by value holds them
+    std::memcpy(pinned, store_bytes.data(), store_bytes.size());
+    const char* const kStores[] = {"VRAM", "hot-ringed", "RAM-mapped"};
+    unsigned mismatches = 0;
     int round = 0;
     for (const auto& st : {store, hot, ram}) {
         check_at((int) 0, cudaMemset(mismatches_dev, 0, sizeof(unsigned)));
         mg::SegKv c{cache.k, cache.v, kCap, 0, 0, dev.upload(std::vector<mg::QuarkStore>{st})};
-        compare_store_rows<<<kPos * 2 * kKv, 32>>>(c, want_dev, kPos, mismatches_dev, round++ == 0 ? dump_dev : nullptr);
+        compare_store_rows<<<kPos * 2 * kKv, 32>>>(c, want_dev, kPos, mismatches_dev, round == 0 ? dump_dev : nullptr);
         check_at((int) 241, cudaGetLastError());
+        unsigned count = 0;
+        check_at((int) 244, cudaMemcpy(&count, mismatches_dev, sizeof count, cudaMemcpyDeviceToHost));
+        std::printf("store %s against the host's image: %u mismatching dims of %d\n", kStores[round], count,
+                    kPos * 2 * kKv * kHd);
+        mismatches += count;
+        ++round;
     }
-    unsigned mismatches = 0;
-    check_at((int) 244, cudaMemcpy(&mismatches, mismatches_dev, sizeof mismatches, cudaMemcpyDeviceToHost));
     if (mismatches) {
-        std::vector<__half> got((size_t) kPos * kKv * kHd);
+        std::vector<__half> got(2 * kPlane);
         check_at((int) 247, cudaMemcpy(got.data(), dump_dev, got.size() * sizeof(__half), cudaMemcpyDeviceToHost));
         int shown = 0;
-        for (int p = 0; p < kPos && shown < 3; ++p)
-            for (int h = 0; h < kKv && shown < 3; ++h)
-                for (int d = 0; d < kHd && shown < 3; ++d) {
-                    const float a = __half2float(got[((size_t) p * kKv + h) * kHd + d]);
-                    const float b = __half2float(want[((size_t) p * kKv + h) * kHd + d]);
-                    if (fabsf(a - b) > 0.02f * (0.5f + fabsf(b))) {
-                        std::printf("store mismatch %d/%d: cell %d dim %d got %.5f want %.5f (signs[%d]=%d)\n",
-                                    p, h, mg::kQuarkSink + p, d, a, b, d, (int) signs[d]);
-                        ++shown;
+        for (int value = 0; value < 2 && shown < 3; ++value)
+            for (int p = 0; p < kPos && shown < 3; ++p)
+                for (int h = 0; h < kKv && shown < 3; ++h)
+                    for (int d = 0; d < kHd && shown < 3; ++d) {
+                        const size_t at = value * kPlane + ((size_t) p * kKv + h) * kHd + d;
+                        const float a = __half2float(got[at]), b = __half2float(want[at]);
+                        if (fabsf(a - b) > 0.02f * (0.5f + fabsf(b))) {
+                            std::printf("store mismatch %s %d/%d: cell %d dim %d got %.5f want %.5f (signs[%d]=%d)\n",
+                                        value ? "values" : "keys", p, h, mg::kQuarkSink + p, d, a, b, d, (int) signs[d]);
+                            ++shown;
+                        }
                     }
-                }
-        std::printf("store mismatch cells: %u of %d rows x %d heads x %d dims\n", mismatches, kPos, kKv, kHd);
+        std::printf("store mismatch cells: %u of %d rows x %d heads x %d dims, keys and values apart\n", mismatches, kPos,
+                    kKv, kHd);
     }
     // the accuracy that matters: the read-back against the fp16 cells the gather encoded (the b = 3 keys and the
     // b = 2 values within their quantization error), on the plain VRAM store - independent of any host model of the
@@ -272,32 +311,61 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
         mg::SegKv c{cache.k, cache.v, kCap, 0, 0, dev.upload(std::vector<mg::QuarkStore>{store})};
         compare_store_rows<<<kPos * 2 * kKv, 32>>>(c, want_dev, kPos, mismatches_dev, dump_dev);
         check_at((int) 268, cudaGetLastError());
-        std::vector<__half> got((size_t) kPos * kKv * kHd);
+        std::vector<__half> got(2 * kPlane);
         check_at((int) 270, cudaMemcpy(got.data(), dump_dev, got.size() * sizeof(__half), cudaMemcpyDeviceToHost));
-        // the scalar codec's own measure, per block and K/V: the L2 of the read-back against the original, relative
-        // to the original's L2 (the codec test's figures: about 6% at 2 bits, about 0.5% at 3). A per-cell relative
-        // threshold would fail every small cell the quantizer rounds.
-        const float limits[2] = {0.03f, 0.09f};   // 3 bits, then 2 bits
-        for (int h = 0; h < kKv; ++h)
-            for (bool value : {false, true}) {
-                const int bits = value ? sc::value_bits(kFmt) : sc::key_bits(kFmt);
-                const float limit = value ? limits[1] : limits[0];
-                float num = 0.f, den = 0.f;
+        // 3) the device reader against the host's own decode of the store's records, the bytes the reader read, cell
+        //    by cell: a difference with the store's bytes agreeing above names the reader. The dump is fp16, so the
+        //    tolerance starts above an fp16 ulp of the host's value: the dump's rounding alone never counts.
+        for (int value = 0; value < 2; ++value) {
+            const char* name = value ? "values" : "keys";
+            const int bits = value ? sc::value_bits(kFmt) : sc::key_bits(kFmt);
+            for (int h = 0; h < kKv; ++h) {
+                int read_bad = 0;
+                for (int b = 0; b < kBlocks; ++b) {
+                    float decoded[sc::BLOCK * kHd];
+                    const size_t store_at =
+                        (size_t) b * kStride + (value ? (size_t) kKv * kKb + (size_t) h * kVb : (size_t) h * kKb);
+                    sc::decode_block(store_bytes.data() + store_at, bits, cb.data(), decoded);
+                    for (int t = 0; t < sc::BLOCK; ++t) {
+                        sc::unrotate(decoded + t * kHd, signs.data());
+                        for (int d = 0; d < kHd; ++d) {
+                            const float host_read = decoded[t * kHd + d];
+                            const float dev_read =
+                                __half2float(got[value * kPlane + ((size_t) (b * sc::BLOCK + t) * kKv + h) * kHd + d]);
+                            if (fabsf(host_read - dev_read) > 1e-3f * (0.5f + fabsf(host_read))) {
+                                if (read_bad < 3)
+                                    std::printf("reader differs: %s head %d block %d row %d dim %d device %.5f host %.5f\n",
+                                                name, h, b, t, d, dev_read, host_read);
+                                ++read_bad;
+                            }
+                        }
+                    }
+                }
+                std::printf("reader vs host decode (%s): head %d %d differing dims of %d\n", name, h, read_bad, kPos * kHd);
+            }
+        }
+        // the codec's own measure, per kind and head: the L2 of the read-back against the original, relative to the
+        // original's L2, with the host's own image under the same measure. A diagnosis, not a gate: the codec's error
+        // depends on the rows (a block common offset is carried by the block mean, independent rows are not), and the
+        // store check above is what the pass hangs on.
+        for (int value = 0; value < 2; ++value)
+            for (int h = 0; h < kKv; ++h) {
+                float num = 0.f, den = 0.f, hnum = 0.f;
                 for (int p = 0; p < kPos; ++p)
                     for (int d = 0; d < kHd; ++d) {
+                        const size_t at = value * kPlane + ((size_t) p * kKv + h) * kHd + d;
                         const float orig =
                             __half2float(dense[(size_t) ((mg::kQuarkSink + p) * kKv + h) * kHd + d]);
-                        const float back = __half2float(got[((size_t) p * kKv + h) * kHd + d]);
-                        const float e = back - orig;
-                        num += e * e;
+                        const float e = __half2float(got[at]) - orig, he = __half2float(want[at]) - orig;
+                        num += e * e, hnum += he * he;
                         den += orig * orig;
                     }
-                const float rel = std::sqrt(num) / std::sqrt(den + 1e-9f);
-                std::printf("store L2 rel (diagnosis, not a gate): %s head %d = %.4f (the codec's own level %.2f)\n",
-                            value ? "values" : "keys", h, rel, limit);
+                std::printf("store L2 rel (diagnosis, not a gate): %s head %d = %.4f, the host's own image %.4f\n",
+                            value ? "values" : "keys", h, std::sqrt(num) / std::sqrt(den + 1e-9f),
+                            std::sqrt(hnum) / std::sqrt(den + 1e-9f));
             }
     }
-    return true;
+    return mismatches == 0;
 }
 
 bool check_attention() {
