@@ -150,6 +150,7 @@ model::Result Session::restore_quark_cells(const std::vector<core::ConversationK
         return {model::Status::Error, "museglimmer: restoring the QuarkKV sealed extent failed"};
     quark_.done = sealed;
     quark_.dense_from = sealed;
+    quark_shadow_reset();   // the restored image replaces the plane's sealed prefix
     draft_reset(positions);
     stale_ = false;
     return {};

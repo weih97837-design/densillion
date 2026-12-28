@@ -1,0 +1,56 @@
+// tests/models/museglimmer/quark_shadow_plane_test.cpp - the prefill shadow plane's incremental range and
+// invalidation rules: a staged decode reuses only a sealed prefix the plane already holds, and any doubt
+// re-decodes from 0. CPU only.
+#include "basalt/models/museglimmer/kernels.hpp"
+
+#include <cstdio>
+#include <cstdint>
+
+using namespace basalt;
+namespace mg = basalt::models::museglimmer;
+
+namespace {
+
+int g_failures = 0;
+void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    if (!ok) ++g_failures;
+}
+
+}  // namespace
+
+int main() {
+    int64_t first = -1;
+    // first chunk: nothing decoded yet, decode the whole prefix
+    check(mg::quark_shadow_range(0, 0, mg::kQuarkSink, 4096, 32768, &first) && first == 0,
+          "a fresh plane decodes [0, end)");
+    // next chunk: only the sealed extent decoded last time is reusable
+    check(mg::quark_shadow_range(mg::kQuarkSink, mg::kQuarkSink, mg::kQuarkSink + mg::kQuarkBlock, 8192, 32768, &first) &&
+              first == mg::kQuarkSink,
+          "a second chunk decodes only [decoded_to, end)");
+    check(mg::quark_shadow_range(4096, 4096, 4096, 8192, 32768, &first) && first == 4096,
+          "decoded_to at the sealed extent decodes the tail only");
+    // invalidation: state past the sealed extent, or valid_end disagreeing with decoded_to, re-decodes whole
+    check(!mg::quark_shadow_range(8192, 8192, 4096, 8192, 32768, &first) && first == 0,
+          "decoded_to past the sealed extent (rewind) re-decodes from 0");
+    check(!mg::quark_shadow_range(128, 256, 4096, 8192, 32768, &first) && first == 0,
+          "valid_end != decoded_to re-decodes from 0");
+    check(!mg::quark_shadow_range(128, 128, 64, 8192, 32768, &first) && first == 0,
+          "valid_end past the sealed extent re-decodes from 0");
+    check(!mg::quark_shadow_range(-1, -1, 4096, 8192, 32768, &first) && first == 0, "a negative cursor re-decodes from 0");
+    // cap / sealed bounds: no reuse past the plane, and a sealed extent past the chunk never advances
+    check(!mg::quark_shadow_range(128, 128, 4096, 40000, 32768, &first) && first == 0,
+          "a chunk past the plane cap re-decodes from 0");
+    check(!mg::quark_shadow_range(128, 128, 9000, 8192, 32768, &first) && first == 0,
+          "a sealed extent past end is invalid");
+    check(!mg::quark_shadow_range(128, 128, 4096, 8192, 0, &first) && first == 0, "a zero cap disables the plane");
+    // cap / budget arithmetic: 32768 cells for a 28-layer, 2-head model fits 2 GiB (32 MiB a layer)
+    check(mg::quark_shadow_plane_bytes(32768, 2, 128) == uint64_t(16) << 20, "a 32768-cell plane is 16 MiB a head-pair");
+    check(mg::quark_shadow_cap(131072, 28, 2, 128) == 32768, "a long context still caps at 32768 cells");
+    check(mg::quark_shadow_cap(8192, 28, 2, 128) == 8192, "a short context caps at the context");
+    check(mg::quark_shadow_cap(32768, 64, 4, 128) == 16384, "the budget halves the cap until the planes fit 2 GiB");
+    check(mg::quark_shadow_cap(32768, 256, 8, 128) == 0, "a cap below 4096 disables the shadow plane");
+    check(mg::quark_shadow_cap(32768, 0, 2, 128) == 0, "no global layers means no shadow plane");
+    std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
+    return g_failures ? 1 : 0;
+}

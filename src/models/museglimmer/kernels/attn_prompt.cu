@@ -167,12 +167,14 @@ __global__ void __launch_bounds__(256) stage_kv_to_fp16_kernel(const uint8_t* __
                               (int) threadIdx.x);
 }
 
-// Each warp expands one logical cache row, including the unsealed FP16 range and the sink.
-__global__ void __launch_bounds__(256) stage_quark_to_fp16(SegKv cache, __half* keys, __half* values, int cells, int heads) {
+// Each warp expands one logical cache row, including the unsealed FP16 range and the sink. `first` is the
+// first logical cell of the [first, first + cells) range written at its global row in the output planes.
+__global__ void __launch_bounds__(256) stage_quark_to_fp16(SegKv cache, __half* keys, __half* values, int first, int cells,
+                                                           int heads) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
-    const int row = (int) blockIdx.x * (256 / 32) + (int) threadIdx.x / 32;
-    if (row >= cells * heads) return;
+    const int row = first * heads + (int) blockIdx.x * (256 / 32) + (int) threadIdx.x / 32;
+    if (row >= (first + cells) * heads) return;
     const int lane = (int) threadIdx.x % 32, cell = row / heads, head = row % heads;
     const bool value = blockIdx.y != 0;
     __half* out = (value ? values : keys) + (int64_t) row * HD + 4 * lane;
@@ -768,13 +770,39 @@ bool try_launch_staged_quark(const AttnPrompt& p, PromptArgs a, int rows, int G,
     const int n_kv = a.sh.n_kv;
     const size_t cell_bytes = (size_t) n_kv * HD * sizeof(__half);
     const size_t half_bytes = (size_t) end * cell_bytes;
+    // A resident shadow plane keeps its sealed prefix across chunks: decode only [decoded_to, end) into it
+    // (newly sealed blocks from their records, the unsealed tail from the dense FP16 cells, as quark_row4
+    // already does) and read the plane directly. Invalid state re-decodes the whole prefix into the plane;
+    // the state advances only when this staged decode is enqueued and the sealed extent fits the chunk.
+    if (p.shadow_use && p.shadow_k && p.shadow_v && half_bytes <= p.shadow_bytes) {
+        int64_t first = 0;
+        (void) quark_shadow_range(p.shadow_decoded_to, p.shadow_valid_end, p.shadow_sealed, end, p.shadow_cap_cells,
+                                  &first);
+        const int64_t count = end - first;
+        if (count > 0 && count <= end) {
+            const dim3 sgrid((unsigned) ((count * n_kv + 7) / 8), 2);
+            bk::launch_pdl(stage_quark_to_fp16, sgrid, dim3(256), 0, st, a.kv, static_cast<__half*>(p.shadow_k),
+                           static_cast<__half*>(p.shadow_v), (int) first, (int) count, n_kv);
+            a.kv.cap = end;
+            a.kv.quark = nullptr;
+            a.kv.k = p.shadow_k;
+            a.kv.v = p.shadow_v;
+            a.kv.cs = a.kv.vcs = (int64_t) cell_bytes;
+            if (p.shadow_sealed <= end) {
+                if (p.shadow_decoded_to_out) *p.shadow_decoded_to_out = p.shadow_sealed;
+                if (p.shadow_valid_end_out) *p.shadow_valid_end_out = p.shadow_sealed;
+            }
+            launch<(int) KvType::F16, kKeys, kStages>(a, rows, G, st);
+            return true;
+        }
+    }
     // The caller lends two equal-sized planes until the attention on this stream finishes; the layer's cells decode
     // into them once, then the direct fp16 tile path runs as it would over an fp16 cache.
     if (!p.stage_k || !p.stage_v || half_bytes > p.stage_bytes) return false;
     auto* k_out = static_cast<__half*>(p.stage_k);
     auto* v_out = static_cast<__half*>(p.stage_v);
     const dim3 sgrid((unsigned) ((end * n_kv + 7) / 8), 2);
-    bk::launch_pdl(stage_quark_to_fp16, sgrid, dim3(256), 0, st, a.kv, k_out, v_out, (int) end, n_kv);
+    bk::launch_pdl(stage_quark_to_fp16, sgrid, dim3(256), 0, st, a.kv, k_out, v_out, 0, (int) end, n_kv);
     a.kv.cap = end;
     a.kv.quark = nullptr;
     a.kv.k = k_out;

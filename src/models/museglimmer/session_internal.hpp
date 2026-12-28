@@ -314,6 +314,17 @@ private:
         uint8_t* host = nullptr;         // mapped pinned RAM backing for the sealed blocks (null when VRAM-resident)
         uint64_t host_bytes = 0;
         std::vector<QuarkStore> layers;
+        // The prompt path's resident fp16 shadow planes, one per global layer (ordinal, as `layers`): the
+        // sealed prefix decoded once, kept valid only to `valid_end`; reset on a rewind, restore, trim or
+        // park, and left empty when the cap / budget does not fit.
+        struct ShadowPlane {
+            void* k = nullptr;
+            void* v = nullptr;
+            int64_t cap_cells = 0;
+            int64_t decoded_to = 0;
+            int64_t valid_end = 0;
+        };
+        std::vector<ShadowPlane> shadow;
         float *xk = nullptr, *xv = nullptr, *cb = nullptr;   // one pass's gather rows, the codec's tables
         uint8_t *ck = nullptr, *cv = nullptr;                // one pass's encoded records
         int8_t* signs = nullptr;
@@ -321,6 +332,9 @@ private:
     bool quark_init(std::string& err);
     bool quark_advance(int64_t pos, int rows, cudaStream_t st, std::string& err);
     bool prepare_quark(int64_t pos, int rows, cudaStream_t st, std::string& err);
+    void quark_shadow_reset();
+    void quark_shadow_invalidate_before(int64_t pos);
+    std::vector<PromptPath::QuarkShadowView> quark_shadow_views();
     model::Result quark_state_refused() const;
     size_t quark_cells_bytes(int64_t positions) const;
     model::Result save_quark_cells(std::vector<core::ConversationKv>& kv, int64_t positions);
