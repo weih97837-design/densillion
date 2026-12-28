@@ -24,7 +24,7 @@ template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Shared::Role role, bool drafter, bool has_stq,
                 bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false) {
     const bool main = role == Shared::Role::Main;
-    const bool blog = main && sessions > 1;
+    const bool batch = main && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -42,7 +42,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     // capture a pointer into them with vision enabled.
     const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
     const bool drafts = role != Shared::Role::Later && drafter && g.draft.layers > 0;
-    const int64_t B = main ? (blog ? R : kRows) : 0;
+    const int64_t B = main ? (batch ? R : kRows) : 0;
     const int64_t attn = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);   // (attn_rows' groups)
     const int64_t hraw = main && !reuse ? R * g.vocab_rows() : 0;
     float* battn = nullptr;
@@ -56,7 +56,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.attn_scr = f(attn);
         s.hraw = hraw > 0 ? f(hraw) : nullptr;
     }
-    s.blog = blog ? f(R * g.n_vocab) : nullptr;
+    s.blog = main ? f(R * g.n_vocab) : nullptr;   // every window's logits: a solo window's head rows, a batch's every row
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {
         s.gu = f(2 * R * g.n_ff);
@@ -234,12 +234,13 @@ bool Session::init(std::string& err) {
     bool ok = true;
     caches_.assign((size_t) g_.n_layers, SegKv{});
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
-    // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
-    // while the session holds a conversation. On a split each card's layers from its own pool.
+    // the context, the window layers' rings side by side in one range of the ring; a drafter's rings are a fixed region,
+    // mapped while the session holds a conversation. On a split each card's layers from its own pool.
     pooled_.clear();
     pooled_.resize((size_t) m_.cut().cards());
-    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
-    if (!fixed) return false;
+    const uint64_t fixed_bytes = pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows());
+    uint8_t* fixed = fixed_bytes ? (uint8_t*) pooled_[0].add_fixed(fixed_bytes, err) : nullptr;
+    if (fixed_bytes && !fixed) return false;
     for (int card = 0; card < m_.cut().cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
@@ -306,7 +307,6 @@ bool Session::init(std::string& err) {
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
     }
-    logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());
     std::string qerr;
     if (!quark_init(qerr)) {
@@ -321,7 +321,7 @@ bool Session::init(std::string& err) {
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
-        pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
+        pool_draft_rings(g_, fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
                             {(void**) &ds_->blk_h, 4 * kRows * 4}, {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {

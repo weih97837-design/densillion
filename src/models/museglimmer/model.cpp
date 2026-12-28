@@ -61,17 +61,17 @@ const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
         return "--adapter: this pack mixes STQ and NVFP4 within one layer's MLP (ffn_gate, ffn_up, ffn_down), which takes no adapter";
     return nullptr;
 }
-uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.n_vocab * 4 + 1024; }
 uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
 }  // namespace
 
-uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows) {
-    return logits_bytes(g, rows) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0);
+// The rings alone: a session's logits are rows of the shared scratch (Shared::blog), not a region of its own.
+uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int) {
+    return drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0;
 }
 
-void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
+void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
     const uint64_t st = ring_stride(g.draft);
-    uint8_t* p = at + logits_bytes(g, rows);
+    uint8_t* p = at;
     dk.assign((size_t) g.draft.layers, nullptr);
     dv.assign((size_t) g.draft.layers, nullptr);
     for (int l = 0; l < g.draft.layers; ++l) {

@@ -294,7 +294,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     const Session* lead = static_cast<const Session*>(v.ss[0]);
-    const float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
+    float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -304,8 +304,10 @@ void Session::batch_take(const model::BatchView& v, int i) {
         else note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     }
     head_rows_ = h;
+    // the segment's head rows where the window wrote them: the window's draw and this request's copy follow on the same
+    // stream, and the reads after the window come before the next window's launch, so the blog is not written under them
+    logits_ = h > 0 ? blog + (size_t) (sg.row0 + sg.rows - h) * V : nullptr;
     if (h == 0) return;
-    cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 

@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
             next[i] = rows[i][last], next[j] = rows[j][last];
         }
     }
-    // Reject per-session row_tokens requests exceeding verify_rows() (16) before batch_take can overflow logits_.
+    // Reject per-session row_tokens requests exceeding verify_rows() (16): batch_take would point a session past its segment's rows of the shared logits.
     {
         int32_t over_tok[17];
         int32_t over_out[17] = {};

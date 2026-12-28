@@ -631,10 +631,11 @@ int main() {
                 const auto& w = wide.cards[i];
                 ask.cards[i].free = w.weights + w.workspace + w.kv + w.reserve - 1;
                 const auto narrow = plan();
-                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true, false, false, kRows, false, -1, false, true) &&
-                          narrow.cards[1].workspace == later_card_bytes(g, 1, true) &&
-                          wide.cards[0].kv - narrow.cards[0].kv == (uint64_t) 48 * g.n_vocab * 4,
-                      "one tight card retains the original cut with 16-row scratch and logits");
+                const uint64_t narrow_ws = shared_bytes(g, 0, KvType::I8, 1, true, false, false, kRows, false, -1, false, true);
+                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == narrow_ws &&
+                          narrow.cards[1].workspace == later_card_bytes(g, 1, true) && wide.cards[0].kv == narrow.cards[0].kv &&
+                          full - narrow_ws >= basalt::core::cuda_malloc_bytes((uint64_t) 48 * g.n_vocab * 4),
+                      "one tight card retains the original cut with 16-row scratch: a conversation's KV does not grow with the rows, the logits are the shared window's");
                 if (!i) {
                     auto cards = ask.req.gpus;
                     cards.diag_cut = 0, cards.main_first = true;

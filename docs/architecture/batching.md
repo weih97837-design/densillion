@@ -246,7 +246,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
 - **Cap:** 320 rows (`kBatchRows`; 16 a slot below 20 slots) and 64 slots, the segments one window holds (`kWindowSegsMax`).
 - **On the driver:** `batch_stage` stages every row's token and position, `batch_forward` runs the visits with each
   segment's caches, then the head over every row into the shared batch logits, and commits each session's drafter context
-  from its rows of the shared tap; `batch_take` copies a segment's head rows into its session's logits; `batch_draw` samples
+  from its rows of the shared tap; `batch_take` copies a segment's head rows into its session's logits (Muse Glimmer's sessions point at theirs where they lie in the shared logits, and read them before the next window writes those); `batch_draw` samples
   with the session's own sampler into its pinned picks; Mistral 5 draws a window of one row a slot in one wide sampler call
   (`batch_draw_all`) when every slot samples a list longer than 64 and shares its settings but for the seed and draw index. With experts on the CPU, `batch_stage` takes the CPU experts'
   admission and `batch_end` gives it up at the driver's sync, withholding a window the CPU experts' abort interrupted.

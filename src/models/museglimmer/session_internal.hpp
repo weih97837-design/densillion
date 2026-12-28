@@ -67,9 +67,10 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
 // returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
-// The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
-// read beside the batch windows (on the reading thread). One session runs no batch window and reads nothing beside one:
-// it has neither `side` nor the batch logits.
+// The main one holds a batch window's rows and the prompt path, and the logits of every window: a solo window writes its
+// head rows at `blog`'s start, a batch window every row there, and each session takes its rows as they lie (no copy).
+// `side` a decode window's, for a slot's short prompt chunk read beside the batch windows (on the reading thread). One
+// session runs no batch window and reads nothing beside one: it has no `side`.
 struct Shared {
     int R = kRows;
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xn = nullptr;   // [R][E]
@@ -83,7 +84,7 @@ struct Shared {
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
-    float* blog = nullptr;                                               // a batch's logits [R][V]
+    float* blog = nullptr;                                               // every window's logits [R][V] (lay_shared)
     bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
     bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
@@ -422,7 +423,7 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
-    std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
+    std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's a drafter's rings too
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows
@@ -431,6 +432,9 @@ private:
     std::map<uint64_t, std::vector<SplitGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
+    // the last window's head rows, as they lie in the main scratch's blog: a solo window's from its first row, a batch
+    // window's at its segment's last rows (batch_take). The window's own draw is queued before the window's sync; the reads
+    // after it (a redraw, the logprobs, a copy) the caller issues before it launches a window again, the next write of the blog
     float* logits_ = nullptr;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;

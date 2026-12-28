@@ -438,11 +438,11 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
                       bool kv_host_vmm = false, int kv_stage_slots = -1,
                       bool text_split = false, bool split = false);
-/// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
-/// with the drafter (`drafter`) its rings (pool_draft_rings).
+/// A session's fixed region of the pool, mapped while it holds a conversation: with the drafter (`drafter`) its rings
+/// (pool_draft_rings); its logits are rows of the shared scratch (Shared::blog), so a session without a drafter has none.
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
-/// The drafter's rings in a fixed region at `at` (its bytes past the logits): layer l's keys at [2 l], values at [2 l + 1].
-void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
+/// The drafter's rings in a fixed region at `at`: layer l's keys at [2 l], values at [2 l + 1].
+void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
