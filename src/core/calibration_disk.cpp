@@ -124,16 +124,23 @@ ProbeResult probe_disk(const std::string& cache_dir, uint64_t key, const ProbeBo
     if (!probe.allocate(piece, small, readers)) { err = "out of memory for the probe's buffers"; return ProbeResult::Failed; }
     const double t0 = pf::now_us();
     const int64_t budget_us = std::max<int64_t>(1, b.max_ms) * 1000;
-    // the write: every byte of the range, so no hole reads back as zeros the file system answers itself
+    const int prime = std::clamp(b.prime_passes, 0, 2);
+    // the write and every read pass after it move the file's bytes: the write's time so far, times the passes to come,
+    // is what the whole probe costs on this disk, so a slow disk stops the file early and keeps its place in the bound
+    const double phases = 1.0 + (double) prime + (double) passes;
     uint64_t written = 0;
     while (written < bytes) {
         fill_piece(probe.piece, piece, key ^ ((written / piece + 1) * 0x9E3779B97F4A7C15ull));
         if (!probe.file.write_all(written, probe.piece, piece, e)) { err = e; return ProbeResult::Failed; }
         written += piece;
-        if (written >= least && pf::now_us() - t0 > budget_us / 2) break;   // a slow disk: a smaller probe, not a longer wait
+        if ((pf::now_us() - t0) * phases > (double) budget_us * 0.8) break;
     }
     bytes = written;
     out.probe_bytes = bytes;
+    if (bytes < least) {
+        err = "the disk wrote " + mib(bytes) + " in its bound: slower than a probe needs";
+        return ProbeResult::TimedOut;
+    }
     const uint64_t pieces = bytes / piece;
     // the latency: small reads at piece-aligned offsets, the median of them
     std::vector<double> samples;
@@ -155,7 +162,6 @@ ProbeResult probe_disk(const std::string& cache_dir, uint64_t key, const ProbeBo
     // before the timed ones drops its time: the probe's own write is still the disk's business, a restore's read is not.
     std::vector<uint64_t> order((size_t) pieces);
     std::iota(order.begin(), order.end(), 0ull);
-    const int prime = std::clamp(b.prime_passes, 0, 2);
     auto read_pass = [&](int pass, double& bps) -> ProbeResult {
         uint64_t shuf = key ^ ((uint64_t) pass + 1) * 0xA24BAED4963EE407ull;
         for (size_t i = order.size(); i > 1; --i) std::swap(order[i - 1], order[splitmix64(shuf) % i]);
