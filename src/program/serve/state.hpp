@@ -210,6 +210,10 @@ public:
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
     /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
+    /// The RAM tier's reservation (--conversation-cache-mib): its bytes taken from the OS once the model holds its RAM and
+    /// before the guard reads what is left, page-locked unless --conversation-cache-page-lock is off. A reservation the host
+    /// or the OS refuses turns the tier off and says so; the tier is never reported on with memory it did not get.
+    void reserve_conversation_ram();
     virtual int64_t slot_context(int slot) const = 0;
     virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another

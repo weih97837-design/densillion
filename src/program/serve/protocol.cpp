@@ -134,6 +134,12 @@ bool Runtime::capture_admit(uint64_t need, basalt::core::ConversationFloor floor
     uint64_t eff_guard_floor = sample_guard_floor;
     if (eff_guard_floor == 0) (void) basalt::platform::ram_guard_level(nullptr, &eff_guard_floor);
     const auto reading = basalt::core::conversation_memory_reading(floor);
+    // The reservation's room is the tier's own: the part of the capture it holds asks the host for nothing, the floor
+    // is left free as ever.
+    if (need > 0 && conversations && conversations->enabled()) {
+        const basalt::core::ArenaFigures backing = conversations->backing();
+        if (backing.capacity > backing.used) need -= std::min<uint64_t>(need, backing.capacity - backing.used);
+    }
     const std::optional<uint64_t> avail = reading ? std::optional<uint64_t>(reading->available) : std::nullopt;
     const uint64_t eff_floor = reading ? reading->floor : floor.host;
     basalt::core::Admission a =

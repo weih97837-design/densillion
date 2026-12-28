@@ -141,6 +141,25 @@ std::string SessionRuntime::identity_words() const {
     return "quant=" + quant + " gpus=" + ids + " ";
 }
 
+void Runtime::reserve_conversation_ram() {
+    if (!conversations) return;
+    const auto t0 = Clock::now();
+    if (conversations->reserve_backing(o.conversation_cache_page_lock)) {
+        if (!conversations->enabled()) return;   // off by its budget or its slot count: nothing was asked
+        const auto f = conversations->backing();
+        const char* how = f.backing == basalt::core::ArenaBacking::Locked ? "page-locked"
+                        : f.backing == basalt::core::ArenaBacking::LargePages ? "large pages, never paged out"
+                        : "committed and written, pageable (--conversation-cache-page-lock off)";
+        basalt::log::info("basalt serve", "conversation cache: %llu MiB reserved for parked conversations, %s, in %.0f ms",
+                          (unsigned long long) (f.capacity >> 20), how,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        return;
+    }
+    basalt::log::error("basalt serve", "conversation cache: RAM tier off, its %lld MiB not reserved (%s); lower "
+                                       "--conversation-cache-mib or set it to 0",
+                       (long long) o.conversation_cache_mib, conversations->refusal().c_str());
+}
+
 int SessionRuntime::init_after_input() {
     if (!reserve_checkpoints()) return 1;
     for (auto& s : sessions_)
@@ -149,6 +168,7 @@ int SessionRuntime::init_after_input() {
             return 1;
         }
     note_free_vram();
+    reserve_conversation_ram();
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
