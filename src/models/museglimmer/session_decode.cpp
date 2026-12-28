@@ -162,6 +162,13 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = b.message;
         return false;
     }
+    // this slot's own sealing, on its own stream, before the shared window: the head is this request's, so the
+    // seal stops a lag behind what this conversation has written and nothing of the others' is sealed here
+    std::string qerr;
+    if (!prepare_quark(r.pos + r.n_tokens, 0, stream_, qerr)) {
+        err = qerr;
+        return false;
+    }
     return true;
 }
 
@@ -220,13 +227,6 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             return false;
         }
         return true;
-    }
-    std::string qerr;
-    int64_t head = 0;
-    for (int i = 0; i < v.n; ++i) head = std::max<int64_t>(head, v.reqs[i].pos + v.reqs[i].n_tokens);
-    if (!prepare_quark(head, 0, stream_, qerr)) {
-        err = qerr;
-        return false;
     }
     stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
     if (adapted_) key.push_back(1);
