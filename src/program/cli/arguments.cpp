@@ -230,6 +230,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; break;
     case Flag::checkpoint_pool_mib: o.checkpoint_pool_mib = v.number; break;
     case Flag::conversation_cache_slots: o.conversation_cache_slots = (int) v.number; break;
+    case Flag::conversation_cache_prefill_probe: o.conversation_cache_prefill_probe = (int) v.number; break;
     case Flag::conversation_cache_eviction:
         o.conversation_cache_eviction = text == "lru" ? CommonOptions::ConversationEviction::Lru : CommonOptions::ConversationEviction::Value;
         break;

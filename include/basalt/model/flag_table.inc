@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 eaa978997b820c2ed92134e7586d8269d2a8ee86c5554c5f10875db419434905
+// table sha256 22c0a1d03fa792b1fa64509bb4b51e186551a48903cdffb37353b42fea976484
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -25,6 +25,7 @@ BASALT_FLAG(conversation_cache_min_tokens, "--conversation-cache-min-tokens", Co
 BASALT_FLAG(conversation_cache_page_lock, "--conversation-cache-page-lock", Choice, true, false, 0x0, 0x0, 0, "on|off", "--conversation-cache-page-lock: on or off", "basalt")
 BASALT_FLAG(conversation_cache_park_mode, "--conversation-cache-park-mode", Choice, true, false, 0x0, 0x0, 0, "auto|stream|image", "--conversation-cache-park-mode: auto, stream or image", "basalt")
 BASALT_FLAG(conversation_cache_prefault_mib, "--conversation-cache-prefault-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(conversation_cache_prefill_probe, "--conversation-cache-prefill-probe", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")

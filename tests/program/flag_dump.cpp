@@ -95,6 +95,7 @@ void dump_common(const CommonOptions& o) {
     put("rope.type", o.rope.type); put("rope.scale", o.rope.scale); put("rope.freq_base", o.rope.freq_base);
     put("rope.freq_scale", o.rope.freq_scale); put("rope.orig_ctx", o.rope.orig_ctx); put("rope.ext_factor", o.rope.ext_factor);
     put("rope.attn_factor", o.rope.attn_factor); put("rope.beta_fast", o.rope.beta_fast); put("rope.beta_slow", o.rope.beta_slow);
+    put("conversation_cache_prefill_probe", o.conversation_cache_prefill_probe);
     put("route.tail_skip", o.route.tail_skip); put("route.prior", o.route.prior);
     std::printf("lossy=[%zu]\n", o.lossy.size());
     for (size_t i = 0; i < o.lossy.size(); ++i)

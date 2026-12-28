@@ -693,6 +693,7 @@ int Runtime::execute() {
     if (const int code = announce()) { trace_error_dump(); return code; }
     calibrate_disk_tier(*this);   // the disk tier's read-back cost against a re-read, once per model, format and disk; never fails the start
     if (const int code = init_after_input()) { trace_error_dump(); return code; }
+    probe_prefill_at_start(*this);   // the model's own prefill, once, before the first request: the figure a re-read is priced at; never fails the start
     const int code = run_requests();
     if (code != 0) trace_error_dump();   // the ERR path that ends the engine; a clean exit (0) dumps nothing
     return code;

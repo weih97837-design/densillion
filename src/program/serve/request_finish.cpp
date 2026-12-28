@@ -1,5 +1,4 @@
 // src/program/serve/request_finish.cpp - request complete operations.
-#include "disk_tier_calibration.hpp"
 #include "err_line.hpp"
 #include "basalt/log_text.hpp"
 #include "prompt_parts.hpp"
@@ -134,7 +133,6 @@ Flow Request::complete() {
     // stopped it part-way
     fresh = n - resume;
     read_n = cancelled ? std::clamp<int64_t>(runtime_.pp_reached - resume, 0, fresh) : fresh;
-    calibration_note_read(read_n, read_ms);   // a long net read moves the prefill figure the disk tier's calibration prices a re-read at
     // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused> [hits] [lookups]
     //      [RAM blobs] [file blobs] [file MB]   (file tiers; appended, so an older server reads the rest)
     //      [prompt tokens read]   (fewer than <prompt> - <reused> when a cancel stopped the read)

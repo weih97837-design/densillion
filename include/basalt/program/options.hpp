@@ -220,6 +220,9 @@ struct CommonOptions {
     /// often it was reused and how long it has sat idle since)
     enum class ConversationEviction { Lru, Value };
     ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
+    /// --serve: with the disk tier on, a start that has no prefill figure for this model yet reads this many synthetic
+    /// tokens through the model's own prefill, timed, and undoes the read (0: never)
+    int conversation_cache_prefill_probe = model::flag_default::conversation_cache_prefill_probe;
     /// --serve: how a parked conversation reaches the disk tier.  Auto (the default): written from the session when the
     /// RAM tier could never hold its image or RAM cannot admit it, and as a whole image otherwise.  Stream: written
     /// from the session wherever the disk tier will take it, the RAM tier keeping only what streaming cannot take
