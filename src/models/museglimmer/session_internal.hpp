@@ -355,7 +355,7 @@ private:
                  bool tree = false, int64_t remaining = 0);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
-    void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
+    void attn_rows(const Attn& a, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
     void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);

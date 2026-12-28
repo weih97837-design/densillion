@@ -43,7 +43,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
     const bool drafts = role != Shared::Role::Later && drafter && g.draft.layers > 0;
     const int64_t B = main ? (batch ? R : kRows) : 0;
-    const int64_t attn = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);   // (attn_rows' groups)
+    // A single attn_decode covers this Shared's rows, so its split scratch holds them all.
+    const int64_t attn = (int64_t) attn_scratch_floats((int) R, g.n_head, g.hd);
     const int64_t hraw = main && !reuse ? R * g.vocab_rows() : 0;
     float* battn = nullptr;
     if (main && !split) {
