@@ -394,6 +394,9 @@ public:
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
+    /// The disk tier's reserve container, opened by the start's disk reserver (the default one) and handed to
+    /// `disk` when the tier is built; null when no reserver ran or its reservation failed.
+    std::unique_ptr<basalt::core::ConversationReserve> disk_reserve_;
     /// A conversation cache tier as the start reserved it. Off: its budget is 0. Reserved: it holds `bytes` of room,
     /// the budget the tier is built with. Failed: nothing was obtained (`why`): the start log and the INFO line say so,
     /// nothing is parked into it, and a park that would go there stays in VRAM or waits.
@@ -420,6 +423,11 @@ public:
     /// budget. A tier asked 0 is off whatever a reserver says; one asked and left unreserved, or reserved with no
     /// room, has failed; and no tier holds more than it asked for.
     TiersReserved reserve_tiers(const TierAsk& ask);
+    /// The start's own disk reserver, set when none was handed in: the reservation is the store directory's
+    /// reserve container, pinned on the volume the configured cache directory lies on (never another one).
+    void set_default_disk_reserver();
+    /// Hands the start's opened container to the store when the disk tier is on; drops it otherwise.
+    void adopt_default_disk_reserve();
     void set_ram_reserver(RamReserver r) { ram_reserver_ = std::move(r); }
     void set_disk_reserver(DiskReserver r) { disk_reserver_ = std::move(r); }
     const TiersReserved& tiers_reserved() const { return tiers_; }

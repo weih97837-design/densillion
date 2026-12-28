@@ -2,6 +2,7 @@
 // commands, and run_session.
 #include "prompt_window.hpp"
 #include "session_runtime.hpp"
+#include "core/conversation_reserve.hpp"   // the disk reserver's container
 #include "basalt/platform/clock.hpp"
 
 #include <algorithm>
@@ -39,8 +40,10 @@ int SessionRuntime::init_before_input() {
         slot_sampling.resize((size_t) o.batch);
     }
     // the two tiers take what the start reserved as their budgets; one whose reservation failed is built with nothing
+    set_default_disk_reserver();   // the start's own: the reservation is the cache directory's reserve container
     const TiersReserved tiers = reserve_tiers({(uint64_t) o.conversation_cache_mib << 20,
                                                (uint64_t) o.conversation_cache_disk_mib << 20, o.conversation_cache_dir});
+    adopt_default_disk_reserve();   // the container goes to the store when the tier is on, and frees when it is not
     conversations.emplace((size_t) tiers.ram.bytes, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
     if (tiers.ram.state == TierReservation::State::Failed)
@@ -56,6 +59,7 @@ int SessionRuntime::init_before_input() {
     if (o.conversation_cache_page_lock) conversations->enable_default_lock();
     if (tiers.disk.state == TierReservation::State::Failed) {
         basalt::log::warn("basalt serve", "conversation cache on disk off: %s", tiers.disk.why.c_str());
+        disk_reserve_.reset();
     } else if (tiers.disk.on()) {
         const auto t0 = Clock::now();
         std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
@@ -63,11 +67,15 @@ int SessionRuntime::init_before_input() {
         disk.set_row_cells(session().disk_row_cells());
         if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
+            disk_reserve_.reset();
+            disk.drop_reserve();
         } else {
             std::string extra;
             const bool extra_ok = session().disk_identity_extra(extra);
             if (!extra_ok) {
                 basalt::log::warn("basalt serve", "conversation cache on disk off: an external input file cannot be identified");
+                disk_reserve_.reset();
+                disk.drop_reserve();
             } else {
                 if (!extra.empty()) text += " " + extra;
                 const uint64_t identity = basalt::core::conversation_store_hash_file(
@@ -75,15 +83,20 @@ int SessionRuntime::init_before_input() {
                 std::string de;
                 if (!disk.open(o.conversation_cache_dir, identity, tiers.disk.bytes, de)) {
                     basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
+                    disk.drop_reserve();   // the container goes back: the tier that was refused holds nothing
                 } else {
                     conversations->set_spill(true);
                     conversations->set_spill_worth([this](const basalt::core::SavedConversation& image) { return spill_worth(image); });
                     const auto st = disk.stats();
+                    const std::string reserve_words =
+                        st.reserve_on ? std::string(", reserve ") + std::to_string(st.reserve_bytes >> 20) + " MiB"
+                                      : std::string(", no reserve");
                     basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
-                                      "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
+                                      "(%.2f GiB), budget %lld MiB%s, at most %lld MiB of RAM on their way to it, parks %s, "
                                       "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
                                       (double) st.bytes / 1073741824.0,
-                                      (long long) (tiers.disk.bytes >> 20), (long long) o.conversation_cache_disk_queue_mib,
+                                      (long long) (tiers.disk.bytes >> 20), reserve_words.c_str(),
+                                      (long long) o.conversation_cache_disk_queue_mib,
                                       park_mode_text(),
                                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                 }

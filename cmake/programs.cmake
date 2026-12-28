@@ -34,7 +34,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp src/program/serve
             src/program/serve/session_write.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
-target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(serve_shared PUBLIC serve_policy adapter_files tiers model engine_session grammar tokenizer spec trace_recorder ${_gpu_runtime_target})
 
 add_executable(basalt src/program/generate.cpp

@@ -1,6 +1,7 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "disk_tier_calibration.hpp"
 #include "state.hpp"
+#include "core/conversation_reserve.hpp"   // the container's destruction releases the holder lock
 #include "prompt_parts.hpp"
 
 #include "basalt/core/on_device.hpp"

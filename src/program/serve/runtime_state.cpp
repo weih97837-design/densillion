@@ -1,5 +1,6 @@
 // src/program/serve/runtime_state.cpp - the small steps of the serving state (state.hpp).
 #include "state.hpp"
+#include "core/conversation_reserve.hpp"   // the disk reserver's container: the tier's room, held in one piece
 
 namespace basalt::program::serve {
 
@@ -127,6 +128,29 @@ void Runtime::note_read_rate(int64_t tokens, double ms) {
     if (tokens < kReadRateTokens || !(ms > 0)) return;
     const double rate = 1000.0 * (double) tokens / ms;
     read_tok_s_ = read_tok_s_ > 0 ? 0.5 * (read_tok_s_ + rate) : rate;   // the running mean of the long reads
+}
+
+// The start's own disk reserver: the reservation is the store directory's reserve container, pinned on the
+// volume the configured cache directory lies on and never another one.  A second process that wants the same
+// container fails its reservation here, and says so - nothing falls back quietly.
+void Runtime::set_default_disk_reserver() {
+    if (disk_reserver_) return;
+    set_disk_reserver([this](uint64_t asked, const std::string& dir) -> TierReservation {
+        using State = TierReservation::State;
+        if (asked == 0) return {State::Off, 0, {}};
+        auto r = std::make_unique<basalt::core::ConversationReserve>();
+        std::string why;
+        if (!r->open(dir, asked, why)) return {State::Failed, 0, why};
+        disk_reserve_ = std::move(r);
+        return {State::Reserved, disk_reserve_->held_bytes(), {}};
+    });
+}
+
+// Hands the start's opened container to the store when the disk tier is on; drops it otherwise (a tier the
+// start refused holds no reservation, and the container's holder lock frees).
+void Runtime::adopt_default_disk_reserve() {
+    if (tiers_.disk.on() && disk_reserve_) disk.adopt_reserve(std::move(disk_reserve_));
+    else disk_reserve_.reset();
 }
 
 Runtime::TiersReserved Runtime::reserve_tiers(const TierAsk& ask) {

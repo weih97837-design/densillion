@@ -921,6 +921,66 @@ void test_tiers_take_what_the_start_reserved() {
     }
 }
 
+// ---- the start's own disk reserver: the reserve container sits under the configured cache directory, and
+// nothing crosses between two small directories; a second holder fails its reservation and says so ------------
+
+void test_default_disk_reserver_wires_the_container() {
+    using State = Runtime::TierReservation::State;
+    const uint64_t budget = 2ull << 20;   // a small container, the sizes the store tests run at
+    const std::string dir_a = make_temp_dir("reserve-a"), dir_b = make_temp_dir("reserve-b");
+    const std::string store_a = dir_a + "/store", store_b = dir_b + "/store";
+    std::vector<int32_t> ids_a(64), ids_b(64);
+    for (size_t i = 0; i < ids_a.size(); ++i) ids_a[i] = (int32_t) (i * 3 + 1), ids_b[i] = (int32_t) (i * 5 + 2);
+    {   // the effective directory wins: the reservation is the container there, the store's files land in it
+        Harness ha(2, 64ull << 20, 1, 8, "", 0);   // the disk tier wired here, as the start wires it
+        ha.rt->set_default_disk_reserver();
+        const auto tiers = ha.rt->reserve_tiers({64ull << 20, budget, store_a});
+        CHECK(tiers.disk.state == State::Reserved && tiers.disk.bytes == budget);
+        ha.rt->adopt_default_disk_reserve();
+        std::string de;
+        CHECK(ha.rt->disk.open(store_a, kIdentity, tiers.disk.bytes, de));
+        CHECK(ha.rt->disk.stats().reserve_on);
+        const auto img = ha.image_of(ids_a);
+        CHECK(ha.rt->disk.put(basalt::core::SavedConversation(img), 1ull << 20));
+        ha.rt->disk.flush();
+        CHECK(ha.rt->disk.holds(ids_a, {}, 0) && std::filesystem::exists(store_a + "/.shared"));
+        std::vector<int32_t> prompt_a = ids_a;
+        prompt_a.push_back(-7);
+        const auto m = ha.rt->disk.best(prompt_a.data(), prompt_a.size(), {}, 0);
+        basalt::core::SavedConversation got;
+        CHECK(m.tokens == (int64_t) ids_a.size());
+        CHECK(ha.rt->disk.load(m, got, de));
+        {   // a second holder on the same directory fails its reservation, and the start says the tier is off
+            Harness hb(2, 64ull << 20, 1, 8, "", 0);
+            hb.rt->set_default_disk_reserver();
+            const auto tiers_b = hb.rt->reserve_tiers({64ull << 20, budget, store_a});
+            CHECK(tiers_b.disk.state == State::Failed && !tiers_b.disk.why.empty());
+            CHECK(hb.rt->tiers_words() == "ram_cache=reserved disk_cache=failed");
+            CHECK(!hb.rt->disk.enabled());
+            CHECK(!std::filesystem::exists(store_b + "/store"));   // nothing was created anywhere else
+        }
+    }
+    {   // another small directory: its own container, none of the first one's images in it
+        Harness hb(2, 64ull << 20, 1, 8, "", 0);
+        hb.rt->set_default_disk_reserver();
+        const auto tiers = hb.rt->reserve_tiers({64ull << 20, budget, store_b});
+        CHECK(tiers.disk.state == State::Reserved);
+        hb.rt->adopt_default_disk_reserve();
+        std::string de;
+        CHECK(hb.rt->disk.open(store_b, kIdentity, tiers.disk.bytes, de));
+        CHECK(hb.rt->disk.stats().reserve_on);
+        CHECK(!hb.rt->disk.holds(ids_a, {}, 0));   // a's images are a's container's
+        const auto img = hb.image_of(ids_b);
+        CHECK(hb.rt->disk.put(basalt::core::SavedConversation(img), 1ull << 20));
+        hb.rt->disk.flush();
+        CHECK(hb.rt->disk.holds(ids_b, {}, 0));
+        const auto m = hb.rt->disk.best(ids_a.data(), ids_a.size(), {}, 0);
+        CHECK(m.tokens == 0);
+    }
+    std::filesystem::remove_all(dir_a);
+    std::filesystem::remove_all(dir_b);
+}
+
 }  // namespace
 
 int main() {
@@ -945,6 +1005,7 @@ int main() {
     test_admit_waits_disk_write_refused();
     test_admit_waits_disk_without_a_path_creates_nothing();
     test_tiers_take_what_the_start_reserved();
+    test_default_disk_reserver_wires_the_container();
     if (g_fail) return 1;
     std::printf("preempt_idle_evict_test: ok\n");
     return 0;
