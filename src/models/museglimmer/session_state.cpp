@@ -83,6 +83,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
+    if (m_.kv_type() == KvType::Quark) return quark_cells_bytes(positions);
     size_t n = 0;
     for (int l = 0; l < g_.n_layers; ++l)
         if (!g_.swa[(size_t) l]) n += 2 * (size_t) positions * cell_bytes();
@@ -142,7 +143,7 @@ model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv,
 model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
                                   core::ConversationKvReuse* reuse, size_t* reused_bytes) {
     if (reused_bytes) *reused_bytes = 0;
-    if (m_.kv_type() == KvType::Quark) return quark_state_refused();
+    if (m_.kv_type() == KvType::Quark) return save_quark_cells(kv, positions);
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -188,7 +189,7 @@ model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (m_.kv_type() == KvType::Quark) return quark_state_refused();
+    if (m_.kv_type() == KvType::Quark) return restore_quark_cells(kv, positions);
     keep_before(0);
     mirrored_ = 0;
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};

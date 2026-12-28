@@ -304,6 +304,8 @@ private:
         int64_t dense_from = kQuarkSink;  // the oldest position the FP16 ring still holds (a rewind past it is refused)
         int32_t* sealed = nullptr;        // device copy of the sealed extent the readers take
         QuarkStore* device = nullptr;     // the layers' directory the kernels read
+        uint8_t* host = nullptr;         // mapped pinned RAM backing for the sealed blocks (null when VRAM-resident)
+        uint64_t host_bytes = 0;
         std::vector<QuarkStore> layers;
         float *xk = nullptr, *xv = nullptr, *cb = nullptr;   // one pass's gather rows, the codec's tables
         uint8_t *ck = nullptr, *cv = nullptr;                // one pass's encoded records
@@ -313,6 +315,12 @@ private:
     bool quark_advance(int64_t pos, int rows, cudaStream_t st, std::string& err);
     bool prepare_quark(int64_t pos, int rows, cudaStream_t st, std::string& err);
     model::Result quark_state_refused() const;
+    size_t quark_cells_bytes(int64_t positions) const;
+    model::Result save_quark_cells(std::vector<core::ConversationKv>& kv, int64_t positions);
+    model::Result restore_quark_cells(const std::vector<core::ConversationKv>& kv, int64_t positions);
+    bool quark_warm(int64_t sealed, std::string& err);
+    bool quark_host_back(std::string& err);
+    void quark_host_trim();
     // session_forward.cpp
     void* alloc(size_t bytes, bool& ok);
     void stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const model::BatchView* v = nullptr);
