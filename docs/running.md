@@ -262,12 +262,15 @@ moment the machine needs room: the resident expert copy is page-locked through t
 its device copies, so parked K/V was the one large host region here that reclaim was free to take. On a 59 GiB box serving one
 220k-token chat beside a 24 GiB resident expert copy, 8.63 of the engine's own 10.64 GiB in swap were parked K/V, and each conversation
 switch came back as 0.45-0.81 GiB/s of major faults for a few seconds (peak 212k pages/s), with memory pressure `full` at up to 33 %
-and the audio daemons faulting beside it. By default, parked K/V is page-locked for as long as it stays parked, up to the tier's own size less
-whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
-locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
-pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
-total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
-more. Use `--conversation-cache-page-lock off` to leave parked K/V pageable without disabling the RAM cache.
+and the audio daemons faulting beside it. With `--conversation-cache-mib N` the engine reserves the tier's N MiB when it starts, after the
+model has its RAM and before the RAM guard reads what is left, and every park carves its K/V from that reservation instead of taking memory
+from the OS as it parks. The reservation is page-locked by default, so it is not memory another program can take: a park's bytes are
+resident from the moment they are handed out until the engine ends, and the park line's page-locked figure counts them without an ask.
+A segment past the reservation's room still takes ordinary memory, page-locked as well as the moment allows, as every park did before. A
+reservation the host cannot spare, or the OS cannot lock whole (`RLIMIT_MEMLOCK`, a working-set quota refused), turns the tier off: the start
+log says `RAM tier off` with what was asked and what there was, nothing is kept, and no park is taken. Lower the MiB, or set it to 0. The
+cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
+more. Use `--conversation-cache-page-lock off` to leave the reservation committed but pageable without disabling the RAM cache.
 
 A parked conversation destroyed to make room is logged with its size and what ran short: the tier's conversation count
 (`--conversation-cache-slots`, or the slots' own limit for an idle slot's), its byte budget (`--conversation-cache-mib`) or the host's free RAM. With no tier
