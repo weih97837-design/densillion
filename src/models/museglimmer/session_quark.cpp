@@ -45,7 +45,7 @@ bool Session::quark_init(std::string& err) {
     auto& pool = pooled_[0];
     const size_t dense_bytes = (size_t) g_.n_kv * sc::D * sizeof(uint16_t);
     std::vector<void*> dense;
-    const int64_t cap = std::min<int64_t>(std::max<int64_t>(m_.context(), kQuarkSink + kQuarkBlock), kQuarkDenseCells);
+    const int64_t cap = quark_dense_cap(m_.context());
     const int64_t stride = pool.add_cells(std::vector<uint64_t>((size_t) globals * 2, dense_bytes), cap, dense, err);
     if (!stride) return false;
     // The sealed blocks of every global layer in VRAM: one record per head, a block at a stride.
@@ -117,7 +117,7 @@ bool Session::quark_advance(int64_t pos, int rows, cudaStream_t st, std::string&
     // A rewind seals less than the plane holds: the prefix past the new sealed extent is stale.
     for (auto& plane : quark_.shadow)
         if (plane.decoded_to > target || plane.valid_end > target) plane.decoded_to = plane.valid_end = 0;
-    const int64_t dense_cap = std::min<int64_t>(std::max<int64_t>(m_.context(), kQuarkSink + kQuarkBlock), kQuarkDenseCells);
+    const int64_t dense_cap = quark_dense_cap(m_.context());
     if (pos == 0) quark_.dense_from = kQuarkSink;
     if (target < quark_.dense_from) {
         err = "the QuarkKV FP16 tail cannot be rewound that far";

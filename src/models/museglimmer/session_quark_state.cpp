@@ -24,8 +24,7 @@ size_t dense_bytes(const Image& h, size_t row) {
 }
 
 bool valid(const Image& h, int64_t pos, int64_t cap) {
-    return h.positions == pos && h.sealed >= kQuarkSink && h.sealed % kQuarkBlock == 0 &&
-           h.sealed <= std::max<int64_t>(kQuarkSink, pos) && pos - h.sealed <= cap - kQuarkSink;
+    return h.positions == pos && quark_image_valid(pos, h.sealed, cap);
 }
 
 // A conversation buffer holds the requested cells laid end to end. Its boundaries need not match the device's stride.
@@ -68,16 +67,23 @@ model::Result bad_image() { return {model::Status::Error, "museglimmer: incompat
 }  // namespace
 
 size_t Session::quark_cells_bytes(int64_t positions) const {
-    if (positions < 0) return 0;
-    const Image h{positions, std::min(quark_.done, quark_seal_end(positions))};
+    if (positions < 0 || positions > m_.context() ||
+        !quark_image_saveable(quark_.done, quark_.dense_from, positions, quark_dense_cap(m_.context())))
+        return 0;   // a snapshot the ring can no longer supply: not offered as a slot copy, not sized as a park
+    const Image h{positions, quark_image_sealed(quark_.done, positions)};
     return quark_.layers.size() * (sizeof(Image) + blocks_bytes(h, g_.n_kv) + 2 * dense_bytes(h, cell_bytes()));
 }
 
 model::Result Session::save_quark_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "museglimmer: synchronizing QuarkKV for a save failed"};
-    const Image h{positions, std::min(quark_.done, quark_seal_end(positions))};
-    if (positions > kQuarkSink && h.sealed < quark_.dense_from) return bad_image();
+    if (positions < 0 || positions > m_.context()) return bad_image();
+    const Image h{positions, quark_image_sealed(quark_.done, positions)};
+    // The tail has left the dense ring: the sealed blocks and sink are still sound, but the FP16 tail is not
+    // recoverable from this session, so the snapshot is expired rather than incompatible. Callers that offer
+    // checkpoints by cells_bytes never reach this; a direct save (a park at the live end, a swap) reports it.
+    if (positions > kQuarkSink && h.sealed < quark_.dense_from)
+        return {model::Status::Refused, "museglimmer: the QuarkKV tail has left the dense ring; the checkpoint can no longer be saved from this session"};
     const size_t row = cell_bytes(), record = (size_t) g_.n_kv * kQuarkHeadBytes;
     std::vector<core::ConversationKv> saved;
     for (int l = 0, i = 0; l < g_.n_layers; ++l) {
@@ -114,13 +120,13 @@ model::Result Session::restore_quark_cells(const std::vector<core::ConversationK
     if (kv.size() != quark_.layers.size()) return bad_image();
     const size_t row = cell_bytes(), record = (size_t) g_.n_kv * kQuarkHeadBytes;
     Image h{};
-    const int64_t cap = std::min<int64_t>(std::max<int64_t>(m_.context(), kQuarkSink + kQuarkBlock), kQuarkDenseCells);
+    const int64_t cap = quark_dense_cap(m_.context());
     for (const auto& part : kv) {
         Image got{};
         if (part.format != kNativeQuarkV1 || part.cells != positions || part.page_size != 1 ||
             part.heads != g_.n_kv || part.head_dim != g_.hd || part.k_scale.size() != sizeof got ||
             !part.k_scale.read(&got, 0, sizeof got) || got.positions < positions || got.positions > m_.context() ||
-            !valid(got, got.positions, cap) || got.sealed > quark_seal_end(positions) ||
+            !quark_image_restorable(got.positions, got.sealed, cap) || got.sealed > quark_seal_end(positions) ||
             part.k.size() != blocks_bytes(got, g_.n_kv) || part.v.size() != dense_bytes(got, row) ||
             part.v_scale.size() != dense_bytes(got, row) || (!part.pooled.empty()) ||
             (&part != &kv.front() && (got.sealed != h.sealed || got.positions != h.positions)))
