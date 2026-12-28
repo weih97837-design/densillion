@@ -29,15 +29,16 @@ if(BASALT_NVTX AND BASALT_NVTX_INCLUDE_DIR)
 endif()
 
 # ---- core_host (the parts of core that need no GPU runtime) -----------
-add_library(core_host STATIC src/core/conversation_buffer.cpp src/core/conversation_cache.cpp src/core/conversation_memory.cpp
-                             src/core/conversation_pool.cpp src/core/conversation_prefault.cpp src/core/diag.cpp
+add_library(core_host STATIC src/core/conversation_arena.cpp src/core/conversation_buffer.cpp src/core/conversation_cache.cpp
+                             src/core/conversation_memory.cpp src/core/conversation_pool.cpp src/core/conversation_prefault.cpp
+                             src/core/diag.cpp src/core/host_range_lock.cpp
                              src/core/kv_floor.cpp src/core/load_progress.cpp src/core/protocol.cpp src/core/tier_policy.cpp)
 target_include_directories(core_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(core_host PUBLIC platform warnings)
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/card_link_probe.cu src/core/ram_load.cpp src/core/shared_ram.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp
                              src/core/cell_copy.cpp src/core/gpu_mem_info.cpp src/core/pdl.cpp src/core/window_sync.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -381,6 +382,11 @@ if(BUILD_TESTING)
   add_executable(conversation_memory_test tests/core/conversation_memory_test.cpp)
   target_link_libraries(conversation_memory_test PRIVATE core_host)
   basalt_cpu_test(NAME conversation_memory_test COMMAND conversation_memory_test)
+  # the RAM tier's reservation: taken whole or refused whole, its segments carved from it and given back, its figures
+  add_executable(conversation_arena_test tests/core/conversation_arena_test.cpp)
+  target_link_libraries(conversation_arena_test PRIVATE core_host)
+  basalt_cpu_test(NAME conversation_arena_test COMMAND conversation_arena_test)
+  set_tests_properties(conversation_arena_test PROPERTIES TIMEOUT 120)
   add_executable(checkpoint_transfer_test tests/core/checkpoint_transfer_test.cpp)
   target_link_libraries(checkpoint_transfer_test PRIVATE core)
   basalt_gpu_test(NAME checkpoint_transfer_test COMMAND checkpoint_transfer_test)

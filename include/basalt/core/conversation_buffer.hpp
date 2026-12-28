@@ -16,6 +16,12 @@ namespace basalt::core {
 
 class ConversationSegmentPool;
 
+// The reservation ConversationArena holds: a segment's bytes from it (null when nothing is reserved or it has no room),
+// and a segment's bytes back into it (true whenever the bytes lie in the reservation). Declared here so this header,
+// which every model's session state includes, takes no heavier one.
+void* conversation_arena_take(size_t bytes);
+bool conversation_arena_give(void* p, size_t bytes) noexcept;
+
 // Snapshot-owned host storage. Appending never relocates existing payloads;
 // only the small segment directory can move. No sharing or copy-on-write is
 // needed because a parked image and its retained active buffers have one owner.
@@ -81,12 +87,17 @@ private:
         // A block of at least one huge page starts on a huge page boundary and asks for huge pages, where the system gives them
         // on request, so the copy of a conversation's cells into fresh memory faults 2 MiB at a time, not 4 KiB: the base page
         // faults were most of its time. Allocation and release choose by the same answer (fixed for the process). Elsewhere
-        // alloc_reclaimable/free_reclaimable handle it.
+        // alloc_reclaimable/free_reclaimable handle it, and a block out of the reservation takes the hint and no release.
         static constexpr size_t huge_bytes = size_t(2) << 20;
         static bool huge(size_t bytes) { return bytes >= huge_bytes && basalt::platform::hugepages_on_request(); }
         T* allocate(size_t n) {
             if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
             const size_t bytes = n * sizeof(T);
+            // the reservation first: with one, a segment takes what the tier reserved; past its room, the OS's memory
+            if (void* p = conversation_arena_take(bytes)) {
+                if (huge(bytes)) basalt::platform::advise_hugepages(p, bytes);
+                return static_cast<T*>(p);
+            }
             if (!huge(bytes)) return static_cast<T*>(basalt::platform::alloc_reclaimable(bytes));
             void* p = basalt::platform::alloc_aligned(bytes, huge_bytes);
             if (!p) throw std::bad_alloc();
@@ -95,6 +106,7 @@ private:
         }
         void deallocate(T* p, size_t n) noexcept {
             const size_t bytes = n * sizeof(T);
+            if (conversation_arena_give(p, bytes)) return;
             if (!huge(bytes)) basalt::platform::free_reclaimable(p, bytes);
             else basalt::platform::free_aligned(p);
         }

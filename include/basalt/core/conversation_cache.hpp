@@ -2,6 +2,7 @@
 // Token equality, image identity, and steering mode are all required for reuse.
 #pragma once
 
+#include "basalt/core/conversation_arena.hpp"
 #include "basalt/core/conversation_buffer.hpp"
 #include "basalt/core/conversation_budget.hpp"
 #include "basalt/core/conversation_drop.hpp"
@@ -162,7 +163,8 @@ public:
 
     ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
         : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
-    bool enabled() const { return budget_ != 0 && slots_ != 0; }
+    /// False while the tier's reservation was refused: a tier that could not get its memory takes no park.
+    bool enabled() const { return budget_ != 0 && slots_ != 0 && refusal_.empty(); }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
     std::shared_ptr<std::atomic<size_t>> prefault_counter();
     size_t prefault_bytes() const;
@@ -215,6 +217,19 @@ public:
     /// Bytes parks have asked to page-lock and not got since startup: the lock cap's leftover or the OS's refusal.
     /// The image parks either way, only slower to bring back; without this count the difference is invisible.
     size_t lock_skipped_bytes() const { return skipped_; }
+
+    /// The tier's own memory, taken before the first park: `budget_` bytes reserved through ConversationArena, and every
+    /// K/V segment of its parks carved from them (the segment allocator asks it first), so what the tier holds is the
+    /// OS's memory taken once and kept, not taken park by park and locked as well as the moment allows. With `lock` the
+    /// reservation is page-locked from the start and the per-park lock passes over its pages, counting them as locked;
+    /// without it the reservation is committed and written but pageable. 0 as the budget releases it: off is off. False
+    /// when the OS cannot give it: nothing is kept, the tier is off from then on (`enabled()` is false, no park is
+    /// taken) and `refusal()` says why. `source` and `range_lock` are the OS's, or a test's stand-ins.
+    bool reserve_backing(bool lock, const ArenaSource& source = kRegionSource, const HostRangeLock& range_lock = kMlockRange);
+    /// Why the reservation was refused; empty while it was not.
+    const std::string& refusal() const { return refusal_; }
+    /// The reservation's figures.
+    ArenaFigures backing() const { return ConversationArena::figures(); }
 
     // Retain restored K/V (including later split stages) for this session without evicting parked conversations.
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
@@ -381,7 +396,8 @@ private:
         layers(e.kv);
         for (const auto& stage : e.stage_images) layers(stage.kv);
     }
-    /// Page-lock an image's K/V up to `cap_of_()`, or unlock its previously locked ranges. Returns this park's LockFigures.
+    /// Page-lock an image's K/V up to `cap_of_()`, or unlock its previously locked ranges; the reservation's pages are
+    /// counted as locked and never asked for. Returns this park's LockFigures.
     LockFigures lock_image(const SavedConversation& e, bool on);
     // A retained set destroyed instead of handed back to a session.
     void drop_reuse() { freed_ += reuse_.bytes(); reuse_ = {}; }
@@ -398,7 +414,9 @@ private:
     std::function<size_t()> cap_of_;              // the most bytes held locked at once, read at each park
     size_t locked_ = 0;
     size_t skipped_ = 0;
-    std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
+    std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back (the
+                                                    // reservation's own pages among them: counted, never unlocked)
+    std::string refusal_;                          // why the reservation was refused, while it was
     bool value_eviction_ = false;
     std::function<void(const SavedConversation&, ConversationDrop)> drop_note_ = [](const auto&, auto) {};
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score

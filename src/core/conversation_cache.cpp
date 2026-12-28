@@ -396,13 +396,37 @@ bool ConversationCache::supersedes(const SavedConversation& older, const std::ve
     });
 }
 
+bool ConversationCache::reserve_backing(bool lock, const ArenaSource& source, const HostRangeLock& range_lock) {
+    if (budget_ == 0 || slots_ == 0) {   // off: the reservation goes back, once no segment is out of it
+        refusal_.clear();
+        if (ConversationArena::release()) return true;
+        refusal_ = "a parked conversation is still in the reservation";
+        return false;
+    }
+    std::string note;
+    if (ConversationArena::reserve(budget_, lock, source, range_lock, note)) {
+        refusal_.clear();
+        return true;
+    }
+    refusal_ = note;
+    return false;
+}
+
 ConversationCache::LockFigures ConversationCache::lock_image(const SavedConversation& e, bool on) {
     LockFigures img;
-    if (range_lock_ == nullptr) return img;
+    const ArenaBacking backing = ConversationArena::backing();
     if (on) {
         const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
         bool refused = false;
         each_kv_range(e, [&](const void* p, size_t n) {
+            if (conversation_arena_holds(p) && backing != ArenaBacking::Committed) {
+                // the reservation's pages: locked since it was made, so they are this park's locked bytes without an ask
+                try { locked_ranges_[p] = n; } catch (const std::bad_alloc&) { throw; }
+                locked_ += n;
+                img.locked += n;
+                return;
+            }
+            if (range_lock_ == nullptr) return;
             if (refused || locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
             const size_t ask = std::min(n, cap - locked_);
             const size_t bytes = range_lock_->lock(p, ask);
@@ -423,7 +447,7 @@ ConversationCache::LockFigures ConversationCache::lock_image(const SavedConversa
     each_kv_range(e, [&](const void* p, size_t) {
         const auto it = locked_ranges_.find(p);
         if (it == locked_ranges_.end()) return;
-        range_lock_->unlock(p, it->second);
+        if (!conversation_arena_holds(p)) range_lock_->unlock(p, it->second);
         locked_ = locked_ > it->second ? locked_ - it->second : 0;
         locked_ranges_.erase(it);
     });
