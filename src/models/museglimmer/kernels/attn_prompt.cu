@@ -179,9 +179,10 @@ __global__ void __launch_bounds__(256) stage_quark_to_fp16(SegKv cache, __half* 
     const bool value = blockIdx.y != 0;
     __half* out = (value ? values : keys) + (int64_t) row * HD + 4 * lane;
     __half decoded[4];
-    quark_row4(cache, cell, heads, head, value, true, lane, decoded);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) out[i] = decoded[i];
+    quark_row4<true>(cache, cell, heads, head, value, true, lane, decoded);
+    const uint2 packed{(uint32_t) __half_as_ushort(decoded[0]) | ((uint32_t) __half_as_ushort(decoded[1]) << 16),
+                       (uint32_t) __half_as_ushort(decoded[2]) | ((uint32_t) __half_as_ushort(decoded[3]) << 16)};
+    *reinterpret_cast<uint2*>(out) = packed;
 }
 
 struct PromptArgs {
@@ -323,7 +324,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             for (int r = 0; r < 2 * kKeys; ++r) {
                 const int key = (t0 + i) * kKeys + r % kKeys;
                 __half h4[4];
-                quark_row4(cache, key, n_kv, h, r >= kKeys, key >= kmin && key <= kmax, lane, h4);
+                quark_row4<true>(cache, key, n_kv, h, r >= kKeys, key >= kmin && key <= kmax, lane, h4);
                 const int at = (r >= kKeys ? kKeys * HD : 0) + sw<kKeys>(r % kKeys, lane * 4);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) dst[at + j] = h4[j];
