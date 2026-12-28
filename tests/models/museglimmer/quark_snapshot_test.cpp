@@ -25,6 +25,11 @@ void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     if (!ok) ++g_failures;
 }
+std::vector<uint8_t> readbuf(const core::ConversationBuffer& b) {
+    std::vector<uint8_t> out(b.size());
+    if (!out.empty()) b.read(out.data(), 0, out.size());
+    return out;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -66,12 +71,21 @@ int main(int argc, char** argv) {
     const int64_t positions = 368;
     std::vector<core::ConversationKv> saved;
     const model::Result se = s.save_cells(saved, positions);
+    if (!se.ok() || saved.empty()) {
+        std::fprintf(stderr, "save_cells failed: %s\n", se.message.c_str());
+        return 1;
+    }
     check(se.ok(), "save_cells (QuarkKV) succeeds");
     check(!saved.empty(), "saved image is non-empty");
     check(saved.front().format == 0x514701, "saved payload carries the 0x514701 tag");
     check(saved.front().cells == positions, "saved cells == positions");
-    check(mg::quark_blocks(positions) > 0, "sealed records are non-empty for this geometry");
-    check(saved.front().k.size() > 0 && saved.front().v.size() > 0 && saved.front().v_scale.size() > 0, "sink and dense tail buffers are non-empty");
+    int64_t sealed = 0;
+    saved.front().k_scale.read(&sealed, sizeof(int64_t), sizeof(int64_t));
+    check(sealed == mg::quark_seal_end(positions), "header sealed matches quark_seal_end(positions)");
+    check(mg::quark_blocks(sealed) > 0, "sealed records are non-empty for this geometry");
+    check(saved.front().k.size() == (size_t)mg::quark_blocks(sealed) * (size_t)saved.front().heads * mg::kQuarkHeadBytes,
+          "sealed record bytes match quark_blocks(sealed)");
+    check(saved.front().v.size() > 0 && saved.front().v_scale.size() > 0, "dense sink/tail buffers are non-empty");
     check(saved.front().k_scale.size() == sizeof(int64_t) * 2, "image header carries positions and sealed");
     size_t bytes = 0;
     for (const auto& kv : saved) bytes += kv.k.size() + kv.v.size() + kv.k_scale.size() + kv.v_scale.size();
@@ -84,7 +98,25 @@ int main(int argc, char** argv) {
     // original restores
     const model::Result ro = s.restore_cells(saved, positions);
     check(ro.ok(), "restore_cells accepts the saved image");
+    // re-read after restore must match the original image layer by layer
+    std::vector<core::ConversationKv> reread;
+    const model::Result se2 = s.save_cells(reread, positions);
+    check(se2.ok() && reread.size() == saved.size(), "re-read after restore succeeds with same layer count");
+    bool identical = se2.ok() && reread.size() == saved.size();
+    for (size_t i = 0; identical && i < saved.size(); ++i) {
+        if (reread[i].format != saved[i].format || reread[i].cells != saved[i].cells ||
+            reread[i].heads != saved[i].heads || reread[i].head_dim != saved[i].head_dim ||
+            reread[i].k.size() != saved[i].k.size() || reread[i].v.size() != saved[i].v.size() ||
+            reread[i].k_scale.size() != saved[i].k_scale.size() || reread[i].v_scale.size() != saved[i].v_scale.size())
+            identical = false;
+        if (identical) {
+            if (readbuf(reread[i].k) != readbuf(saved[i].k) || readbuf(reread[i].v) != readbuf(saved[i].v) ||
+                readbuf(reread[i].k_scale) != readbuf(saved[i].k_scale) ||
+                readbuf(reread[i].v_scale) != readbuf(saved[i].v_scale))
+                identical = false;
+        }
+    }
+    check(identical, "re-read after restore is byte-for-byte identical");
     std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
 }
-
