@@ -332,8 +332,9 @@ struct AttnPrompt {
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
-/// Move freshly encoded records into the layer's stable block addresses.
-void quark_store(const QuarkStore& dst, int64_t first_block, int blocks, int heads, const uint8_t* keys,
+/// Move freshly encoded records into the layers' stable block addresses: block (l * heads + h) * blocks + b of `keys`
+/// and `values` (a KvSim's order) is layer l's head h at block first_block + b; `layers` is the device's `n` stores.
+void quark_store(const QuarkStore* layers, int n, int64_t first_block, int blocks, int heads, const uint8_t* keys,
                  const uint8_t* values, void* stream);
 void quark_set_sealed(int32_t* sealed, int32_t pos, void* stream);
 

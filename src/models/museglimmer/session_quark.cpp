@@ -18,7 +18,7 @@ namespace {
 namespace sc = basalt::kernels::seal128;
 
 constexpr int kKeyBits = sc::key_bits(sc::QUARK_K3V2), kValueBits = sc::value_bits(sc::QUARK_K3V2);
-constexpr int kPassBlocks = 32;  // seal blocks a layer and head in one pass (the workspace)
+constexpr int kPassBlocks = 32;  // seal blocks every global layer and head hold in one pass (the workspace)
 
 }  // namespace
 
@@ -38,6 +38,10 @@ bool Session::quark_init(std::string& err) {
         err = "QuarkKV requires global attention layers";
         return false;
     }
+    if (globals > kTreeLayers) {   // the layers' caches go through one gather
+        err = "QuarkKV requires at most " + std::to_string(kTreeLayers) + " global attention layers";
+        return false;
+    }
     auto& pool = pooled_[0];
     const size_t dense_bytes = (size_t) g_.n_kv * sc::D * sizeof(uint16_t);
     std::vector<void*> dense;
@@ -54,7 +58,7 @@ bool Session::quark_init(std::string& err) {
     }
 
     bool ok = true;
-    const size_t pass = (size_t) kPassBlocks * g_.n_kv;
+    const size_t pass = (size_t) kPassBlocks * g_.n_kv * (size_t) globals;
     quark_.xk = (float*) alloc(pass * kQuarkBlock * sc::D * sizeof(float), ok);
     quark_.xv = (float*) alloc(pass * kQuarkBlock * sc::D * sizeof(float), ok);
     quark_.ck = (uint8_t*) alloc(pass * sc::block_bytes(kKeyBits), ok);
@@ -121,23 +125,20 @@ bool Session::quark_advance(int64_t pos, int rows, cudaStream_t st, std::string&
     }
     const int64_t done = std::min(quark_.done, target);
     try {
-        for (int l = 0, i = 0; l < g_.n_layers; ++l) {
-            if (g_.swa[(size_t) l]) continue;
-            const QuarkStore& store = quark_.layers[(size_t) i++];
-            if (done >= target) continue;
-            KvSim s;
-            s.n = 1;
-            s.n_kv = g_.n_kv;
-            s.c[0] = caches_[(size_t) l];
-            for (int64_t first = done; first < target;) {
-                const int n = (int) std::min<int64_t>(kPassBlocks, (target - first) / kQuarkBlock);
-                const int nb = s.n_kv * n;
-                kv_sim_gather(s, first, n, quark_.xk, quark_.xv, st);
-                bk::seal128_encode_blocks(quark_.xk, nb, kKeyBits, quark_.cb, quark_.signs, quark_.ck, st, nullptr, 1, true);
-                bk::seal128_encode_blocks(quark_.xv, nb, kValueBits, quark_.cb, quark_.signs, quark_.cv, st, nullptr, 1, true);
-                quark_store(store, (first - kQuarkSink) / kQuarkBlock, n, s.n_kv, quark_.ck, quark_.cv, st);
-                first += n * kQuarkBlock;
-            }
+        // every global layer in one pass over the shared workspace: the gather, each encode and the store go once
+        // for all of them, the layers' records in the gather's order
+        KvSim s;
+        s.n_kv = g_.n_kv;
+        for (int l = 0; l < g_.n_layers; ++l)
+            if (!g_.swa[(size_t) l]) s.c[s.n++] = caches_[(size_t) l];
+        for (int64_t first = done; first < target;) {
+            const int n = (int) std::min<int64_t>(kPassBlocks, (target - first) / kQuarkBlock);
+            const int nb = s.n * s.n_kv * n;
+            kv_sim_gather(s, first, n, quark_.xk, quark_.xv, st);
+            bk::seal128_encode_blocks(quark_.xk, nb, kKeyBits, quark_.cb, quark_.signs, quark_.ck, st, nullptr, 1, true);
+            bk::seal128_encode_blocks(quark_.xv, nb, kValueBits, quark_.cb, quark_.signs, quark_.cv, st, nullptr, 1, true);
+            quark_store(quark_.device, s.n, (first - kQuarkSink) / kQuarkBlock, n, s.n_kv, quark_.ck, quark_.cv, st);
+            first += n * kQuarkBlock;
         }
         if (target != quark_.done) quark_set_sealed(quark_.sealed, (int32_t) target, st);
         quark_.done = target;

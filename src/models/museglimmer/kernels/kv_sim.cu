@@ -7,8 +7,6 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
-
 namespace basalt::models::museglimmer {
 namespace {
 
@@ -56,20 +54,27 @@ namespace sc = basalt::kernels::seal128;
 constexpr int kK = sc::key_bytes(sc::QUARK_K3V2), kV = sc::value_bytes(sc::QUARK_K3V2);
 static_assert(kSealRows == kQuarkBlock && kSealRows == sc::BLOCK && kHeadDim == sc::D);
 
-__global__ void store_blocks(QuarkStore dst, int64_t first, int blocks, int heads, const uint8_t* keys, const uint8_t* values, int offset) {
+// The records of every layer's heads in one launch: thread block (b, h, l) copies block (l * heads + h) * blocks + b of
+// `keys` and `values` (a KvSim's order) into layer l's block first + b, head h. A block also lands in its layer's hot
+// ring, where the run's newest block of a slot writes it (one whose slot a later block of the run shares writes none).
+__global__ void store_blocks(const QuarkStore* __restrict__ layers, int64_t first, int blocks, int heads,
+                             const uint8_t* __restrict__ keys, const uint8_t* __restrict__ values) {
+    const QuarkStore dst = layers[blockIdx.z];
     const int b = blockIdx.x, h = blockIdx.y;
     uint8_t* block = dst.blocks + (first + b) * dst.stride;
-    const int64_t src = (int64_t) h * blocks + offset + b;
+    const int64_t src = ((int64_t) blockIdx.z * heads + h) * blocks + b;
     auto* k = reinterpret_cast<uint4*>(block + h * kK);
     auto* v = reinterpret_cast<uint4*>(block + heads * kK + h * kV);
-    for (int i = threadIdx.x; i < kK / 16; i += blockDim.x) k[i] = reinterpret_cast<const uint4*>(keys + src * kK)[i];
-    for (int i = threadIdx.x; i < kV / 16; i += blockDim.x) v[i] = reinterpret_cast<const uint4*>(values + src * kV)[i];
-    if (dst.hot_blocks > 0) {
+    const auto* sk = reinterpret_cast<const uint4*>(keys + src * kK);
+    const auto* sv = reinterpret_cast<const uint4*>(values + src * kV);
+    for (int i = threadIdx.x; i < kK / 16; i += blockDim.x) k[i] = sk[i];
+    for (int i = threadIdx.x; i < kV / 16; i += blockDim.x) v[i] = sv[i];
+    if (dst.hot_blocks > 0 && b + dst.hot_blocks >= blocks) {
         uint8_t* hot = dst.hot + ((first + b) % dst.hot_blocks) * dst.stride;
         auto* hk = reinterpret_cast<uint4*>(hot + h * kK);
         auto* hv = reinterpret_cast<uint4*>(hot + heads * kK + h * kV);
-        for (int i = threadIdx.x; i < kK / 16; i += blockDim.x) hk[i] = reinterpret_cast<const uint4*>(keys + src * kK)[i];
-        for (int i = threadIdx.x; i < kV / 16; i += blockDim.x) hv[i] = reinterpret_cast<const uint4*>(values + src * kV)[i];
+        for (int i = threadIdx.x; i < kK / 16; i += blockDim.x) hk[i] = sk[i];
+        for (int i = threadIdx.x; i < kV / 16; i += blockDim.x) hv[i] = sv[i];
     }
 }
 
@@ -77,16 +82,10 @@ __global__ void set_sealed(int32_t* sealed, int32_t pos) { *sealed = pos; }
 
 }  // namespace
 
-void quark_store(const QuarkStore& dst, int64_t first_block, int blocks, int heads, const uint8_t* keys,
+void quark_store(const QuarkStore* layers, int n, int64_t first_block, int blocks, int heads, const uint8_t* keys,
                  const uint8_t* values, void* stream) {
-    // A pass can wrap the entire hot ring. Split it so two blocks never write the same hot slot concurrently.
-    int offset = 0;
-    while (offset < blocks) {
-        const int count = dst.hot_blocks > 0 ? (int) std::min<int64_t>(blocks - offset, dst.hot_blocks) : blocks;
-        store_blocks<<<dim3((unsigned) count, (unsigned) heads), 32, 0, (cudaStream_t) stream>>>(
-            dst, first_block + offset, blocks, heads, keys, values, offset);
-        offset += count;
-    }
+    store_blocks<<<dim3((unsigned) blocks, (unsigned) heads, (unsigned) n), 32, 0, (cudaStream_t) stream>>>(
+        layers, first_block, blocks, heads, keys, values);
     check("quark_store");
 }
 

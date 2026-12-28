@@ -114,11 +114,12 @@ void prepare(std::vector<__half>& ref, std::vector<__half>& dense, std::vector<u
     }
 }
 
-// The session's write path: the fp16 cells through kv_sim_gather, seal128_encode_blocks, quark_store and
-// quark_set_sealed, read back through quark_row4 (plain, hot-ringed and RAM-mapped stores).
+// The session's write path over two layers (the same cache twice, so both layers' records are one image): the fp16
+// cells through one kv_sim_gather, one seal128_encode_blocks a kind and one quark_store of the two layers' stores,
+// then quark_set_sealed, read back through quark_row4 (plain, hot-ringed and RAM-mapped stores).
 bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs, std::mt19937& rng) {
     Device dev;
-    constexpr int kBlocks = 3, kPos = kBlocks * sc::BLOCK, kStride = kRecord;
+    constexpr int kBlocks = 3, kLayers = 2, kPos = kBlocks * sc::BLOCK, kStride = kRecord;
     std::normal_distribution<float> normal(0.f, 0.5f);
     std::vector<__half> dense((size_t) kCap * kKv * kHd);
     for (int p = mg::kQuarkSink; p < mg::kQuarkSink + kPos; ++p)
@@ -130,10 +131,12 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
     auto* sealed_dev = dev.upload(std::vector<int32_t>{mg::kQuarkSink});
     mg::QuarkStore store{dev.alloc<uint8_t>(kBlocks * kStride), kStride, cb_dev, signs_dev, sealed_dev};
     check_at((int) 124, cudaMemset(store.blocks, 0xCD, kBlocks * kStride));
-    mg::QuarkStore hot = store;
+    mg::QuarkStore hot = store;   // the second layer's store, with a hot ring of two blocks
+    hot.blocks = dev.alloc<uint8_t>(kBlocks * kStride);
     hot.hot = dev.alloc<uint8_t>(2 * kStride);
     hot.hot_blocks = 2;
-    check_at((int) 128, cudaMemset(hot.hot, 0xCD, 2 * kStride));
+    check_at((int) 128, cudaMemset(hot.blocks, 0xCD, kBlocks * kStride));
+    check_at((int) 129, cudaMemset(hot.hot, 0xCD, 2 * kStride));
     uint8_t* pinned = nullptr;
     check_at((int) 130, cudaHostAlloc(&pinned, kBlocks * kStride, cudaHostAllocMapped));
     std::unique_ptr<uint8_t, decltype(&cudaFreeHost)> pin_guard(pinned, cudaFreeHost);
@@ -142,42 +145,44 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
     check_at((int) 134, cudaHostGetDevicePointer(&ram.blocks, pinned, 0));
 
     const mg::SegKv cache{dense_dev, dense_dev, kCap, 0, 0, dev.upload(std::vector<mg::QuarkStore>{store})};
-    // the unsealed recent cells as the codec's float rows, then encoded keys (3 bits) and values (2 bits)
+    // the unsealed recent cells of both layers as the codec's float rows (taken to the host before the encode rotates
+    // them in place), then encoded keys (3 bits) and values (2 bits), the two layers' records stored in one launch
     mg::KvSim s;
-    s.n = 1, s.n_kv = kKv;
-    s.c[0] = cache;
-    auto* xk = dev.alloc<float>((size_t) kBlocks * kKv * sc::BLOCK * kHd);
-    auto* xv = dev.alloc<float>((size_t) kBlocks * kKv * sc::BLOCK * kHd);
-    auto* ck = dev.alloc<uint8_t>(kBlocks * kKv * sc::block_bytes(sc::key_bits(kFmt)));
-    auto* cv = dev.alloc<uint8_t>(kBlocks * kKv * sc::block_bytes(sc::value_bits(kFmt)));
-    const size_t floats = (size_t) kBlocks * kKv * sc::BLOCK * kHd;   // a kind's gathered rows
-    std::vector<float> xkh(floats), xvh(floats);
+    s.n = kLayers, s.n_kv = kKv;
+    s.c[0] = s.c[1] = cache;
+    const size_t floats = (size_t) kLayers * kBlocks * kKv * sc::BLOCK * kHd;
+    auto* xk = dev.alloc<float>(floats);
+    auto* xv = dev.alloc<float>(floats);
+    auto* ck = dev.alloc<uint8_t>(kLayers * kBlocks * kKv * sc::block_bytes(sc::key_bits(kFmt)));
+    auto* cv = dev.alloc<uint8_t>(kLayers * kBlocks * kKv * sc::block_bytes(sc::value_bits(kFmt)));
     mg::kv_sim_gather(s, mg::kQuarkSink, kBlocks, xk, xv, nullptr);
+    std::vector<float> xkh(floats), xvh(floats);
     check_at((int) 153, cudaMemcpy(xkh.data(), xk, floats * sizeof(float), cudaMemcpyDeviceToHost));
     check_at((int) 154, cudaMemcpy(xvh.data(), xv, floats * sizeof(float), cudaMemcpyDeviceToHost));
-    basalt::kernels::seal128_encode_blocks(xk, kBlocks * kKv, sc::key_bits(kFmt), cb_dev, signs_dev, ck, nullptr, nullptr, 1, true);
-    basalt::kernels::seal128_encode_blocks(xv, kBlocks * kKv, sc::value_bits(kFmt), cb_dev, signs_dev, cv, nullptr, nullptr, 1, true);
-    mg::quark_store(store, 0, kBlocks, kKv, ck, cv, nullptr);
-    mg::quark_store(hot, 0, kBlocks, kKv, ck, cv, nullptr);
+    basalt::kernels::seal128_encode_blocks(xk, kLayers * kBlocks * kKv, sc::key_bits(kFmt), cb_dev, signs_dev, ck, nullptr, nullptr, 1, true);
+    basalt::kernels::seal128_encode_blocks(xv, kLayers * kBlocks * kKv, sc::value_bits(kFmt), cb_dev, signs_dev, cv, nullptr, nullptr, 1, true);
+    mg::quark_store(dev.upload(std::vector<mg::QuarkStore>{store, hot}), kLayers, 0, kBlocks, kKv, ck, cv, nullptr);
     mg::quark_set_sealed(sealed_dev, mg::kQuarkSink + kPos, nullptr);
     check_at((int) 151, cudaDeviceSynchronize());
     // 1) the gather's rows (keys and values) against the fp16 cells they should have read: a difference names the
     //    gather. The device encode's records against the host's own rotate + encode of those rows, byte for byte: a
-    //    difference names the encoder; and the rows the encode left in x against the host's rotation of them, bit
-    //    for bit. 2) The store's records against the encoder's output at their offset in the block (every head's
+    //    difference names the encoder; and the rows the encode left in x against the host's rotation of them, bit for
+    //    bit. 2) Each layer's store records against the encoder's output at their offset in the block (every head's
     //    keys, then every head's values): a difference names the store's copy. Agreement names the reader, asked in
     //    3) below.
     constexpr int kKb = sc::block_bytes(sc::key_bits(kFmt)), kVb = sc::block_bytes(sc::value_bits(kFmt));
-    std::vector<uint8_t> ck_host((size_t) kBlocks * kKv * kKb), cv_host((size_t) kBlocks * kKv * kVb);
-    std::vector<uint8_t> kr(ck_host.size()), vr(cv_host.size());   // the host's records of the gathered rows
-    std::vector<uint8_t> store_bytes((size_t) kBlocks * kStride);
-    std::vector<float> krot(floats), vrot(floats), xk_rot(floats), xv_rot(floats);   // the rows, rotated
+    std::vector<uint8_t> ck_host((size_t) kLayers * kBlocks * kKv * kKb), cv_host((size_t) kLayers * kBlocks * kKv * kVb);
+    std::vector<uint8_t> kr(kBlocks * kKv * kKb), vr(kBlocks * kKv * kVb);   // the host's records of the gathered rows
+    std::vector<float> krot(floats / kLayers), vrot(floats / kLayers), xk_rot(floats), xv_rot(floats);   // the rows, rotated
+    std::vector<uint8_t> store_bytes((size_t) kBlocks * kStride), hot_bytes((size_t) kBlocks * kStride);
     check_at((int) 158, cudaMemcpy(ck_host.data(), ck, ck_host.size(), cudaMemcpyDeviceToHost));
     check_at((int) 159, cudaMemcpy(cv_host.data(), cv, cv_host.size(), cudaMemcpyDeviceToHost));
     check_at((int) 160, cudaMemcpy(store_bytes.data(), store.blocks, store_bytes.size(), cudaMemcpyDeviceToHost));
+    check_at((int) 161, cudaMemcpy(hot_bytes.data(), hot.blocks, hot_bytes.size(), cudaMemcpyDeviceToHost));
     check_at((int) 162, cudaMemcpy(xk_rot.data(), xk, floats * sizeof(float), cudaMemcpyDeviceToHost));
     check_at((int) 163, cudaMemcpy(xv_rot.data(), xv, floats * sizeof(float), cudaMemcpyDeviceToHost));
-    int rotated_bad = 0;   // the rows the encode left in x against the host's rotation, both kinds
+    const std::vector<uint8_t>* const stores[kLayers] = {&store_bytes, &hot_bytes};
+    int rotated_bad = 0;   // the rows the encode left in x against the host's rotation, both kinds and layers
     // the differing bytes of two records; the first one's place and both its bytes
     auto compare_bytes = [](const uint8_t* a, const uint8_t* b, int n, int& first, int& a0, int& b0) {
         int bad = 0;
@@ -199,24 +204,26 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
         const std::vector<float>& x = value ? xvh : xkh;
         const std::vector<uint8_t>& enc = value ? cv_host : ck_host;
         std::vector<uint8_t>& host = value ? vr : kr;
-        std::vector<float>& rot = value ? vrot : krot;   // the host's rotation of the gathered rows
-        const std::vector<float>& x_rot = value ? xv_rot : xk_rot;   // what the encode left in x
-        int gather_bad = 0;
+        std::vector<float>& rot = value ? vrot : krot;   // the host's rotation of the gathered rows, a layer's
+        const std::vector<float>& x_rot = value ? xv_rot : xk_rot;   // what the encode left in x, both layers
+        int gather_bad = 0, rot_bad = 0;
         for (int h = 0; h < kKv; ++h)
             for (int b = 0; b < kBlocks; ++b) {
                 float block[sc::BLOCK * kHd];
                 for (int t = 0; t < sc::BLOCK; ++t) {
                     for (int d = 0; d < kHd; ++d) {
-                        const size_t at = (size_t) ((h * kBlocks + b) * sc::BLOCK + t) * kHd + d;
                         const float orig =
                             __half2float(dense[(size_t) ((mg::kQuarkSink + b * sc::BLOCK + t) * kKv + h) * kHd + d]);
-                        if (fabsf(x[at] - orig) > 1e-3f) {
-                            if (gather_bad < 3)
-                                std::printf("gather differs: %s head %d block %d row %d dim %d got %.5f orig %.5f\n", name,
-                                            h, b, t, d, x[at], orig);
-                            ++gather_bad;
+                        for (int l = 0; l < kLayers; ++l) {
+                            const size_t at = (size_t) ((l * kKv + h) * kBlocks + b) * sc::BLOCK * kHd + t * kHd + d;
+                            if (fabsf(x[at] - orig) > 1e-3f) {
+                                if (gather_bad < 3)
+                                    std::printf("gather differs: %s layer %d head %d block %d row %d dim %d got %.5f orig %.5f\n",
+                                                name, l, h, b, t, d, x[at], orig);
+                                ++gather_bad;
+                            }
                         }
-                        block[t * kHd + d] = x[at];
+                        block[t * kHd + d] = x[(size_t) (h * kBlocks + b) * sc::BLOCK * kHd + t * kHd + d];
                     }
                     sc::rotate(block + t * kHd, signs.data());
                 }
@@ -227,36 +234,37 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
             }
         std::printf("gather rows (%s): %d differences of %d (%s)\n", name, gather_bad, (int) floats,
                     gather_bad == 0 ? "the gather agrees with the cells" : "the gather disagrees");
-        int rot_bad = 0;
-        for (size_t i = 0; i < rot.size(); ++i)
-            rot_bad += std::memcmp(&x_rot[i], &rot[i], sizeof(float)) != 0;
+        for (int l = 0; l < kLayers; ++l)
+            for (size_t i = 0; i < rot.size(); ++i)
+                rot_bad += std::memcmp(&x_rot[(size_t) l * rot.size() + i], &rot[i], sizeof(float)) != 0;
         rotated_bad += rot_bad;
         std::printf("rotated rows (%s): x after the encode differs from the host's rotation in %d of %d floats (%s)\n", name,
                     rot_bad, (int) floats, rot_bad == 0 ? "bit for bit" : "DIFFERS");
-        for (int h = 0; h < kKv; ++h) {
-            int enc_bad = 0, enc_blocks = 0, st_bad = 0, st_blocks = 0;
-            for (int b = 0; b < kBlocks; ++b) {
-                const uint8_t* e = enc.data() + (size_t) (h * kBlocks + b) * rb;
-                const uint8_t* r = host.data() + (size_t) (h * kBlocks + b) * rb;
-                const size_t store_at =
-                    (size_t) b * kStride + (value ? (size_t) kKv * kKb + (size_t) h * kVb : (size_t) h * kKb);
-                int first = -1, e0 = 0, r0 = 0;
-                const int bad = compare_bytes(e, r, rb, first, e0, r0);
-                enc_bad += bad, enc_blocks += bad != 0;
-                if (bad && enc_blocks <= 2)
-                    std::printf("encode bytes differ: %s head %d block %d byte %d (row %d): %d of %d bytes, device %02x "
-                                "host %02x\n", name, h, b, first, first / sc::code_bytes(bits), bad, rb, e0, r0);
-                const int sbad = compare_bytes(store_bytes.data() + store_at, e, rb, first, e0, r0);
-                st_bad += sbad, st_blocks += sbad != 0;
-                if (sbad && st_blocks <= 2)
-                    std::printf("store bytes differ: %s head %d block %d offset %zu byte %d: %d of %d bytes, store %02x "
-                                "encoder %02x\n", name, h, b, store_at, first, sbad, rb, e0, r0);
+        for (int l = 0; l < kLayers; ++l)
+            for (int h = 0; h < kKv; ++h) {
+                int enc_bad = 0, enc_blocks = 0, st_bad = 0, st_blocks = 0;
+                for (int b = 0; b < kBlocks; ++b) {
+                    const uint8_t* e = enc.data() + (size_t) ((l * kKv + h) * kBlocks + b) * rb;
+                    const uint8_t* r = host.data() + (size_t) (h * kBlocks + b) * rb;
+                    const size_t store_at =
+                        (size_t) b * kStride + (value ? (size_t) kKv * kKb + (size_t) h * kVb : (size_t) h * kKb);
+                    int first = -1, e0 = 0, r0 = 0;
+                    const int bad = compare_bytes(e, r, rb, first, e0, r0);
+                    enc_bad += bad, enc_blocks += bad != 0;
+                    if (bad && enc_blocks <= 2)
+                        std::printf("encode bytes differ: %s layer %d head %d block %d byte %d (row %d): %d of %d bytes, device %02x "
+                                    "host %02x\n", name, l, h, b, first, first / sc::code_bytes(bits), bad, rb, e0, r0);
+                    const int sbad = compare_bytes(stores[l]->data() + store_at, e, rb, first, e0, r0);
+                    st_bad += sbad, st_blocks += sbad != 0;
+                    if (sbad && st_blocks <= 2)
+                        std::printf("store bytes differ: %s layer %d head %d block %d offset %zu byte %d: %d of %d bytes, store %02x "
+                                    "encoder %02x\n", name, l, h, b, store_at, first, sbad, rb, e0, r0);
+                }
+                std::printf("encode bytes (%s): layer %d head %d differing %d of %d in %d blocks\n", name, l, h, enc_bad,
+                            kBlocks * rb, enc_blocks);
+                std::printf("store bytes (%s): layer %d head %d differing %d of %d in %d blocks\n", name, l, h, st_bad,
+                            kBlocks * rb, st_blocks);
             }
-            std::printf("encode bytes (%s): head %d differing %d of %d in %d blocks\n", name, h, enc_bad, kBlocks * rb,
-                        enc_blocks);
-            std::printf("store bytes (%s): head %d differing %d of %d in %d blocks\n", name, h, st_bad, kBlocks * rb,
-                        st_blocks);
-        }
     }
 
     // the expected image, a plane a kind: the host's own decode of its records of the gathered rows, the codec's
