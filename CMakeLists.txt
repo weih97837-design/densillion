@@ -10,7 +10,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
 basalt_check_build_tools()
 # Set the default after reading the toolchain and before enabling the languages.
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
-project(basalt VERSION 0.11.0 LANGUAGES C CXX CUDA)
+project(basalt VERSION 1.2.0 LANGUAGES C CXX CUDA)
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
@@ -19,8 +19,14 @@ basalt_check_host_compiler()
 include(cmake/target_arch.cmake)
 # The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
+set(BASALT_PACKAGE_VERSION "1.2.0" CACHE STRING "Version printed by the packaged binaries")
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" _basalt_package_base "${BASALT_PACKAGE_VERSION}")
+if(NOT _basalt_package_base STREQUAL PROJECT_VERSION OR
+   NOT BASALT_PACKAGE_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$")
+  message(FATAL_ERROR "BASALT_PACKAGE_VERSION must match project version ${PROJECT_VERSION}, optionally with a prerelease suffix")
+endif()
 file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
-     CONTENT "#define BASALT_VERSION \"@PROJECT_VERSION@\"\n" @ONLY)
+     CONTENT "#define BASALT_VERSION \"@BASALT_PACKAGE_VERSION@\"\n" @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,12 +45,6 @@ option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost
 option(BASALT_TEST_INJECTION "Compile the loan-return failure-injection test hook" OFF)
 if(BASALT_TEST_INJECTION)
   add_compile_definitions(BASALT_TEST_INJECTION=1)
-endif()
-# The test build's experimental --kv values (a model still names its own); off in shipped builds, whose flag lists and
-# refusals are the release's.
-option(BASALT_KV_TEST "Accept the experimental test-only --kv values in the flag checks" OFF)
-if(BASALT_KV_TEST)
-  add_compile_definitions(BASALT_KV_TEST=1)
 endif()
 # The local 32-layer Muse Glimmer scheduling fixture beside the release: its DFlash 2 drafter's taps 1, 9, 17, 25, 29
 # (src/models/museglimmer/fixture_profile.cpp). Off in shipped builds, which refuse the fixture and run the release's

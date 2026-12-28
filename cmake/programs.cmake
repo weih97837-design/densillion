@@ -46,6 +46,8 @@ add_executable(basalt src/program/generate.cpp
                        src/program/cli/startup.cpp
                        src/program/cli/gpu.cpp)
 basalt_ship_to_bin(basalt)
+# shipped as Densillion: the targets keep their names, the files are densillion, densillion-bench, densillion-vision
+set_target_properties(basalt PROPERTIES OUTPUT_NAME densillion)
 # the executable links cuBLAS, whose runtime DLL the hosted Windows runner lacks (only the development files are installed),
 # so it cannot start there; the Linux run covers the flag for every platform
 if(BUILD_TESTING AND NOT WIN32)
@@ -160,6 +162,7 @@ add_library(basalt_bench_objects OBJECT src/program/bench_main.cpp src/program/b
 add_executable(basalt-bench)
 target_link_libraries(basalt-bench PRIVATE basalt_bench_objects)
 basalt_ship_to_bin(basalt-bench)
+set_target_properties(basalt-bench PROPERTIES OUTPUT_NAME densillion-bench)
 # the image encoder sidecar, bin/basalt-vision (its own project, built with this one)
 add_subdirectory(tools/vision)
 if(BASALT_MODEL_QWEN4EXP)

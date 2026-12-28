@@ -52,27 +52,49 @@ jobs:
           git archive "$TAG" docs/changelog | tar -x -C "$RUNNER_TEMP/at-tag"
           python3 tools/check_changelog.py --release "$TAG" --history --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/at-tag/docs/changelog"
 
-  build:
+  # The release matrix depends on the tag: a pre-release tag (one with '-') ships Windows x64 only, and a Glimmer-only
+  # model set; a full release keeps the complete matrix and `all`. Plan this here so the matrix is a plain value by the
+  # time `build` expands it (jobs.<id>.if is evaluated before matrix expansion).
+  plan:
     needs: changelog
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      models: ${{ steps.plan.outputs.models }}
+    steps:
+      - name: Plan
+        id: plan
+        env:
+          TAG: ${{ env.TAG }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          tag = os.environ["TAG"]
+          pre = "-" in tag
+          if pre:
+              rows = [{"os": "windows-2022", "platform": "windows-x64", "cuda_arch": 120, "cuda_version": "13.0.2"}]
+              models = "museglimmer"
+          else:
+              rows = [
+                  {"os": "ubuntu-24.04", "platform": "linux-x64", "cuda_arch": 120},
+                  {"os": "ubuntu-24.04-arm", "platform": "linux-arm64", "cuda_arch": 121},
+                  {"os": "windows-2022", "platform": "windows-x64", "cuda_arch": 120},
+                  {"os": "windows-11-arm", "platform": "windows-arm64", "cuda_arch": 121, "cuda_version": "13.5.0"},
+              ]
+              models = "all"
+          print(f"matrix={json.dumps({'include': rows})}", file=__import__("sys").stdout)
+          print(f"models={models}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"matrix={json.dumps({'include': rows})}\n")
+              f.write(f"models={models}\n")
+          PY
+
+  build:
+    needs: [changelog, plan]
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux-x64
-            cuda_arch: 120
-          - os: ubuntu-24.04-arm   # the DGX Spark's build: Arm64 with the integrated GB10 (12.1)
-            platform: linux-arm64
-            cuda_arch: 121
-          - os: windows-2022
-            platform: windows-x64
-            cuda_arch: 120
-          # Windows on Arm, the RTX Spark's integrated Blackwell (12.1, NEON). CUDA's windows-arm64 packages begin
-          # at 13.4.1, so this row builds against its own toolkit.
-          - os: windows-11-arm
-            platform: windows-arm64
-            cuda_arch: 121
-            cuda_version: "13.5.0"
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     defaults:
@@ -101,7 +123,7 @@ jobs:
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=OFF
-          -DBASALT_MODELS=all
+          -DBASALT_MODELS=${{ needs.plan.outputs.models }}
           -DBASALT_PYTHON_ENV=OFF
           -DBASALT_CUDA_RUNPATH=OFF
           -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}

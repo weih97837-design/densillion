@@ -17,8 +17,8 @@ import re
 import sys
 from pathlib import Path
 
-TAG = re.compile(r"v(\d+\.\d+\.\d+)")
-ARCHIVE = re.compile(r"basalt-v\d+\.\d+\.\d+-(?P<platform>[a-z0-9-]+)\.(?:tar\.gz|zip)")
+TAG = re.compile(r"v(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?")
+ARCHIVE = re.compile(r"densillion-v\d+\.\d+\.\d+(?P<pre>(?:-[0-9A-Za-z.]+)*?)-(?P<platform>(?:linux|windows)-(?:x64|arm64))\.(?:tar\.gz|zip)")
 
 
 def sha256_of(path: Path) -> str:
@@ -42,7 +42,7 @@ def manifest(tag: str, commit: str, assets: Path, meta: Path, min_driver: int) -
     for p in files:
         a = ARCHIVE.fullmatch(p.name)
         if not a:
-            raise ValueError(f"{p.name} is not a release archive (basalt-<tag>-<platform>.tar.gz or .zip)")
+            raise ValueError(f"{p.name} is not a release archive (densillion-<tag>-<platform>.tar.gz or .zip)")
         platform = a["platform"]
         sidecar = meta / f"{platform}.json"
         if not sidecar.is_file():
