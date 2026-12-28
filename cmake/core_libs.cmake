@@ -193,6 +193,12 @@ target_link_libraries(stq_dense_kernels PUBLIC $<LINK_ONLY:core> ${_gpu_runtime_
 add_library(session_core STATIC src/core/head_draws.cpp)
 target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(session_core PUBLIC kernels core warnings ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # the QuarkKV block codec, host reference (header only)
+  add_executable(seal_codec_test tests/kernels/seal_codec_test.cpp)
+  target_include_directories(seal_codec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME seal_codec_test COMMAND seal_codec_test)
+endif()
 if(BASALT_MODEL_QWEN4EXP)
 # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
 if(BUILD_TESTING)
