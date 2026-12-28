@@ -14,6 +14,7 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/throw.hpp"
 #include "kv_fp4.cuh"
+#include "kv_quark.cuh"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -166,6 +167,21 @@ __global__ void __launch_bounds__(256) stage_kv_to_fp16_kernel(const uint8_t* __
                               (int) threadIdx.x);
 }
 
+// Each warp expands one logical cache row, including the unsealed FP16 range and the sink.
+__global__ void __launch_bounds__(256) stage_quark_to_fp16(SegKv cache, __half* keys, __half* values, int cells, int heads) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int row = (int) blockIdx.x * (256 / 32) + (int) threadIdx.x / 32;
+    if (row >= cells * heads) return;
+    const int lane = (int) threadIdx.x % 32, cell = row / heads, head = row % heads;
+    const bool value = blockIdx.y != 0;
+    __half* out = (value ? values : keys) + (int64_t) row * HD + 4 * lane;
+    __half decoded[4];
+    quark_row4(cache, cell, heads, head, value, true, lane, decoded);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = decoded[i];
+}
+
 struct PromptArgs {
     const float* q;
     int64_t pos0;
@@ -200,6 +216,7 @@ struct PromptTile {
 template <int KF, int kKeys, int kStages, int kRawStages>
 struct Cfg {
     static constexpr bool kDirect = KF == (int) KvType::F16;
+    static constexpr bool kQuark = KF == (int) KvType::Quark;
     // The four-stage fp16 tile leaves room for a score and weight slot per group and stage.
     static constexpr bool kPipe = kDirect && kKeys == 32 && kStages == 4;
     static constexpr bool kSelf = kDirect && !kPipe;
@@ -214,7 +231,7 @@ struct Cfg {
     static constexpr int kRawCodes = 2 * kKeys * kRowB;
     static constexpr int kRaw = kRawCodes + (KF == (int) KvType::I8 || KF == (int) KvType::N4 ? 2 * kKeys * 16 : 0);
     static constexpr int kRawAt = kStages * kStage;
-    static constexpr int kTileAt = kRawAt + (kDirect ? 0 : kRawStages * kRaw);
+    static constexpr int kTileAt = kRawAt + (kDirect || kQuark ? 0 : kRawStages * kRaw);
     static constexpr int kBarAt = kTileAt + kSlots * sizeof(PromptTile);
     static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages + 2 * kSlots) * 8; }   // then the barriers
 };
@@ -296,7 +313,24 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         for (int i = 0; t0 + i <= t1; ++i) stage_tile(i);
         return;
     }
-    if constexpr (!C::kDirect) if (wp == kConsumers) {   // int8, E4M3, NVFP4: tile i's raw rows into raw stage i % kRawStages
+    if constexpr (C::kQuark) if (wp == kConsumers) {   // the codec's records decode per tile into the fp16 stages
+        for (int i = 0; t0 + i <= t1; ++i) {
+            const int s = i % kStages;
+            if (i >= kStages) bar_wait(empty + s, (unsigned) ((i / kStages - 1) & 1));
+            auto* dst = reinterpret_cast<__half*>(sm + s * C::kStage);
+            for (int r = 0; r < 2 * kKeys; ++r) {
+                const int key = (t0 + i) * kKeys + r % kKeys;
+                __half h4[4];
+                quark_row4(cache, key, n_kv, h, r >= kKeys, key >= kmin && key <= kmax, lane, h4);
+                const int at = (r >= kKeys ? kKeys * HD : 0) + sw<kKeys>(r % kKeys, lane * 4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) dst[at + j] = h4[j];
+            }
+            bar_arrive(full + s);
+        }
+        return;
+    }
+    if constexpr (!C::kDirect && !C::kQuark) if (wp == kConsumers) {   // int8, E4M3, NVFP4: tile i's raw rows into raw stage i % kRawStages
                                                        // (lane 0), converted into stage i % kStages by the warp
         const auto fetch = [&](int i) {
             if (lane != 0) return;
@@ -656,7 +690,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         const cuuint64_t ks[2] = {HD * 2, (cuuint64_t) kv.cs}, vs[2] = {HD * 2, (cuuint64_t) kv.vcs};
         a.kmap = encode(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, kv.k, dim, ks, box, CU_TENSOR_MAP_SWIZZLE_128B);
         a.vmap = encode(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, kv.v, dim, vs, box, CU_TENSOR_MAP_SWIZZLE_128B);
-    } else {
+    } else if constexpr (!C::kQuark) {   // Quark: no map, the producer warp decodes the records itself
         const cuuint64_t rb = C::kRowB;   // a head's bytes of a row
         const cuuint64_t dim[3] = {rb, nkv, cells};
         const cuuint32_t box[3] = {(cuuint32_t) rb, 1, kKeys};
@@ -727,6 +761,29 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
     return true;
 }
 
+template <int kKeys, int kStages>
+bool try_launch_staged_quark(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaStream_t st) {
+    const int64_t end = a.pos0 + rows;
+    if (end <= 0) return false;
+    const int n_kv = a.sh.n_kv;
+    const size_t cell_bytes = (size_t) n_kv * HD * sizeof(__half);
+    const size_t half_bytes = (size_t) end * cell_bytes;
+    // The caller lends two equal-sized planes until the attention on this stream finishes; the layer's cells decode
+    // into them once, then the direct fp16 tile path runs as it would over an fp16 cache.
+    if (!p.stage_k || !p.stage_v || half_bytes > p.stage_bytes) return false;
+    auto* k_out = static_cast<__half*>(p.stage_k);
+    auto* v_out = static_cast<__half*>(p.stage_v);
+    const dim3 sgrid((unsigned) ((end * n_kv + 7) / 8), 2);
+    bk::launch_pdl(stage_quark_to_fp16, sgrid, dim3(256), 0, st, a.kv, k_out, v_out, (int) end, n_kv);
+    a.kv.cap = end;
+    a.kv.quark = nullptr;
+    a.kv.k = k_out;
+    a.kv.v = v_out;
+    a.kv.cs = a.kv.vcs = (int64_t) cell_bytes;
+    launch<(int) KvType::F16, kKeys, kStages>(a, rows, G, st);
+    return true;
+}
+
 template <int KF, int kKeys, int kStages, int kRawStages = 0>
 bool try_launch_raw_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaStream_t st) {
     if (!p.stage_k || !p.stage_v) return false;
@@ -767,7 +824,10 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
     const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;
-    if (p.kv_type == KvType::F16) {
+    if (p.kv_type == KvType::Quark) {
+        constexpr int Q = (int) KvType::Quark;
+        if (!try_launch_staged_quark<32, 5>(p, a, rows, G, st)) launch<Q, 32, 3>(a, rows, G, st);
+    } else if (p.kv_type == KvType::F16) {
         if (!try_launch_staged<F16, 48, 4>(p, a, rows, G, st)) launch<F16, 48, 4>(a, rows, G, st);
     } else if (p.kv_type == KvType::I8) {
         // A pair of positions needs one block per KV head, even for a final unpaired position.
