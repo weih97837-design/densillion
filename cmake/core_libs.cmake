@@ -32,7 +32,8 @@ endif()
 add_library(core_host STATIC src/core/conversation_arena.cpp src/core/conversation_buffer.cpp src/core/conversation_cache.cpp
                              src/core/conversation_memory.cpp src/core/conversation_pool.cpp src/core/conversation_prefault.cpp
                              src/core/diag.cpp src/core/host_range_lock.cpp
-                             src/core/kv_floor.cpp src/core/load_progress.cpp src/core/protocol.cpp src/core/tier_policy.cpp)
+                             src/core/kv_floor.cpp src/core/load_progress.cpp src/core/protocol.cpp src/core/tier_policy.cpp
+                             src/core/calibration.cpp src/core/calibration_disk.cpp)
 target_include_directories(core_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(core_host PUBLIC platform warnings)
 
@@ -371,6 +372,7 @@ if(BUILD_TESTING)
   # core sizing/retention tests (CPU, no GPU, no file)
   add_executable(core_header_tests
     tests/core/core_header_suite_main.cpp
+    tests/core/calibration_test.cpp
     tests/core/draft_cum_test.cpp
     tests/core/conversation_cache_test.cpp
     tests/core/conversation_cache_slots_test.cpp
