@@ -33,7 +33,7 @@ add_library(core_host STATIC src/core/conversation_arena.cpp src/core/conversati
                              src/core/conversation_memory.cpp src/core/conversation_pool.cpp src/core/conversation_prefault.cpp
                              src/core/diag.cpp src/core/host_range_lock.cpp
                              src/core/kv_floor.cpp src/core/load_progress.cpp src/core/protocol.cpp src/core/tier_policy.cpp
-                             src/core/calibration.cpp src/core/calibration_disk.cpp)
+                             src/core/calibration.cpp src/core/calibration_disk.cpp src/core/calibration_prefill.cpp)
 target_include_directories(core_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(core_host PUBLIC platform warnings)
 

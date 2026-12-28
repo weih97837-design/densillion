@@ -1,15 +1,20 @@
 // tests/core/calibration_test.cpp - the disk tier's calibration on the host: the cost model, the record, and the
 // calibration over a probe that answers with scripted figures (a test double; the real probe runs on a scratch folder
-// at the end). What the doubles prove is the arithmetic and the flow; a model's real figures come from the engine.
+// at the end). What the doubles prove is the arithmetic, the order of a probe's calls and its undo; a model's real
+// figures come from the engine.
 #include "basalt/core/calibration.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace calibration_test {
@@ -25,10 +30,10 @@ inline void check(bool value, const char* description) {
     }
 }
 
-// ---- the probe's double ----
+// ---- the disk probe's double ----
 struct Script {
     ProbeResult result = ProbeResult::Measured;
-    double latency_s = 0.001, bytes_per_second = 3e9;
+    double latency_s = 0.001, bytes_per_second = 3e9, page_cache_bytes_per_second = 4e9;
     int calls = 0;
 };
 inline Script script;
@@ -41,12 +46,44 @@ ProbeResult scripted_probe(const std::string&, uint64_t, const ProbeBounds&, Dis
     }
     out.latency_s = script.latency_s;
     out.bytes_per_second = out.best_bytes_per_second = script.bytes_per_second;
+    out.page_cache_bytes_per_second = script.page_cache_bytes_per_second;
     out.probe_bytes = 1u << 20;
     out.bypassed_cache = true;
     out.latency_samples = 4;
     out.passes_done = 2;
     return ProbeResult::Measured;
 }
+
+// ---- the prefill probe's double: a session's entries, in the order the probe drives them ----
+struct FakeSession {
+    std::vector<std::string> calls;
+    int64_t room_asked = 0;
+    std::vector<int32_t> ids;
+    int64_t pos = -1, total = -1;
+    PrefillTarget::Status room_status = PrefillTarget::Status::Ok, read_status = PrefillTarget::Status::Ok;
+    bool throws = false;
+    PrefillTarget target() {
+        PrefillTarget t;
+        t.room = [this](int64_t positions) {
+            calls.push_back("room");
+            room_asked = positions;
+            return room_status;
+        };
+        t.prefill = [this](const int32_t* tokens, int n, int64_t at, int64_t whole) {
+            calls.push_back("prefill");
+            ids.assign(tokens, tokens + n);
+            pos = at;
+            total = whole;
+            if (throws) throw std::runtime_error("a model's prefill threw");
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));   // the read takes the double's time
+            return read_status;
+        };
+        t.end_prompt = [this] { calls.push_back("end_prompt"); };
+        t.release = [this] { calls.push_back("release"); };
+        t.clear_history = [this] { calls.push_back("clear_history"); };
+        return t;
+    }
+};
 
 // A scratch folder under the temp directory, one a run.
 struct Scratch {
@@ -55,7 +92,8 @@ struct Scratch {
         static int n = 0;
         dir = pf::temp_dir() + "/basalt-calibration-test-" + std::to_string(pf::file_time_now()) + "-" + std::to_string(pf::now_us()) +
               "-" + std::to_string(++n);
-        std::filesystem::remove_all(dir);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
         check(pf::make_dirs(dir), "the scratch folder is created");
     }
     ~Scratch() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
@@ -83,7 +121,7 @@ Scope scope(const char* format = "fp16") {
     Scope s;
     s.model = "museglimmer file=abc";
     s.format = format;
-    s.device = "D:/cache/conversations";
+    s.device = "D:/cache/conversations volume=0123456789abcdef";
     s.config = "kv=default spec=4 engine=0.11.0";
     return s;
 }
@@ -131,7 +169,7 @@ void cost_model() {
     check(!short_ctx.found && !short_ctx.insufficient, "a context shorter than the crossover holds no crossover");
     // insufficient: a rate missing
     const Crossover blind_cross = crossover(fallback_rates(), linear_image, 8192, 16);
-    check(!blind_cross.found && blind_cross.insufficient, "without a prefill figure the crossover is insufficient, never a number");
+    check(!blind_cross.found && blind_cross.insufficient, "the fallback's rates price no crossover: insufficient, never a number");
     const Crossover no_disk = crossover(measured_rates(0, 0, 2e4), linear_image, 8192, 16);
     check(!no_disk.found && no_disk.insufficient, "without a disk figure likewise");
     const Crossover no_image = crossover(r, nullptr, 8192, 16);
@@ -144,6 +182,12 @@ void cost_model() {
     check(medium.found && medium.tokens > stepped.tokens, "a slower disk and a longer fixed read price a longer crossover");
     const Crossover at_fallback = crossover(measured_rates(0.002, 1.5e9, 2e4), linear_image, 8192, 16);
     check(!at_fallback.found, "at the fallback's rate this image never pays for itself: the figure is the disk's, not a default's");
+    // a measured restore overhead counts in the read back; an unmeasured one does not
+    Rates restore = r;
+    restore.restore_overhead_s = 0.004;
+    check(std::fabs(read_back_s(restore, 3e9) - 1.001) < 1e-9, "an overhead nobody measured is not priced");
+    restore.restore_overhead_measured = true;
+    check(std::fabs(read_back_s(restore, 3e9) - 1.005) < 1e-9, "a measured one is");
 
     // what the consumer gets: zeros for what nobody measured, the fixed read in the one overhead field
     const SpillFigures f = spill_figures(r);
@@ -152,7 +196,7 @@ void cost_model() {
     const SpillFigures blind_f = spill_figures(blind);
     check(blind_f.disk_bytes_per_second == 0 && blind_f.prefill_tokens_per_second == 0 && blind_f.restore_overhead_s == 0,
           "the fallback's figures hand the consumer zeros, so its own fallback applies: nothing passes for a measurement");
-    Rates restore = r;
+    restore = r;
     restore.restore_overhead_s = 0.005;
     restore.restore_overhead_measured = true;
     check(std::fabs(spill_figures(restore).restore_overhead_s - 0.006) < 1e-12, "a measured restore overhead adds to the disk's fixed read");
@@ -161,11 +205,79 @@ void cost_model() {
     check(spill_figures(half).prefill_tokens_per_second == 0, "a prefill figure that is not measured is not handed over");
 }
 
+void prefill_probe() {
+    using Outcome = PrefillProbe::Outcome;
+    using Status = PrefillTarget::Status;
+    const std::vector<std::string> undo{"prefill", "end_prompt", "release", "clear_history"};
+    {
+        FakeSession s;
+        const PrefillProbe p = probe_prefill(s.target(), 2048, 50000, 8192, 7);
+        check(p.outcome == Outcome::Measured && p.tokens == 2048 && p.ms > 0 && p.tokens_per_second > 0, "a probe over a session that reads measures");
+        check(s.calls == std::vector<std::string>{"room", "prefill", "end_prompt", "release", "clear_history"},
+              "the probe asks for room, reads, then undoes: end_prompt, release, clear_history, in that order");
+        check(s.room_asked == 2048 && s.pos == 0 && s.total == 2048 && (int64_t) s.ids.size() == 2048,
+              "the read is the probe's tokens at position 0, the whole of them, and the room is for the same tokens");
+        bool in_range = true;
+        for (int32_t id : s.ids) in_range = in_range && id >= 0 && id < 50000;
+        check(in_range, "every synthetic id is below the vocabulary");
+        FakeSession again, other;
+        probe_prefill(again.target(), 2048, 50000, 8192, 7);
+        probe_prefill(other.target(), 2048, 50000, 8192, 8);
+        check(again.ids == s.ids && other.ids != s.ids, "one seed reads one probe: a scope's probe is the same read at every start");
+    }
+    {   // bounded by the context, and off
+        FakeSession s;
+        const PrefillProbe p = probe_prefill(s.target(), 2048, 50000, 1000, 1);
+        check(p.outcome == Outcome::Measured && p.tokens == 1000 && s.room_asked == 1000, "a probe never reads past the context");
+        FakeSession off, no_context, no_vocab;
+        check(probe_prefill(off.target(), 0, 50000, 8192, 1).outcome == Outcome::Disabled && off.calls.empty(), "a probe of no tokens calls nothing");
+        check(probe_prefill(no_context.target(), 2048, 50000, 0, 1).outcome == Outcome::Disabled && no_context.calls.empty(), "nor one a context holds none of");
+        check(probe_prefill(no_vocab.target(), 2048, 0, 8192, 1).outcome == Outcome::Disabled && no_vocab.calls.empty(), "nor one without a vocabulary");
+        PrefillTarget partial;
+        partial.room = [](int64_t) { return Status::Ok; };
+        check(probe_prefill(partial, 2048, 50000, 8192, 1).outcome == Outcome::Disabled, "a target without every entry is not driven");
+    }
+    {   // the room: refused or failed, nothing was taken and nothing is undone
+        FakeSession refused, failed;
+        refused.room_status = Status::Refused;
+        failed.room_status = Status::Failed;
+        check(probe_prefill(refused.target(), 2048, 50000, 8192, 1).outcome == Outcome::NoRoom && refused.calls == std::vector<std::string>{"room"},
+              "a refused room is no room: nothing else is called");
+        check(probe_prefill(failed.target(), 2048, 50000, 8192, 1).outcome == Outcome::Failed && failed.calls == std::vector<std::string>{"room"},
+              "a failed one is a failure, and nothing else is called");
+    }
+    {   // the read refused or failed: the undo runs all the same
+        FakeSession refused, failed;
+        refused.read_status = Status::Refused;
+        failed.read_status = Status::Failed;
+        std::vector<std::string> all{"room"};
+        all.insert(all.end(), undo.begin(), undo.end());
+        check(probe_prefill(refused.target(), 2048, 50000, 8192, 1).outcome == Outcome::Refused && refused.calls == all,
+              "a refused read is undone like a measured one");
+        check(probe_prefill(failed.target(), 2048, 50000, 8192, 1).outcome == Outcome::Failed && failed.calls == all,
+              "a failed read is undone like a measured one");
+    }
+    {   // the read threw: the undo runs first, then the throw goes on to the engine
+        FakeSession s;
+        s.throws = true;
+        bool threw = false;
+        std::vector<std::string> all{"room"};
+        all.insert(all.end(), undo.begin(), undo.end());
+        try {
+            probe_prefill(s.target(), 2048, 50000, 8192, 1);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw && s.calls == all, "a read that threw is undone before its throw goes on");
+    }
+}
+
 void record_roundtrip() {
     Scratch s;
     Calibration c;
     c.scope = scope();
     c.rates = measured_rates(0.0007, 2.5e9, 18000);
+    c.rates.prefill_source = Rates::Prefill::Probe;
     c.crossover = crossover(c.rates, linear_image, 8192, 16);
     c.max_context = 8192;
     c.outcome = Outcome::Calibrated;
@@ -174,6 +286,11 @@ void record_roundtrip() {
     c.latency_samples = 32;
     c.throughput_passes = 2;
     c.measured_at = 1234567;
+    c.prefill_probe_tokens = 2048;
+    c.prefill_probe_ms = 110.5;
+    c.page_cache_bytes_per_second = 5e9;
+    c.observed_read_bytes_per_second = 2.2e9;
+    c.observed_reads = 3;
     std::string err;
     check(save(s.dir, c, err), ("the record saves: " + err).c_str());
     check(!s.exists(record_path(s.dir, c.scope.key()) + ".tmp"), "the record's temporary file is gone once it is renamed over");
@@ -181,14 +298,16 @@ void record_roundtrip() {
     check(load(s.dir, c.scope.key(), back, err), ("the record loads: " + err).c_str());
     check(back.scope == c.scope && back.rates.disk_latency_s == c.rates.disk_latency_s &&
               back.rates.disk_bytes_per_second == c.rates.disk_bytes_per_second && back.rates.prefill_tokens_per_second == c.rates.prefill_tokens_per_second &&
-              back.rates.prefill_measured && back.rates.prefill_source == Rates::Prefill::Given && back.crossover.tokens == c.crossover.tokens &&
+              back.rates.prefill_measured && back.rates.prefill_source == Rates::Prefill::Probe && back.crossover.tokens == c.crossover.tokens &&
               back.max_context == 8192 && back.outcome == Outcome::Calibrated && back.probe_bytes == (256u << 20) && back.bypassed_cache &&
-              back.latency_samples == 32 && back.throughput_passes == 2 && back.measured_at == 1234567,
+              back.latency_samples == 32 && back.throughput_passes == 2 && back.measured_at == 1234567 && back.prefill_probe_tokens == 2048 &&
+              back.prefill_probe_ms == 110.5 && back.page_cache_bytes_per_second == 5e9 && back.observed_read_bytes_per_second == 2.2e9 &&
+              back.observed_reads == 3,
           "the record comes back as it went in");
     // another scope's key does not read this record
     check(!load(s.dir, scope("quark").key(), back, err) && err == "no record", "another scope finds no record");
     // a record whose words were changed under its name
-    std::string text = record_text(c);
+    const std::string text = record_text(c);
     std::string tampered = text;
     tampered.replace(tampered.find("format=fp16"), std::string("format=fp16").size(), "format=quark");
     check(!parse_record(tampered, c.scope.key(), back, err), "a record whose words hash to another key is refused");
@@ -208,9 +327,10 @@ void record_roundtrip() {
     // the line the start prints
     const std::string line = line_text(c);
     check(line.rfind("CALIB outcome=calibrated reason=none disk_measured=1 prefill_measured=1", 0) == 0 &&
-              line.find("prefill_source=given") != std::string::npos && line.find("crossover=") != std::string::npos &&
+              line.find("prefill_source=probe") != std::string::npos && line.find("crossover=") != std::string::npos &&
+              line.find("page_cache_gbps=5.000") != std::string::npos && line.find("observed_read_gbps=2.200 observed_reads=3") != std::string::npos &&
               line.find("key=") != std::string::npos && line.find('\n') == std::string::npos,
-          "the CALIB line carries the outcome, the provenance and the crossover on one line");
+          "the CALIB line carries the outcome, the provenance, the crossover, the contrast and the observed reads on one line");
 }
 
 void calibrate_with_a_double() {
@@ -221,9 +341,10 @@ void calibrate_with_a_double() {
     Calibration c = calibrate(s.dir, request(sc));
     check(script.calls == 1 && c.outcome == Outcome::DiskOnly && c.rates.disk_measured && !c.rates.prefill_measured &&
               c.crossover.insufficient && !c.crossover.found && c.reason == Reason::None,
-          "a first start measures the disk and says the crossover is insufficient until a prefill figure comes");
-    check(c.rates.disk_bytes_per_second == 3e9 && c.rates.disk_latency_s == 0.001 && c.bypassed_cache && c.measured_at > 0,
-          "the measured figures are the probe's");
+          "a first start measures the disk and says the crossover is insufficient until the model's figure comes");
+    check(c.rates.disk_bytes_per_second == 3e9 && c.rates.disk_latency_s == 0.001 && c.bypassed_cache && c.measured_at > 0 &&
+              c.page_cache_bytes_per_second == 4e9,
+          "the measured figures are the probe's, the page cache's contrast apart");
     check(line_text(c).find("outcome=disk_only") != std::string::npos && line_text(c).find("crossover=insufficient") != std::string::npos,
           "the first start's line says disk_only and insufficient");
     // the second start: the same scope finds the record and does not measure again
@@ -241,25 +362,40 @@ void calibrate_with_a_double() {
           "the completed record is written back as calibrated");
     c = calibrate(s.dir, request(sc));
     check(c.outcome == Outcome::Reused && c.rates.prefill_measured && c.crossover.found, "the next start reuses the completed record");
-    // a read that arrived later: the record over again with it
-    Calibration d = with_prefill(calibrate(s.dir, request(sc)), request(sc), 19000, Rates::Prefill::Read);
-    check(d.rates.prefill_tokens_per_second == 19000 && d.rates.prefill_source == Rates::Prefill::Read && d.crossover.found,
-          "a later read figure replaces the record's and names its source");
+    // the start's probe completes it the same way, named as the probe's
+    Calibration d = with_prefill(calibrate(s.dir, request(sc)), request(sc), 19000, Rates::Prefill::Probe);
+    d.prefill_probe_tokens = 2048;
+    d.prefill_probe_ms = 107.9;
+    check(d.rates.prefill_tokens_per_second == 19000 && d.rates.prefill_source == Rates::Prefill::Probe && d.crossover.found,
+          "the start's probe names itself as the source of the figure");
     // a restore measured: its overhead beyond the file read moves the crossover out
     const Calibration e = with_restore_overhead(d, request(sc), 0.004);
     check(e.rates.restore_overhead_measured && e.rates.restore_overhead_s == 0.004 && e.crossover.tokens > d.crossover.tokens,
           "a measured restore overhead is priced into the crossover");
     check(with_restore_overhead(d, request(sc), -1).rates.restore_overhead_s == d.rates.restore_overhead_s, "a negative overhead is ignored");
+    // a real restore's file read: observed, averaged, priced by nothing
+    Calibration o = with_observed_read(d, 1u << 30, 500);
+    check(o.observed_reads == 1 && std::fabs(o.observed_read_bytes_per_second - (1u << 30) / 0.5) < 1e-6 && o.crossover.tokens == d.crossover.tokens,
+          "an observed read is reported and moves nothing");
+    o = with_observed_read(o, 1u << 30, 1000);
+    check(o.observed_reads == 2 && std::fabs(o.observed_read_bytes_per_second - 0.5 * ((1u << 30) / 0.5 + (1u << 30) / 1.0)) < 1e-3,
+          "the observed reads average");
+    check(with_observed_read(o, 0, 10).observed_reads == 2 && with_observed_read(o, 1, 0).observed_reads == 2, "a read of nothing, or of no time, is no observation");
     // another scope (another format) measures again: its figures are not this one's
     const Scope quark = scope("quark");
     script.bytes_per_second = 2e9;
     const Calibration q = calibrate(s.dir, request(quark));
     check(script.calls == 2 && q.outcome == Outcome::DiskOnly && q.rates.disk_bytes_per_second == 2e9 && q.scope.key() != sc.key(),
           "a scope of another format has its own record and measures for itself");
-    // a scope of another cache directory is another scope
+    // a scope of another cache directory, or another volume behind the same path, is another scope
     Scope elsewhere = sc;
-    elsewhere.device = "E:/cache/conversations";
-    check(elsewhere.key() != sc.key(), "the cache directory's path is part of the scope");
+    elsewhere.device = "E:/cache/conversations volume=0123456789abcdef";
+    Scope other_volume = sc;
+    other_volume.device = "D:/cache/conversations volume=fedcba9876543210";
+    Scope no_volume = sc;
+    no_volume.device = "D:/cache/conversations volume=unknown";
+    check(elsewhere.key() != sc.key() && other_volume.key() != sc.key() && no_volume.key() != sc.key(),
+          "the directory's path and its volume's name are both part of the scope");
     // a probe that cannot read the device: a fallback that names itself, and no record to pass for a measurement
     script = Script{};
     script.result = ProbeResult::NotDeviceRead;
@@ -297,10 +433,63 @@ void calibrate_with_a_double() {
     const Calibration reused = calibrate(s.dir, request(sc));
     check(reused.outcome == Outcome::Reused && reused.rates.disk_measured, "locked out of a scope with a record, a start reuses it");
     pf::unlock_file(held);
+    // no directory named: nothing is probed and nothing is made, not even a folder at the root of a drive
+    script = Script{};
+    const bool root_folder_before = std::filesystem::exists(std::filesystem::path("/calibration"));
+    const Calibration nowhere = calibrate("", request(scope("nowhere")));
+    check(script.calls == 0 && nowhere.outcome == Outcome::Fallback && nowhere.reason == Reason::ProbeFailed &&
+              nowhere.detail.find("no cache directory") != std::string::npos && !nowhere.rates.disk_measured,
+          "without a cache directory the calibration falls back and no disk is measured");
+    check(std::filesystem::exists(std::filesystem::path("/calibration")) == root_folder_before, "and nothing was made for it anywhere");
 }
 
-void real_probe() {
+void record_age() {
     Scratch s;
+    script = Script{};
+    const Scope sc = scope();
+    Calibration c = calibrate(s.dir, request(sc));
+    check(c.outcome == Outcome::DiskOnly && script.calls == 1, "a first start measures");
+    // within its age the record stands
+    Request r = request(sc);
+    r.max_record_age_s = 3600;
+    c = calibrate(s.dir, r);
+    check(c.outcome == Outcome::Reused && script.calls == 1 && c.detail.empty(), "a record within its age is reused");
+    // a completed record with observed reads, aged: the disk is measured again, the model's figures and the observations carry over
+    c = with_prefill(c, r, 2e4, Rates::Prefill::Given);
+    c.outcome = Outcome::Calibrated;
+    c = with_observed_read(c, 1u << 30, 500);
+    c.measured_at -= 7200;
+    std::string err;
+    check(save(s.dir, c, err), ("the aged record saves: " + err).c_str());
+    script.bytes_per_second = 2e9;
+    c = calibrate(s.dir, r);
+    check(script.calls == 2 && c.outcome == Outcome::Calibrated && c.rates.disk_measured && c.rates.disk_bytes_per_second == 2e9 && c.measured_at > 0,
+          "a record past its age has its disk measured again");
+    check(c.rates.prefill_measured && c.rates.prefill_tokens_per_second == 2e4 && c.rates.prefill_source == Rates::Prefill::Given &&
+              c.observed_reads == 1 && c.observed_read_bytes_per_second == (1u << 30) / 0.5,
+          "the model's figure and the observed reads carry over to the new record");
+    check(c.detail.find("past its age") != std::string::npos, "the line's detail says the record was aged");
+    Calibration back;
+    check(load(s.dir, sc.key(), back, err) && back.rates.disk_bytes_per_second == 2e9 && back.rates.prefill_measured, "the new record is the one kept");
+    // a record that never ages, when asked so
+    Request forever = request(sc);
+    forever.max_record_age_s = 0;
+    back.measured_at = 1;
+    check(save(s.dir, back, err), "a record from long ago saves");
+    c = calibrate(s.dir, forever);
+    check(c.outcome == Outcome::Reused && script.calls == 2, "with no age asked, a record never ages");
+    c = calibrate(s.dir, r);
+    check(script.calls == 3 && c.outcome == Outcome::Calibrated, "with an age asked, the same record is measured again");
+}
+
+void volume_and_directories() {
+    // the platform names the volume behind a directory, and the one volume has the one name
+    Scratch s;
+    std::string id, same;
+    check(pf::volume_identity(s.dir, id) && !id.empty(), "the platform names the volume behind a directory");
+    check(pf::volume_identity(pf::temp_dir(), same) && same == id, "a directory and its subfolder sit on the one volume");
+    // the directory the caller names is the one the probe touches: a name with spaces in it, read and left as it was
+    const std::string spaced = s.dir + "/a cache dir with spaces";
     ProbeBounds b;
     b.max_bytes = 8u << 20;
     b.min_bytes = 4u << 20;
@@ -309,7 +498,43 @@ void real_probe() {
     b.small_bytes = 64u << 10;
     b.small_reads = 8;
     b.readers = 4;
-    b.passes = 2;
+    b.max_ms = 20000;
+    DiskProbe out;
+    std::string err;
+    const ProbeResult r = probe_disk(spaced, 0x1234, b, out, err);
+    check(r == ProbeResult::Measured || r == ProbeResult::NotDeviceRead || r == ProbeResult::NoRoom,
+          ("the real probe measures the named directory, or says why it cannot: " + err).c_str());
+    std::vector<pf::DirFile> files;
+    check(pf::list_files(record_dir(spaced), files), "the named directory's calibration folder lists, whatever came of the probe");
+    for (const auto& f : files) check(f.name.rfind("probe-", 0) != 0, "no probe file is left behind in the named directory");
+    // another directory is another scope: its own record, its own measurement
+    const std::string other = s.dir + "/another";
+    script = Script{};
+    const Scope a = scope();
+    Scope c = scope();
+    c.device = "E:/another cache volume=0123456789abcdef";
+    Calibration first = calibrate(spaced, request(a));
+    check(script.calls == 1 && first.outcome == Outcome::DiskOnly, "a calibration over the first directory measures");
+    Calibration second = calibrate(other, request(c));
+    check(script.calls == 2 && second.outcome == Outcome::DiskOnly, "a calibration over another directory measures for itself: nothing is reused across directories");
+    first = calibrate(spaced, request(a));
+    check(script.calls == 2 && first.outcome == Outcome::Reused, "and the first directory's record is still the first directory's");
+    // a directory of no name is not probed, and nothing is made for it
+    DiskProbe nowhere;
+    check(probe_disk("", 1, b, nowhere, err) == ProbeResult::Failed && nowhere.probe_bytes == 0 && err.find("no cache directory") != std::string::npos,
+          "a probe of no directory writes nothing");
+}
+
+void real_probe() {
+    Scratch s;
+    ProbeBounds b;
+    b.max_bytes = 32u << 20;
+    b.min_bytes = 4u << 20;
+    b.min_free_bytes = 64u << 20;
+    b.piece_bytes = 2u << 20;
+    b.small_bytes = 64u << 10;
+    b.small_reads = 16;
+    b.readers = 4;
     b.max_ms = 20000;
     DiskProbe out;
     std::string err;
@@ -318,12 +543,22 @@ void real_probe() {
           ("the real probe measures the temp folder's volume, or says why it cannot: " + err).c_str());
     if (r == ProbeResult::Measured) {
         // this is the machine's own disk: the figures are checked for sanity, not for a value
-        check(out.bypassed_cache && out.latency_samples == 8 && out.passes_done == 2 && out.probe_bytes == (8u << 20) &&
-                  out.bytes_per_second > 1e7 && out.bytes_per_second < 1e11 && out.latency_s > 0 && out.latency_s < 0.5 &&
-                  out.bytes_per_second <= out.best_bytes_per_second,
-              "a measured probe read past the cache with every sample, at a rate a disk can do");
-        std::printf("   probe: %.1f GB/s (best %.1f), small read %.3f ms over %u MiB\n", out.bytes_per_second / 1e9,
-                    out.best_bytes_per_second / 1e9, out.latency_s * 1e3, (unsigned) (out.probe_bytes >> 20));
+        const uint64_t pieces = out.probe_bytes / (2u << 20);
+        check(out.bypassed_cache && out.latency_samples == 16 && out.passes_done == 2 && out.pass_us.size() == 2 &&
+                  out.piece_us.size() == pieces * 2 && out.latency_us.size() == 16 && out.bytes_per_second > 1e7 && out.bytes_per_second < 1e11 &&
+                  out.latency_s > 0 && out.latency_s < 0.5 && out.bytes_per_second <= out.best_bytes_per_second,
+              "a measured probe read past the cache with every piece and small read kept, at a rate a disk can do");
+        check(out.page_cache_bytes_per_second > 0, "the same bytes were read hot through the OS cache: the contrast, kept apart from the disk's rate");
+        // the raw reads, as they were measured
+        std::vector<uint32_t> piece = out.piece_us, small = out.latency_us;
+        std::sort(piece.begin(), piece.end());
+        std::sort(small.begin(), small.end());
+        std::printf("   probe at %lld: %llu B in %llu us, %llu B in %llu us (%.2f GB/s, best %.2f); pieces %u/%u/%u us; small reads %u/%u/%u us; "
+                    "hot through the OS cache %.2f GB/s\n",
+                    (long long) pf::file_time_now(), (unsigned long long) out.pass_us[0].first, (unsigned long long) out.pass_us[0].second,
+                    (unsigned long long) out.pass_us[1].first, (unsigned long long) out.pass_us[1].second, out.bytes_per_second / 1e9,
+                    out.best_bytes_per_second / 1e9, piece.front(), piece[piece.size() / 2], piece.back(), small.front(), small[small.size() / 2],
+                    small.back(), out.page_cache_bytes_per_second / 1e9);
     } else {
         check(!err.empty() && !out.bypassed_cache, "a probe that cannot read the device says why and claims no bypass");
         std::printf("   probe: not on this volume (%s)\n", err.c_str());
@@ -346,8 +581,11 @@ void real_probe() {
 
 int run_calibration_test() {
     calibration_test::cost_model();
+    calibration_test::prefill_probe();
     calibration_test::record_roundtrip();
     calibration_test::calibrate_with_a_double();
+    calibration_test::record_age();
+    calibration_test::volume_and_directories();
     calibration_test::real_probe();
     return 0;
 }

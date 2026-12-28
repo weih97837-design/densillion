@@ -1,15 +1,21 @@
 // src/core/calibration_disk.cpp - the disk tier's read probe: a bounded file of incompressible bytes in the cache
-// directory's own folder, read past the OS file cache as the disk tier reads an image, then removed.
+// directory's own folder, read as the disk tier's own reads read an image, then removed.
 #include "basalt/core/calibration.hpp"
+
+#include "calibration_internal.hpp"
 
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace basalt::core::calibration {
@@ -17,13 +23,8 @@ namespace basalt::core::calibration {
 namespace {
 
 namespace pf = basalt::platform;
-
-std::string hex16(uint64_t v) {
-    char b[17];
-    for (int i = 15; i >= 0; --i, v >>= 4) b[i] = "0123456789abcdef"[v & 15];
-    b[16] = 0;
-    return b;
-}
+using detail::hex16;
+using detail::splitmix64;
 
 // A multiple of `align` at or above `want`.
 uint64_t aligned_up(uint64_t want, uint32_t align) {
@@ -69,20 +70,54 @@ void fill_piece(uint8_t* buf, size_t bytes, uint64_t seed) {
     }
 }
 
-uint64_t splitmix64(uint64_t& x) {
-    uint64_t z = (x += 0x9E3779B97F4A7C15ull);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    return z ^ (z >> 31);
+std::string mib(uint64_t bytes) { return std::to_string(bytes >> 20) + " MiB"; }
+
+// One pass over the file's pieces with `fd`, as the disk tier's own reader works: `readers` threads taking whole
+// pieces in file order, each a positional read of the whole piece. Every piece's microseconds is kept, in file order.
+// 0: every piece read; 1: a read failed (`err` names it); 2: the bound passed first, the pieces not read are not timed.
+int read_pass(int fd, uint64_t pieces, uint64_t piece, const std::vector<uint8_t*>& buffers, std::vector<uint32_t>& piece_us,
+              int64_t deadline_us, std::string& err) {
+    std::atomic<size_t> next{0};
+    std::atomic<int> state{0};
+    std::mutex emu;
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> mine(buffers.size());   // (piece, microseconds) per thread
+    auto work = [&](size_t t) {
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (state.load(std::memory_order_relaxed) != 0 || i >= (size_t) pieces) break;
+            const double t_start = pf::now_us();
+            if ((int64_t) t_start > deadline_us) {
+                state.store(2, std::memory_order_relaxed);
+                return;
+            }
+            if (!pf::pread_all(fd, buffers[t], piece, (uint64_t) i * piece)) {
+                state.store(1, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(emu);
+                err = "a probe read of piece " + std::to_string(i) + " failed";
+                return;
+            }
+            mine[t].emplace_back((uint32_t) i, (uint32_t) (pf::now_us() - t_start));
+        }
+    };
+    std::vector<std::thread> pool;
+    for (size_t t = 1; t < buffers.size(); ++t) pool.emplace_back(work, t);
+    work(0);
+    for (auto& th : pool) th.join();
+    const int end = state.load(std::memory_order_relaxed);
+    if (end != 0) return end;
+    std::vector<std::pair<uint32_t, uint32_t>> all;
+    for (const auto& m : mine) all.insert(all.end(), m.begin(), m.end());
+    std::sort(all.begin(), all.end());
+    piece_us.clear();
+    for (const auto& [i, us] : all) piece_us.push_back(us);
+    return 0;
 }
 
-double median(std::vector<double>& v) {
+double median(std::vector<uint32_t> v) {
     std::sort(v.begin(), v.end());
     const size_t n = v.size();
-    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    return n % 2 ? (double) v[n / 2] : 0.5 * ((double) v[n / 2 - 1] + (double) v[n / 2]);
 }
-
-std::string mib(uint64_t bytes) { return std::to_string(bytes >> 20) + " MiB"; }
 
 }  // namespace
 
@@ -117,23 +152,33 @@ ProbeResult probe_disk(const std::string& cache_dir, uint64_t key, const ProbeBo
     std::string e;
     if (!probe.file.create_rw_exclusive(path, e, readers)) { err = e; return ProbeResult::Failed; }
     if (!probe.file.bypasses_cache()) {
-        err = "reads of " + dir + " do not bypass the OS file cache: a hot read from RAM would not price the disk";
+        err = "writes of " + dir + " do not bypass the OS file cache: a hot read from RAM would not price the disk";
         return ProbeResult::NotDeviceRead;
     }
+    // the read side, as the disk tier's own: an unbuffered descriptor, or none (a volume that gives none is not priced)
+    const int fd = pf::open_unbuffered(path);
+    if (fd < 0) {
+        err = "reads of " + dir + " cannot bypass the OS file cache: a hot read from RAM would not price the disk";
+        return ProbeResult::NotDeviceRead;
+    }
+    struct Close {
+        int fd;
+        ~Close() { pf::close_fd(fd); }
+    } close_it{fd};
     out.bypassed_cache = true;
     if (!probe.allocate(piece, small, readers)) { err = "out of memory for the probe's buffers"; return ProbeResult::Failed; }
-    const double t0 = pf::now_us();
-    const int64_t budget_us = std::max<int64_t>(1, b.max_ms) * 1000;
     const int prime = std::clamp(b.prime_passes, 0, 2);
+    const double t0 = pf::now_us();
+    const int64_t deadline_us = (int64_t) t0 + std::max<int64_t>(1, b.max_ms) * 1000;
     // the write and every read pass after it move the file's bytes: the write's time so far, times the passes to come,
     // is what the whole probe costs on this disk, so a slow disk stops the file early and keeps its place in the bound
-    const double phases = 1.0 + (double) prime + (double) passes;
+    const double phases = 1.0 + (double) prime + (double) passes + (b.page_cache_pass ? 1.0 : 0.0);
     uint64_t written = 0;
     while (written < bytes) {
         fill_piece(probe.piece, piece, key ^ ((written / piece + 1) * 0x9E3779B97F4A7C15ull));
         if (!probe.file.write_all(written, probe.piece, piece, e)) { err = e; return ProbeResult::Failed; }
         written += piece;
-        if ((pf::now_us() - t0) * phases > (double) budget_us * 0.8) break;
+        if ((pf::now_us() - t0) * phases > (double) (deadline_us - (int64_t) t0) * 0.8) break;
     }
     bytes = written;
     out.probe_bytes = bytes;
@@ -142,63 +187,51 @@ ProbeResult probe_disk(const std::string& cache_dir, uint64_t key, const ProbeBo
         return ProbeResult::TimedOut;
     }
     const uint64_t pieces = bytes / piece;
-    // the latency: small reads at piece-aligned offsets, the median of them
-    std::vector<double> samples;
-    samples.reserve((size_t) small_reads);
+    // the latency: small positional reads at piece-aligned offsets, the median of them, each one's time kept
     uint64_t rng = key * 0xD6E8FEB86659FD93ull + 1;
     for (int k = 0; k < small_reads; ++k) {
         const uint64_t off = splitmix64(rng) % pieces * piece;
         const double t = pf::now_us();
-        if (!probe.file.read_all(off, probe.small, small, e)) { err = e; return ProbeResult::Failed; }
-        samples.push_back(pf::now_us() - t);
-        if (pf::now_us() - t0 > budget_us) break;
+        if (!pf::pread_all(fd, probe.small, small, off)) { err = "a probe's small read failed"; return ProbeResult::Failed; }
+        out.latency_us.push_back((uint32_t) (pf::now_us() - t));
+        if (pf::now_us() > deadline_us) break;
     }
-    if (samples.empty()) { err = "the probe's bound passed before one small read"; return ProbeResult::TimedOut; }
-    out.latency_s = median(samples) / 1e6;
-    out.latency_samples = (int) samples.size();
-    out.bytes_per_second = 0;
-    out.best_bytes_per_second = 0;
-    // the rate: the pieces in a shuffled order, `readers` in flight, as the disk tier's restore reads an image. A pass
-    // before the timed ones drops its time: the probe's own write is still the disk's business, a restore's read is not.
-    std::vector<uint64_t> order((size_t) pieces);
-    std::iota(order.begin(), order.end(), 0ull);
-    auto read_pass = [&](int pass, double& bps) -> ProbeResult {
-        uint64_t shuf = key ^ ((uint64_t) pass + 1) * 0xA24BAED4963EE407ull;
-        for (size_t i = order.size(); i > 1; --i) std::swap(order[i - 1], order[splitmix64(shuf) % i]);
-        const double t = pf::now_us();
-        for (uint64_t first = 0; first < pieces; first += (uint64_t) readers) {
-            const size_t n = (size_t) std::min<uint64_t>((uint64_t) readers, pieces - first);
-            pf::ReadRequest reqs[16];
-            for (size_t j = 0; j < n; ++j)
-                reqs[j] = pf::ReadRequest{order[(size_t) first + j] * piece, probe.readers[j], (uint32_t) piece, j};
-            if (probe.file.submit_batch(reqs, n, e) != n) { err = e; return ProbeResult::Failed; }
-            size_t got = 0;
-            while (got < n) {
-                pf::Completion c;
-                const int64_t left_ms = (budget_us - (int64_t) (pf::now_us() - t0)) / 1000;
-                if (left_ms <= 0 || probe.file.wait(&c, 1, (int) std::min<int64_t>(left_ms, 1000)) == 0) return ProbeResult::TimedOut;
-                if (c.tag == pf::DirectFile::WAKE_TAG) continue;
-                if (!c.ok) { err = "a probe read failed (" + pf::os_error_text(c.os_error) + ")"; return ProbeResult::Failed; }
-                ++got;
-            }
-        }
-        bps = (double) bytes / ((pf::now_us() - t) / 1e6);
-        return ProbeResult::Measured;
-    };
+    if (out.latency_us.empty()) { err = "the probe's bound passed before one small read"; return ProbeResult::TimedOut; }
+    out.latency_s = median(out.latency_us) / 1e6;
+    out.latency_samples = (int) out.latency_us.size();
+    // the rate: a pass before the timed ones drops its time (the probe's own write is still the disk's business; a
+    // restore's read is not), then the timed ones
+    std::vector<uint32_t> piece_us;
     for (int pass = 0; pass < prime + passes; ++pass) {
-        double bps = 0;
-        const ProbeResult r = read_pass(pass, bps);
-        if (r == ProbeResult::TimedOut) {
-            // the bound passed: the timed passes that finished stand, a priming one leaves nothing
-            if (out.passes_done == 0) { err = "the probe's bound passed before a throughput pass was timed"; return ProbeResult::TimedOut; }
-            return ProbeResult::Measured;
-        }
-        if (r != ProbeResult::Measured) return r;
+        const double t = pf::now_us();
+        const int r = read_pass(fd, pieces, piece, probe.readers, piece_us, deadline_us, e);
+        const double us = pf::now_us() - t;
+        if (r == 1) { err = e; return ProbeResult::Failed; }
+        if (r == 2) break;   // the bound passed: the timed passes that finished stand
         if (pass < prime) continue;
+        out.pass_us.emplace_back(bytes, (uint64_t) us);
+        out.piece_us.insert(out.piece_us.end(), piece_us.begin(), piece_us.end());
+        const double bps = (double) bytes / (us / 1e6);
         out.best_bytes_per_second = std::max(out.best_bytes_per_second, bps);
         out.bytes_per_second = out.passes_done == 0 ? bps : std::min(out.bytes_per_second, bps);
         ++out.passes_done;
-        if (pf::now_us() - t0 > budget_us) break;
+    }
+    if (out.passes_done == 0) { err = "the probe's bound passed before a throughput pass was timed"; return ProbeResult::TimedOut; }
+    // the contrast: the same bytes through the OS file cache, read once to fill it and once hot, its wall time. A
+    // buffered read of the file makes its unbuffered reads run one at a time from then on, so this is the probe's last.
+    if (b.page_cache_pass) {
+        const int cached = pf::open_fd_utf8(path);
+        if (cached >= 0) {
+            std::vector<uint32_t> ignored;
+            if (read_pass(cached, pieces, piece, probe.readers, ignored, deadline_us, e) == 0) {
+                const double t = pf::now_us();
+                if (read_pass(cached, pieces, piece, probe.readers, ignored, deadline_us, e) == 0) {
+                    const double us = pf::now_us() - t;
+                    if (us > 0) out.page_cache_bytes_per_second = (double) bytes / (us / 1e6);
+                }
+            }
+            pf::close_fd(cached);
+        }
     }
     return ProbeResult::Measured;
 }

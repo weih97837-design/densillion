@@ -2,6 +2,8 @@
 // the calibration that measures the disk once under the scope's lock.
 #include "basalt/core/calibration.hpp"
 
+#include "calibration_internal.hpp"
+
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
@@ -19,14 +21,15 @@ namespace basalt::core::calibration {
 namespace {
 
 namespace pf = basalt::platform;
+using detail::hex16;
 
 constexpr double kFallbackDiskBytesPerSecond = 1.5e9;
 constexpr int kRecordVersion = 1;
 constexpr size_t kRecordMaxBytes = 64u << 10;
 constexpr const char* const kOutcomes[] = {"calibrated", "reused", "disk_only", "fallback"};
 constexpr const char* const kReasons[] = {"none", "disabled", "locked", "no_room", "not_device_read", "probe_failed", "timed_out", "corrupt",
-                                          "scope_mismatch"};
-constexpr const char* const kSources[] = {"none", "read", "given"};
+                                          "scope_mismatch", "prefill_disabled", "prefill_no_room", "prefill_refused", "prefill_failed"};
+constexpr const char* const kSources[] = {"none", "probe", "given"};
 
 const char* prefill_source_text(Rates::Prefill s) {
     const int i = (int) s;
@@ -42,13 +45,6 @@ uint64_t fnv1a(uint64_t h, const std::string& s) {
     }
     h ^= '\n';
     return h * 1099511628211ull;
-}
-
-std::string hex16(uint64_t v) {
-    char b[17];
-    for (int i = 15; i >= 0; --i, v >>= 4) b[i] = "0123456789abcdef"[v & 15];
-    b[16] = 0;
-    return b;
 }
 
 std::string one_line(const std::string& s) {
@@ -181,6 +177,11 @@ Words words_of(const Calibration& c) {
     w.put("latency_samples", c.latency_samples);
     w.put("throughput_passes", c.throughput_passes);
     w.put("measured_at", c.measured_at);
+    w.put("prefill_probe_tokens", c.prefill_probe_tokens);
+    w.put("prefill_probe_ms", c.prefill_probe_ms);
+    w.put("page_cache_bytes_per_second", c.page_cache_bytes_per_second);
+    w.put("observed_read_bytes_per_second", c.observed_read_bytes_per_second);
+    w.put("observed_reads", c.observed_reads);
     return w;
 }
 
@@ -235,7 +236,7 @@ const char* outcome_text(Outcome o) {
 
 const char* reason_text(Reason r) {
     const int i = (int) r;
-    return i >= 0 && i < 9 ? kReasons[i] : kReasons[0];
+    return i >= 0 && i < 13 ? kReasons[i] : kReasons[0];
 }
 
 // ---- the cost model ----
@@ -308,7 +309,8 @@ bool parse_record(const std::string& text, uint64_t key, Calibration& out, std::
         return ok;
     };
     Calibration c;
-    int64_t probe_bytes = 0, measured_at = 0, latency_samples = 0, throughput_passes = 0, max_context = 0, crossover_tokens = 0;
+    int64_t probe_bytes = 0, measured_at = 0, latency_samples = 0, throughput_passes = 0, max_context = 0, crossover_tokens = 0,
+            observed_reads = 0;
     int outcome = -1, reason = -1, source = -1;
     const std::string *model = w.get("model"), *format = w.get("format"), *device = w.get("device"), *config = w.get("config");
     if (!model || !format || !device || !config) { err = "the record's scope is missing"; return false; }
@@ -316,6 +318,9 @@ bool parse_record(const std::string& text, uint64_t key, Calibration& out, std::
         !need(w.number("disk_bytes_per_second", c.rates.disk_bytes_per_second), "disk rate") ||
         !need(w.number("prefill_tokens_per_second", c.rates.prefill_tokens_per_second), "prefill rate") ||
         !need(w.number("restore_overhead_s", c.rates.restore_overhead_s), "restore overhead") ||
+        !need(w.number("prefill_probe_ms", c.prefill_probe_ms), "prefill probe time") ||
+        !need(w.number("page_cache_bytes_per_second", c.page_cache_bytes_per_second), "page cache rate") ||
+        !need(w.number("observed_read_bytes_per_second", c.observed_read_bytes_per_second), "observed read rate") ||
         !need(w.flag("disk_measured", c.rates.disk_measured), "disk_measured") ||
         !need(w.flag("prefill_measured", c.rates.prefill_measured), "prefill_measured") ||
         !need(w.flag("restore_overhead_measured", c.rates.restore_overhead_measured), "restore_overhead_measured") ||
@@ -327,13 +332,16 @@ bool parse_record(const std::string& text, uint64_t key, Calibration& out, std::
         !need(w.integer("max_context", max_context), "max_context") ||
         !need(w.integer("probe_bytes", probe_bytes), "probe_bytes") ||
         !need(w.integer("measured_at", measured_at), "measured_at") ||
+        !need(w.integer("observed_reads", observed_reads) && observed_reads >= 0, "observed_reads") ||
+        !need(w.integer("prefill_probe_tokens", c.prefill_probe_tokens) && c.prefill_probe_tokens >= 0, "prefill_probe_tokens") ||
         !need(w.flag("bypassed_cache", c.bypassed_cache), "bypassed_cache") ||
         !need(w.integer("latency_samples", latency_samples), "latency_samples") ||
         !need(w.integer("throughput_passes", throughput_passes), "throughput_passes") ||
         !need(w.one_of("outcome", kOutcomes, 4, outcome), "outcome") ||
-        !need(w.one_of("reason", kReasons, 9, reason), "reason") ||
+        !need(w.one_of("reason", kReasons, 13, reason), "reason") ||
         !need(nonnegative(c.rates.disk_latency_s) && nonnegative(c.rates.disk_bytes_per_second) &&
-                  nonnegative(c.rates.prefill_tokens_per_second) && nonnegative(c.rates.restore_overhead_s),
+                  nonnegative(c.rates.prefill_tokens_per_second) && nonnegative(c.rates.restore_overhead_s) &&
+                  nonnegative(c.page_cache_bytes_per_second) && nonnegative(c.observed_read_bytes_per_second) && nonnegative(c.prefill_probe_ms),
               "rates (negative or not finite)") ||
         !need(probe_bytes >= 0 && measured_at >= 0 && latency_samples >= 0 && latency_samples <= 1024 && throughput_passes >= 0 &&
                   throughput_passes <= 4 && max_context >= 0 && crossover_tokens >= 0,
@@ -350,6 +358,7 @@ bool parse_record(const std::string& text, uint64_t key, Calibration& out, std::
     c.measured_at = measured_at;
     c.latency_samples = (int) latency_samples;
     c.throughput_passes = (int) throughput_passes;
+    c.observed_reads = (uint64_t) observed_reads;
     // a fallback kept as a record would pass for a measurement at the next start: it is not one
     if (c.rates.fallback || !c.rates.disk_measured) { err = "the record holds no measurement"; return false; }
     if (c.rates.disk_bytes_per_second <= 0 || (c.rates.prefill_measured && c.rates.prefill_tokens_per_second <= 0)) {
@@ -414,6 +423,15 @@ Calibration with_restore_overhead(const Calibration& in, const Request& req, dou
     return c;
 }
 
+Calibration with_observed_read(const Calibration& in, uint64_t bytes, double ms) {
+    Calibration c = in;
+    if (bytes == 0 || !(ms > 0) || !std::isfinite(ms)) return c;
+    const double bps = (double) bytes / (ms / 1e3);
+    c.observed_read_bytes_per_second = c.observed_reads == 0 ? bps : 0.5 * (c.observed_read_bytes_per_second + bps);
+    ++c.observed_reads;
+    return c;
+}
+
 SpillFigures spill_figures(const Rates& r) {
     SpillFigures f;
     if (r.disk_measured && positive(r.disk_bytes_per_second)) {
@@ -426,7 +444,7 @@ SpillFigures spill_figures(const Rates& r) {
 }
 
 Calibration calibrate(const std::string& cache_dir, const Request& req) {
-    // a calibration that measured nothing: the fallback's rates, the crossover insufficient, and why
+    // a calibration that measured nothing of the disk: the fallback's rates, the crossover insufficient, and why
     auto fallback = [&](Reason reason, std::string detail) {
         Calibration c = fresh(req);
         c.outcome = Outcome::Fallback;
@@ -440,23 +458,47 @@ Calibration calibrate(const std::string& cache_dir, const Request& req) {
     const uint64_t key = req.scope.key();
     std::string err;
     const Rates::Prefill source = Rates::Prefill::Given;
+    // no directory named: nothing is read, nothing is made, nowhere (the folder of a nameless path would be the root of one)
+    if (cache_dir.empty()) return fallback(Reason::ProbeFailed, "no cache directory: nothing to price");
     if (load(cache_dir, key, c, err)) {
-        // the record's figures stand for this scope; a prefill figure the caller hands in completes it
-        const bool completes = !c.rates.prefill_measured && positive(req.prefill_tokens_per_second);
-        c = with_prefill(c, req, req.prefill_tokens_per_second, source);
-        c.outcome = Outcome::Reused;
-        c.detail.clear();
-        if (completes) {
-            Calibration record = c;
-            record.outcome = Outcome::Calibrated;
-            if (!save(cache_dir, record, err)) c.detail = "completed with the handed-in prefill figure, but the record was not written: " + err;
+        // the record's figures stand for this scope, until it ages out: a disk replaced behind the same path and
+        // volume is not told by the scope's words, so the disk's figures are measured again now and then. The model's
+        // figures (the prefill, the restore overhead) do not age with the disk: they carry over.
+        const int64_t age_s = pf::file_time_now() - c.measured_at;
+        const bool stale = req.max_record_age_s > 0 && (age_s < 0 || age_s > req.max_record_age_s);
+        if (!stale) {
+            // a prefill figure the caller hands in completes it
+            const bool completes = !c.rates.prefill_measured && positive(req.prefill_tokens_per_second);
+            c = with_prefill(c, req, req.prefill_tokens_per_second, source);
+            c.outcome = Outcome::Reused;
+            c.detail.clear();
+            if (completes) {
+                Calibration record = c;
+                record.outcome = Outcome::Calibrated;
+                if (!save(cache_dir, record, err)) c.detail = "completed with the handed-in prefill figure, but the record was not written: " + err;
+            }
+            return c;
         }
-        return c;
     }
-    c = fresh(req);
-    if (err != "no record") c.detail = "the record was not used (" + err + "); measuring again";
-    // no record of this scope: measure under the scope's lock, so two starts of one scope do not measure at once
-    // (the folder of records and locks comes first: a lock file is created, its folder is not)
+    // the model's figures of a record that ages out, or none: what the disk's measurement comes back into
+    Rates kept;
+    std::string note;
+    if (c.rates.disk_measured) {
+        kept.prefill_tokens_per_second = c.rates.prefill_tokens_per_second;
+        kept.prefill_measured = c.rates.prefill_measured;
+        kept.prefill_source = c.rates.prefill_source;
+        kept.restore_overhead_s = c.rates.restore_overhead_s;
+        kept.restore_overhead_measured = c.rates.restore_overhead_measured;
+        note = "the record was past its age; the disk measured again";
+    } else {
+        c = fresh(req);
+        if (err != "no record") note = "the record was not used (" + err + "); measuring again";
+    }
+    const uint64_t observed = c.observed_reads;
+    const double observed_bps = c.observed_read_bytes_per_second;
+    c.detail = note;
+    // no record of this scope, or one past its age: measure under the scope's lock, so two starts of one scope do not
+    // measure at once (the folder of records and locks comes first: a lock file is created, its folder is not)
     if (!pf::make_dirs(record_dir(cache_dir))) return fallback(Reason::ProbeFailed, "cannot create " + record_dir(cache_dir));
     Lock lock;
     if (!pf::lock_file_within(lock_path(cache_dir, key), std::max<int64_t>(0, req.lock_wait_ms), lock.handle)) {
@@ -496,6 +538,20 @@ Calibration calibrate(const std::string& cache_dir, const Request& req) {
     c.bypassed_cache = probe.bypassed_cache;
     c.latency_samples = probe.latency_samples;
     c.throughput_passes = probe.passes_done;
+    c.page_cache_bytes_per_second = probe.page_cache_bytes_per_second;
+    c.pass_us = probe.pass_us;
+    c.piece_us = probe.piece_us;
+    c.latency_us = probe.latency_us;
+    c.observed_reads = observed;
+    c.observed_read_bytes_per_second = observed_bps;
+    // the model's figures carry over from the record that aged out, else a handed-in one
+    if (kept.prefill_measured) {
+        c.rates.prefill_tokens_per_second = kept.prefill_tokens_per_second;
+        c.rates.prefill_measured = true;
+        c.rates.prefill_source = kept.prefill_source;
+    }
+    c.rates.restore_overhead_s = kept.restore_overhead_s;
+    c.rates.restore_overhead_measured = kept.restore_overhead_measured;
     c = with_prefill(c, req, req.prefill_tokens_per_second, source);
     c.outcome = c.rates.prefill_measured ? Outcome::Calibrated : Outcome::DiskOnly;
     const std::string before = c.detail;
@@ -508,17 +564,19 @@ std::string line_text(const Calibration& c) {
     char cross[32];
     if (c.crossover.found) std::snprintf(cross, sizeof cross, "%lld", (long long) c.crossover.tokens);
     else std::snprintf(cross, sizeof cross, "%s", c.crossover.insufficient ? "insufficient" : "none");
-    char buf[768];
+    char buf[896];
     std::snprintf(buf, sizeof buf,
                   "CALIB outcome=%s reason=%s disk_measured=%d prefill_measured=%d restore_overhead_measured=%d fallback=%d "
                   "bypassed_cache=%d disk_latency_ms=%.3f disk_gbps=%.3f prefill_tok_s=%.0f prefill_source=%s "
-                  "restore_overhead_ms=%.3f crossover=%s max_context=%lld probe_bytes=%llu latency_samples=%d passes=%d key=%s",
+                  "restore_overhead_ms=%.3f crossover=%s max_context=%lld probe_bytes=%llu latency_samples=%d passes=%d "
+                  "page_cache_gbps=%.3f observed_read_gbps=%.3f observed_reads=%llu key=%s",
                   outcome_text(c.outcome), reason_text(c.reason), c.rates.disk_measured ? 1 : 0, c.rates.prefill_measured ? 1 : 0,
                   c.rates.restore_overhead_measured ? 1 : 0, c.rates.fallback ? 1 : 0, c.bypassed_cache ? 1 : 0,
                   c.rates.disk_latency_s * 1e3, c.rates.disk_bytes_per_second / 1e9, c.rates.prefill_tokens_per_second,
                   prefill_source_text(c.rates.prefill_source),
                   c.rates.restore_overhead_s * 1e3, cross, (long long) c.max_context, (unsigned long long) c.probe_bytes,
-                  c.latency_samples, c.throughput_passes, hex16(c.scope.key()).c_str());
+                  c.latency_samples, c.throughput_passes, c.page_cache_bytes_per_second / 1e9,
+                  c.observed_read_bytes_per_second / 1e9, (unsigned long long) c.observed_reads, hex16(c.scope.key()).c_str());
     return buf;
 }
 
