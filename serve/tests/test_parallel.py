@@ -384,7 +384,7 @@ class ParallelCase(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
-              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
+              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0, bwait_at=0,
               continuous=False, share_head=False, prefix=False, prefill_gate=False, left=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
@@ -406,6 +406,7 @@ class ParallelCase(unittest.TestCase):
         extra += ["--pms"] if pms else []
         extra += ["--windows"] if windows else []
         extra += ["--bwait", str(bwait)] if bwait else []
+        extra += ["--bwait-at", str(bwait_at)] if bwait_at else []
         extra += ["--continuous"] if continuous else []
         extra += ["--share-head"] if share_head else []
         extra += ["--prefix"] if prefix else []

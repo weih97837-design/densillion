@@ -898,3 +898,96 @@ class TwelveSlots(test_parallel.ParallelCase):
             self.assertEqual(sorted(r["output_tokens"] for r in self.svc.history), [10] + [len(self.LONG) + 1] * 12)
             self.assertEqual(self.svc.live_reqs, {})
             self.assertFalse(self.svc.status["busy"])
+
+    def test_the_twelfth_without_kv_room_waits_for_a_slot_to_end(self):
+        """Eleven decode; the twelfth's admission finds the KV pool short beside them (BWAIT): it waits in the engine's
+        room line holding no slot, a thirteenth arriving meanwhile waits behind it, and once a slot has ended the twelfth
+        is asked again and goes on. Nothing is admitted beside the eleven meanwhile: the cap stays twelve."""
+        self.start(12, multi=1, slot_cache=True, continuous=True, bwait=1, bwait_at=11)
+        e = self.engine
+        out, errors = {}, []
+
+        def go(text):
+            try:
+                out[text] = self.chat(text, max_tokens=64)["choices"][0]["message"]["content"]
+            except Exception as ex:   # noqa: BLE001 - reported below
+                errors.append(ex)
+
+        def wait_for(what, seconds=15):
+            deadline = time.monotonic() + seconds
+            while not what() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(what(), "timed out; log " + self.log.read_text())
+
+        def log_lines():
+            return self.log.read_text().splitlines() if self.log.exists() else []
+
+        eleven = [f"LONGREPLY please {i}" for i in range(11)]
+        ends_at_bgen = {}                          # the BDONEs so far (slot_ends) when each BGEN went out
+        send = e._send
+
+        def noted(line, **kw):
+            if line.startswith("BGEN "):
+                ends_at_bgen.setdefault(len(ends_at_bgen), e.slot_ends)
+            return send(line, **kw)
+        e._send = noted
+        threads = [threading.Thread(target=go, args=(t,)) for t in eleven]
+        for th in threads:
+            th.start()
+        wait_for(lambda: sum(e.slot_busy) == 11)
+        twelve = "twelfth, the pool is short beside eleven"
+        thirteenth_text = "thirteenth, behind the twelfth"
+        twelfth = threading.Thread(target=go, args=(twelve,))
+        twelfth.start()
+        wait_for(lambda: len(e.admission.room) == 1 and any(x.startswith("BWAIT") for x in log_lines()))
+        ends_at_bwait = e.slot_ends
+        self.assertTrue(twelfth.is_alive())
+        self.assertEqual(sum(e.slot_busy), 11, "the twelfth holds no slot while it waits for room")
+        concurrency = self.get("/v1/status")["concurrency"]
+        self.assertEqual((concurrency["serving"], concurrency["requested"], concurrency["running"]), (12, 12, 11), concurrency)
+        self.assertGreaterEqual(concurrency["queued"], 1, concurrency)
+        thirteenth = threading.Thread(target=go, args=(thirteenth_text,))
+        thirteenth.start()
+        wait_for(lambda: len(e.admission.room) == 2)
+        time.sleep(0.1)
+        self.assertEqual(sum(e.slot_busy), 11, "nothing admitted beside the eleven")
+        self.assertEqual([x.split()[0] for x in log_lines()].count("BGEN"), 11, "no admission for either waiter yet")
+        for th in threads + [twelfth, thirteenth]:
+            th.join(60)
+        self.assertEqual(errors, [])
+        self.assertEqual([out[t] for t in eleven], [self.LONG] * 11)
+        self.assertEqual((out[twelve], out[thirteenth_text]), ("ok, done.", "ok, done."))
+        self.assertFalse(any(e.slot_busy))
+        self.assertEqual(len(e.admission.room), 0)
+        log = log_lines()
+        self.assertEqual([x for x in log if x.startswith("BWAIT")], ["BWAIT 11"], log)
+        admissions = [x.split() for x in log if x.startswith("BGEN")]
+        self.assertEqual(len(admissions), 13, log)
+        self.assertEqual(sorted(int(x[1]) for x in admissions[:11]), list(range(11)), log)
+        self.assertEqual(sorted(int(x[3]) for x in admissions[:11]), list(range(11)), log)
+        # the twelfth's admission came after its BWAIT and after a slot had ended (the server asks again after the next
+        # BDONE): at most ten of the eleven were still active then; the thirteenth's came after the twelfth's
+        self.assertLess(log.index("BWAIT 11"), log.index(" ".join(admissions[11])), log)
+        self.assertLessEqual(int(admissions[11][3]), 10, log)
+        self.assertLessEqual(int(admissions[12][3]), 11, log)
+        self.assertTrue(all(int(x[3]) <= 11 for x in admissions), log)
+        # the twelfth was asked again only once a BDONE had come since its BWAIT (the server asks again after the next
+        # one): the attempt that got BWAIT went out before any BDONE, its next after the eleven's
+        self.assertEqual((len(ends_at_bgen), ends_at_bgen[11], ends_at_bwait), (14, 0, 0), (ends_at_bgen, ends_at_bwait))
+        self.assertGreater(ends_at_bgen[12], ends_at_bwait, (ends_at_bgen, ends_at_bwait))
+        with self.svc.status_lock:
+            self.assertEqual(sorted(r["output_tokens"] for r in self.svc.history), [10, 10] + [len(self.LONG) + 1] * 11)
+            self.assertEqual(self.svc.live_reqs, {})
+
+    def test_twelve_asked_nine_granted_is_reported_as_nine(self):
+        """A start that asks twelve slots and gets nine (the card holds no more beside one conversation of the whole
+        context): every figure says nine. Runtime KV pressure is another thing entirely, reported by its own counters."""
+        self.start(12, fit=9)
+        self.assertEqual(self.engine.batch, 9)
+        self.assertEqual(len(self.engine.slot_busy), 9)
+        m = self.get("/metrics")
+        self.assertEqual((m["engine"]["batch_slots_asked"], m["engine"]["batch_slots_granted"]), (12, 9))
+        self.assertEqual((m["live"]["slots"]["total"], m["live"]["slots"]["active"]), (9, 0))
+        concurrency = self.get("/v1/status")["concurrency"]
+        self.assertEqual((concurrency["serving"], concurrency["requested"], concurrency["running"]), (9, 12, 0), concurrency)
+        self.assertEqual(len(self.get("/slots")), 9)

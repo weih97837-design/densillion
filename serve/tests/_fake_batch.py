@@ -16,6 +16,7 @@ ready = int(args[args.index("--ready") + 1]) if "--ready" in args else 4096
 MULTI = int(args[args.index("--multi") + 1]) if "--multi" in args else 3
 nopp = "--nopp" in args               # no PP lines while a prompt is read: a read beside the windows reports none
 bwait = int(args[args.index("--bwait") + 1]) if "--bwait" in args else 0   # admissions beside a running slot answered BWAIT
+bwait_at = int(args[args.index("--bwait-at") + 1]) if "--bwait-at" in args else 0   # ... once at least this many slots are active
 STEP = 0.02
 s0 = "--slot0solo" in args           # slot 0 is the solo session: GEN copies the best slot's conversation over slot 0
 prefix = "--prefix" in args
@@ -210,7 +211,7 @@ while True:
         if lp is not None and bytes(int(x) & 255 for x in ids).find(b"PIPELINED") >= 0:   # as a layer-split engine
             print("ERR sampling logprobs: pipelined batch groups are not supported", flush=True)
             continue
-        if bslot is not None and bwait > 0 and active:   # no KV room beside the running slots: nothing ran
+        if bslot is not None and bwait > 0 and len(active) >= max(bwait_at, 1):   # no KV room beside the running slots: nothing ran
             bwait -= 1
             if log:
                 log.write(f"BWAIT {slot}\n"); log.flush()
