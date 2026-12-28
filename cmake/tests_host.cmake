@@ -78,6 +78,13 @@ target_include_directories(conversation_reserve_container_test PRIVATE src)
 basalt_embed_manifest(conversation_reserve_container_test)
 basalt_cpu_test(NAME conversation_reserve_container_test COMMAND conversation_reserve_container_test)
 set_tests_properties(conversation_reserve_container_test PROPERTIES TIMEOUT 120)
+# the QuarkKV block codec's CUDA encode and decode against the scalar reference, byte-identical streams and
+# decode errors (GPU, synthetic)
+add_executable(seal_gpu_parity tests/kernels/seal_gpu_parity.cpp)
+target_include_directories(seal_gpu_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(seal_gpu_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME seal_gpu_parity COMMAND seal_gpu_parity)
+set_tests_properties(seal_gpu_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 # A mismatch between cl's /showIncludes output and Ninja's prefix silently drops header dependencies.
 # Check the actual dependency log for a header included directly by the compiler test.
