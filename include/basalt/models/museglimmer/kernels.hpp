@@ -376,6 +376,7 @@ struct FfnEnd {
     const float* next_w = nullptr;
     void* act = nullptr;
     float* xn = nullptr;
+    void* tap = nullptr;   ///< bf16 rows of the raw residual `x` (before the next norm), for a drafter tap
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)

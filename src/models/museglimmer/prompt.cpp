@@ -625,10 +625,21 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
         const bool moved = has(l, {At::Stream});
+        // ffn_end writes a tap's surviving rows as bf16 itself; a split's later cards and an adapter-moved
+        // residual keep packing x_ in drafter_tap, as before.
+        int tap_j = -1;
+        if (taps && !moved && !main_ && !defer_taps_ && m.has_drafter() && tap_row0 < rows)
+            for (int j = 0; j < kTaps; ++j)
+                if (g.draft.tap(j) == l) tap_j = j;
+        bool tap_fused = false;
         if (mx8 || next_stq) {
             FfnEnd fe;
             fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
             if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+            if (tap_j >= 0) {
+                fe.tap = static_cast<uint16_t*>(dact_) + (size_t) tap_row0 * E;
+                tap_fused = true;
+            }
             ffn_end(fe, rows, E, st);
         } else {   // with the next layer's FP4 input in the same launch
             const float* next_w = l + 1 < g.n_layers && !moved ? m.layer(l + 1).attn_norm : nullptr;
@@ -637,9 +648,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (moved) {   // a residual step moves x_ after its norm: the next layer's input is made from what it leaves
             adapt(l, {{At::Stream, x_}}, E, x_);
             if (l + 1 < g.n_layers) attn_input(l + 1);
+            tap_fused = false;
         }
         for (int j = 0; taps && j < kTaps; ++j)
-            if (g.draft.tap(j) == l) drafter_tap(j, x_, rows, st, tap_row0);
+            if (g.draft.tap(j) == l) {
+                if (tap_fused && j == tap_j) project_tap(j, rows - tap_row0, dacc_, st, tap_row0);
+                else drafter_tap(j, x_, rows, st, tap_row0);
+            }
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }

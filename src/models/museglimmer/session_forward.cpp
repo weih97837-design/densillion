@@ -209,8 +209,8 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
     if (head <= 0) return;
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    head_logits(x, m_.head(), head, x.act, x.hraw, logits, stream_);
+    // The last layer's ffn_end wrote its normed rows as bf16 into x.act directly (no x.xn pack).
+    head_logits(x, m_.head(), head, static_cast<uint16_t*>(x.act) + (size_t) (rows - head) * E, x.hraw, logits, stream_);
 }
 
 // Stage `[0..prefix-1]` via DMA (Prefix), `[prefix..last]` via SM kernel (Tail), or `[0..last]` (Full) into `x.kv_k[buf]`.
@@ -414,10 +414,20 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
         adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
+        // A main-card tap reads the residual ffn_end just made: write its bf16 rows there instead of packing x.x
+        // again. An At::Stream adapter moves the residual afterwards, so those taps pack the moved rows as before.
+        int tap_j = -1;
+        if (do_taps && m_.has_drafter() && m_.card_of(l) == 0 && !touched(l, At::Stream))
+            for (int j = 0; j < kTaps; ++j)
+                if (g_.draft.tap(j) == l) tap_j = j;
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+        if (tap_j >= 0) fe.tap = x.draft.dact;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+        } else if (!m_.cut().split()) {
+            // Single card: the head reads bf16 rows, and no other reader takes x.xn.
+            fe.next_w = m_.output_norm(), fe.act = x.act;
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
@@ -427,11 +437,15 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             adapter::window(*m_.adapters(), m_.device(), {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
             if (fe.xn) bk::rms_norm_rows(x.x, fe.next_w, x.xn, rows, E, g_.rms_eps, st);
             else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
+            tap_j = -1;   // the fused rows are stale: the tap packs the moved residual below
         }
         for (int j = 0; j < kTaps; ++j) {
             if (!do_taps || g_.draft.tap(j) != l) continue;
             if (m_.card_of(l) == 0) {
-                if (dacc) drafter_tap_into(j, x.x, rows, x.draft.dact, dacc, x.draft.dtmp, x.ws, st);
+                if (j == tap_j) {
+                    if (dacc) drafter_tap_packed_into(j, rows, x.draft.dact, dacc, x.draft.dtmp, x.ws, st);
+                    else drafter_tap_packed(j, rows);
+                } else if (dacc) drafter_tap_into(j, x.x, rows, x.draft.dact, dacc, x.draft.dtmp, x.ws, st);
                 else drafter_tap(j, x.x, rows);
             } else {
                 float* dst = tap_out ? tap_out[(size_t) j] : sh_->split->tap[(size_t) j];

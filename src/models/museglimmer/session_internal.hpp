@@ -142,6 +142,9 @@ public:
     void drafter_tap(int j, const float* x, int rows);
     void drafter_tap_into(int j, const float* x, int rows, void* act, float* dacc, float* tmp, const wg::Workspace& ws,
                           cudaStream_t st);
+    // As drafter_tap / drafter_tap_into, but `act` already holds the tap's bf16 rows (written by ffn_end).
+    void drafter_tap_packed(int j, int rows);
+    void drafter_tap_packed_into(int j, int rows, void* act, float* dacc, float* tmp, const wg::Workspace& ws, cudaStream_t st);
 
     int batch_rows() const override { return sh_->R; }
     static constexpr int kOneRowSlots = 16;

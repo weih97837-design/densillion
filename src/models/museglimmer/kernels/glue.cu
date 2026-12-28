@@ -264,6 +264,7 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
             const float v = xv[j] + mv[j] * ip * pv[j];
             xv[j] = v;
             x[tid + j * kEndThreads] = v;
+            if (f.tap) static_cast<uint16_t*>(f.tap)[(size_t) r * width + tid + j * kEndThreads] = bk::bf16_from_f32(v);
             ss += v * v;
         }
     if (!f.next_w) return;
