@@ -47,6 +47,7 @@ class ModelFile;
 }
 namespace basalt::program {
 struct CommonOptions;
+struct ConversationTierDefaults;
 }
 
 namespace basalt::model {
@@ -801,6 +802,10 @@ public:
     virtual bool apply_flag(const FlagRow& row, const FlagValue& value, FlagArgs& args, program::CommonOptions& o, int& code) const;
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const;
+    /// The conversation cache tiers' MiB a start of this model defaults to when the command line left a tier out (0
+    /// included: off). The empty default keeps the flags' own: only the command line turns a tier on, and what a tier
+    /// takes is held to what its reservation actually obtained.
+    virtual program::ConversationTierDefaults conversation_tier_defaults(const program::CommonOptions& o) const;
     /// The dry run of the start `ask` describes (memory_plan.hpp): every byte it would place on each card and in host RAM,
     /// sized by the rules the start sizes by, from the pack's meta and index sections alone. A model without one sets
     /// `out.reason` (the default).

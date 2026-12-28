@@ -255,4 +255,11 @@ struct CommonOptions {
     std::vector<LossyFlag> lossy;
 };
 
+/// A model's conversation cache tiers' MiB defaults for the KV formats that start them when the command line left a
+/// tier out (ModelAdapter::conversation_tier_defaults). Both 0: the tiers stay off unless the command line turns one on.
+struct ConversationTierDefaults {
+    int64_t ram_mib = 0;
+    int64_t disk_mib = 0;
+};
+
 }  // namespace basalt::program

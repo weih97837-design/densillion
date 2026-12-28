@@ -1,6 +1,8 @@
 // src/model/adapter.cpp - what a model answers when it does not override a call of the interface (adapter.hpp).
 #include "basalt/model/adapter.hpp"
 
+#include "basalt/program/options.hpp"
+
 namespace basalt::model {
 
 int ModelSession::round_rows(int slots) const {
@@ -227,5 +229,10 @@ bool ModelAdapter::apply_flag(const FlagRow& row, const FlagValue& value, FlagAr
 }
 
 std::optional<int> ModelAdapter::finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
+
+program::ConversationTierDefaults ModelAdapter::conversation_tier_defaults(const program::CommonOptions& o) const {
+    (void) o;
+    return {};
+}
 
 }  // namespace basalt::model

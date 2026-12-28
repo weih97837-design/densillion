@@ -80,6 +80,12 @@ public:
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
         return draft_block(o.model);
     }
+    // QuarkKV parks its sealed blocks into the RAM tier and names the disk tier beside it; another --kv of this model,
+    // and every other model's formats, start no tier (what a tier takes is what its reservation actually obtained).
+    program::ConversationTierDefaults conversation_tier_defaults(const program::CommonOptions& o) const override {
+        if (o.kv != "quark") return {};
+        return {32768, 131072};   // 32 GiB of page-locked RAM, a 128 GiB disk tier
+    }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         // The test build's opt-in (--kv quark) until it has run on real hardware: the model's advertised values, the
         // server's list and the flag table stay without it, and a release build refuses it like any unknown value.

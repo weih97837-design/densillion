@@ -394,6 +394,13 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     }
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
+    // A KV format that defaults the conversation cache tiers fills what the command line left out; a tier given on the
+    // command line keeps its value, 0 included (off). The budgets stay caps: nothing is allocated before a start.
+    if (adapter != nullptr) {
+        const program::ConversationTierDefaults tiers = adapter->conversation_tier_defaults(o);
+        resolve_conversation_tiers(o.conversation_cache_mib, o.conversation_cache_mib_given, tiers.ram_mib,
+                                   o.conversation_cache_disk_mib, o.conversation_cache_disk_mib_given, tiers.disk_mib);
+    }
     if (adapter != nullptr && o.batch > adapter->max_slots()) {
         basalt::log::error("basalt", "%s", basalt::core::refuse_settings("--max-running " + std::to_string(o.batch) + ": " + adapter->arch() +
                                                                        " batches at most " + std::to_string(adapter->max_slots()) + " slots").c_str());

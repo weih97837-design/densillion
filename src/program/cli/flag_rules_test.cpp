@@ -48,15 +48,15 @@ int main() {
     // the conversation cache's tiers for a KV format that defaults them: unset takes the default, given keeps its value, 0 too
     {
         int64_t ram = 0, disk = 0;
-        resolve_conversation_tiers(ram, false, 49152, disk, false, 131072);
-        check(ram == 49152 && disk == 131072, "tiers unset: the format's defaults, 48 GiB RAM and 128 GiB disk in MiB");
-        resolve_conversation_tiers(ram, true, 49152, disk, true, 131072);
-        check(ram == 49152 && disk == 131072, "tiers given at the defaults: kept");
+        resolve_conversation_tiers(ram, false, 32768, disk, false, 131072);
+        check(ram == 32768 && disk == 131072, "tiers unset: the format's defaults, 32 GiB RAM and 128 GiB disk in MiB");
+        resolve_conversation_tiers(ram, true, 32768, disk, true, 131072);
+        check(ram == 32768 && disk == 131072, "tiers given at the defaults: kept");
         ram = 0, disk = 0;
-        resolve_conversation_tiers(ram, true, 49152, disk, false, 131072);
+        resolve_conversation_tiers(ram, true, 32768, disk, false, 131072);
         check(ram == 0 && disk == 131072, "given 0 stays off while the other tier takes its default");
         ram = 8192, disk = 4096;
-        resolve_conversation_tiers(ram, true, 49152, disk, true, 131072);
+        resolve_conversation_tiers(ram, true, 32768, disk, true, 131072);
         check(ram == 8192 && disk == 4096, "given values override the defaults");
         ram = 0, disk = 0;
         resolve_conversation_tiers(ram, false, 0, disk, false, 0);

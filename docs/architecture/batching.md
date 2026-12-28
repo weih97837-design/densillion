@@ -117,6 +117,11 @@ session at its first granule, whichever is more, spilling experts only below tha
 changed, when the pool is short), `kv_trim` and `kv_pool_line`; a model without a pool keeps the defaults and sizes every
 session at the whole context.
 
+The tiers' MiB are caps on what they hold, never allocations: the start reserves each tier's bytes (the RAM tier
+page-locked unless `--conversation-cache-page-lock off`), a tier whose reservation fails turns itself off and says so in
+the start log, and a KV format may default a tier when the command line leaves it out (Muse Glimmer's QuarkKV: 32 GiB of
+RAM and a 128 GiB disk tier). A value given on the command line wins, 0 included.
+
 The session runtime (`session_engine.cpp`) backs a request's prompt and first window before it reads (`admit_room`) and every
 active slot's next window before each round (`next_batch_window`). A short pool parks idle conversations first, the longest
 idle first, into the RAM tier (`ConversationCache::put_slot`) or only on disk, else they are dropped; then a batch admission
