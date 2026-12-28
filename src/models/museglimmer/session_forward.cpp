@@ -279,8 +279,8 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
     }
 }
 
-// the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
-// layer's
+// the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global layer's
+// that are cells; a Quark layer's past the sink are sealed records, read from its blocks, so its windows warm none
 constexpr int64_t kWarmKeys = 8192;
 
 void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share,
@@ -324,7 +324,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.kv = kv_segs(l);
         p.tree = tree_pos;
         const bool paired = share && heads_->mirror[(size_t) l].k;
-        p.warm_keys = paired || (m_.layer_host_vmm(l) && s.window == 0) ? 0 : kWarmKeys;
+        p.warm_keys = paired || p.kv_type == KvType::Quark || (m_.layer_host_vmm(l) && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
         int used_buf = -1;
         if (m_.layer_host_vmm(l) && s.window == 0) {

@@ -62,8 +62,8 @@ __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos
 
 // ---- preparation: one warp per (row, item); items are the q heads, then the k heads, then the v heads
 // The cells of the keys before row blockIdx.y's position that its attention reads (the latest p.warm_keys of them) into L2,
-// when the row is the last of its segment: the blocks of the row split the cells' 128-byte lines. The keys are older than
-// the window's, written by earlier calls, so this runs before the wait.
+// when the row is the last of its segment: the blocks of the row split the cells' 128-byte lines, each line once. The keys
+// are older than the window's, written by earlier calls, so this runs before the wait.
 __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     const int r = blockIdx.y;
     if (r >= rows) return;
@@ -75,14 +75,13 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     if (lo >= pos) return;
     const SegKv& c = seg_kv(p.kv, r);
     const int64_t len = kv_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
-    const int64_t codes = p.kv_type == KvType::N4 ? len : (int64_t) p.sh.n_kv * kHeadDim * (p.kv_type == KvType::F16 ? 2 : 1);
-    const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
-    const int L = (int) ((len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
+    const int64_t ks = c.cs ? c.cs : len, vs = c.vcs ? c.vcs : len;
+    const int L = kv_cell_lines(len, ks, vs, c.k, c.v);
     const int64_t n = (pos - lo) * 2 * L;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const int64_t key = lo + i / (2 * L);
         const int kind = (int) (i / L) & 1, j = (int) (i % L);
-        const int64_t cell = key % c.cap;
+        const int64_t cell = kv_cell(c, key);
         const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
         const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a));

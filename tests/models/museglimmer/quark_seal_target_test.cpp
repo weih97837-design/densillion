@@ -1,6 +1,7 @@
 // tests/models/museglimmer/quark_seal_target_test.cpp - the sealing a batch window asks of each slot, as the numbers
 // the batch path computes them: a slot's head seals a lag behind what that conversation itself has written, so a
-// window never seals a cell its slot has not written, however far another slot's head runs ahead. CPU only.
+// window never seals a cell its slot has not written, however far another slot's head runs ahead; the dense ring's cells
+// at its cap, and the cache lines a decode window warms per cell. CPU only.
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -62,6 +63,21 @@ int main() {
     // the unsealed tail must hold every position past the sealed extent: the candidate's dense cap carries the lag,
     // two prompt chunks and a block beyond the sink, so a slot that seals in step never has a live cell overwritten
     check(mg::kQuarkDenseCells - kSink >= kLag + kBlock, "the dense tail is longer than the lag plus a block");
+    // a Quark layer's dense ring ends at its cap: a position there rings into the tail's first cell, where a plain
+    // key % cap would name the sink's first cell (a decode window warms none of a Quark layer's cells for that)
+    mg::SegKv dense_full;
+    dense_full.cap = mg::kQuarkDenseCells, dense_full.quark = &ring_store;
+    check(mg::kv_cell(dense_full, mg::kQuarkDenseCells) == kSink && mg::kv_cell(dense_full, mg::kQuarkDenseCells + 7) == kSink + 7,
+          "past the dense cap a position's cell is the tail's first ones, not key % cap");
+    // the lines a decode window warms per cell: a cache on the lines gives a cell its own lines, none twice; one whose
+    // bases or strides fall inside a line keeps the extra line for the cell across two
+    alignas(128) static float lined[4096];
+    constexpr int64_t f16 = mg::kv_cell_bytes(mg::KvType::F16, 2, mg::kHeadDim), n4 = mg::kv_cell_bytes(mg::KvType::N4, 2, mg::kHeadDim);
+    check(f16 == 512 && mg::kv_cell_lines(f16, 2 * f16, 2 * f16, lined, lined + f16 / 4) == 4,
+          "an fp16 cell of two heads on the lines is four lines, each once");
+    check(mg::kv_cell_lines(f16, 2 * f16, 2 * f16, lined, lined + 1) == 5, "a value cache off the line leaves a cell across two");
+    check(n4 == 144 && mg::kv_cell_lines(n4, 256, 256, lined, lined) == 2 && mg::kv_cell_lines(n4, 2 * n4, 2 * n4, lined, lined) == 3,
+          "an NVFP4 cell of two heads is two lines on the lines, three at the stride two such caches leave");
     // a batch window's per-slot seal runs at the request's own pos + n_tokens before that window is written: the seal
     // stays behind the written head for every window the engine supports, because a target crosses into unwritten
     // cells only at a window of 224 rows (pos + n - lag reaching pos + 16), and the widest batch window is 64 rows

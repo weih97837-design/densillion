@@ -174,6 +174,16 @@ __host__ __device__
 inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb) {
     return cs ? cell * (cs / eb) + (int64_t) h * hd : (cell * n_kv + h) * hd;
 }
+/// The 128-byte lines a cache cell of `cell_bytes` spans in the caches `k` and `v`, their cells `ks` and `vs` bytes apart
+/// (the lines attn_prep's warm_keys brings into L2): a cache laid on the lines gives the cell its own, none twice; one
+/// whose bases or strides fall inside a line leaves a cell across two, so one more.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline int kv_cell_lines(int64_t cell_bytes, int64_t ks, int64_t vs, const void* k, const void* v) {
+    const int64_t off = ks | vs | (int64_t) (uintptr_t) k | (int64_t) (uintptr_t) v;
+    return (int) ((cell_bytes + 127) / 128) + (off % 128 == 0 ? 0 : 1);
+}
 /// The caches of the rows of one call: segment i's rows (at.row0[i]..) take c[i]'s; at.n = 0: every row takes c[0].
 struct KvSegs {
     basalt::kernels::WindowSegs at;
@@ -212,7 +222,8 @@ struct Prep {
     KvSegs kv;
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
     /// decode: the keys a segment's last row reads before its own position (its window's, at most this many, the
-    /// latest) are prefetched into L2 before the wait, so the attention after the prep finds them there (0: none)
+    /// latest) are prefetched into L2 before the wait, so the attention after the prep finds them there (0: none; a
+    /// Quark layer's are sealed records outside its cells, so its calls pass none)
     int64_t warm_keys = 0;
 };
 void attn_prep(const Prep& p, int rows, void* stream);
