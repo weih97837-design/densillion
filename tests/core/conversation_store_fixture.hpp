@@ -37,6 +37,11 @@ struct ConversationStoreFixture {
     static std::unique_lock<std::timed_mutex> hold_writer(ConversationStore& st) {
         return std::unique_lock<std::timed_mutex>(st.write_mu_);
     }
+    // the index, and the store's own lock around it: what the reserve cases assert about regions
+    static const std::vector<std::unique_ptr<ConversationStore::Entry>>& entries(const ConversationStore& st) {
+        return st.entries_;
+    }
+    static std::mutex& mutex(ConversationStore& st) { return st.mu_; }
 };
 }  // namespace basalt::core
 
@@ -386,4 +391,15 @@ void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);
 void compressed_rows(const std::string& dir);
 void fp16_pooled_rows(const std::string& dir);
+// the reserve container wired for real (small sizes): write/read, evict and reuse, restart, plain beside it,
+// the refusals, two holders, two directories, the effective directory, a read pinning its region
+void reserve_write_load(const std::string& dir, uint64_t id);
+void reserve_evict_reuse(const std::string& dir, uint64_t id);
+void reserve_restart(const std::string& dir, uint64_t id);
+void reserve_coexist_plain(const std::string& dir, uint64_t id);
+void reserve_no_silent_fallback(const std::string& dir, uint64_t id);
+void reserve_two_holders(const std::string& dir, uint64_t id);
+void reserve_two_dirs(const std::string& dir_a, const std::string& dir_b, uint64_t id);
+void reserve_dir_override(const std::string& dir_effective, const std::string& dir_old, uint64_t id);
+void reserve_read_pin(const std::string& dir, uint64_t id);
 }  // namespace conversation_store_test

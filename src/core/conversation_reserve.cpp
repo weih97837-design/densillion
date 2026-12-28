@@ -22,17 +22,17 @@ namespace {
 
 constexpr char kReserveMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'R', 'S'};
 constexpr uint32_t kReserveFormat = 1;
-constexpr uint32_t kReserveBlock = 4096;         // the format's own alignment: regions and I/O keep to it
 constexpr uint64_t kReserveRecordsMax = 65536;   // table slots; a block a record at least means it always fits
 constexpr uint64_t kReserveLockWaitMs = 10000;   // as the directory lock: one holder that stays costs a commit
 constexpr int kReserveSeedSuper = 23;
 constexpr int kReserveSeedTable = 19;
 
-// A block record as the table holds it: [first block, block count, tag].
+// A block record as the table holds it: [first block, block count, tag], and when it was placed.
 struct TableRecord {
     uint64_t first_block = 0, n_blocks = 0, tag = 0;
+    int64_t mtime = 0;
 };
-static_assert(sizeof(TableRecord) == 24, "a fixed table record");
+static_assert(sizeof(TableRecord) == 32, "a fixed table record");
 
 // The superblock: which table copy is live and what the container's shape is.
 struct Super {
@@ -109,6 +109,15 @@ bool ConversationReserve::open(const std::string& dir, uint64_t want_bytes, std:
     if (!basalt::platform::make_dirs(shared)) return refuse("cannot make " + shared);
     path_ = dir + "/" + kReserveContainerName;
     lock_path_ = dir + "/" + kReserveLockName;
+    dir_ = dir;
+    // the holder lock, for this process's whole use of the container: ranges are handed out only by the
+    // holder, so a second process that wants it fails here rather than double-place an image
+    if (!basalt::platform::try_lock_file(dir + "/" + kReserveHolderName, holder_)) {
+        return refuse(basalt::platform::lock_failed_on_contention()
+                          ? "another process holds the reserve container"
+                          : "cannot open " + dir + "/" + kReserveHolderName + " (" +
+                                basalt::platform::os_error_text((uint32_t) basalt::platform::lock_errno()) + ")");
+    }
     // One process at a time decides what the container file is and creates it: a second one recreating the
     // file under the first's descriptor would leave it writing a file nobody names.
     basalt::platform::FileLock lock;
@@ -227,7 +236,7 @@ int ConversationReserve::load_locked(std::string& why) {
     for (uint64_t i = 0; i < best.records; ++i) {
         TableRecord t;
         std::memcpy(&t, table.data() + i * sizeof t, sizeof t);
-        records.push_back({t.first_block, t.n_blocks, t.tag});
+        records.push_back({t.first_block, t.n_blocks, t.tag, t.mtime});
     }
     std::sort(records.begin(), records.end(), [](const Record& a, const Record& b) {
         return a.first_block != b.first_block ? a.first_block < b.first_block : a.n_blocks < b.n_blocks;
@@ -254,7 +263,7 @@ int ConversationReserve::load_locked(std::string& why) {
     return 1;
 }
 
-bool ConversationReserve::alloc(uint64_t bytes, uint64_t tag, Range& out, std::string& why) {
+bool ConversationReserve::alloc(uint64_t bytes, uint64_t tag, int64_t mtime, Range& out, std::string& why) {
     out = {};
     if (state_ != ReserveState::Reserved) {
         why = "the reserve container is not open";
@@ -282,7 +291,7 @@ bool ConversationReserve::alloc(uint64_t bytes, uint64_t tag, Range& out, std::s
         why = "the reserve's payload is full";
         return false;
     }
-    const Record rec{at, need, tag};
+    const Record rec{at, need, tag, mtime};
     if (!fits_locked(rec)) {   // the search above cannot hand out an overlapping place; the guard stays
         why = "the reserve's arithmetic refused a place";
         return false;
@@ -295,6 +304,11 @@ bool ConversationReserve::alloc(uint64_t bytes, uint64_t tag, Range& out, std::s
         }
     out = {rec.first_block * kReserveBlock, rec.n_blocks * kReserveBlock};
     return true;
+}
+
+void ConversationReserve::each_record(
+    const std::function<void(uint64_t, uint64_t, uint64_t, int64_t)>& f) const {
+    for (const Record& r : records_) f(r.first_block * kReserveBlock, r.n_blocks * kReserveBlock, r.tag, r.mtime);
 }
 
 void ConversationReserve::free(const Range& r) {
@@ -369,7 +383,7 @@ bool ConversationReserve::write_table_locked(std::string& why) {
     const uint64_t toc_blocks = toc_blocks_of(records_max_);
     std::vector<uint8_t> table(toc_blocks * kReserveBlock, 0);
     for (size_t i = 0; i < records_.size(); ++i) {
-        const TableRecord t{records_[i].first_block, records_[i].n_blocks, records_[i].tag};
+        const TableRecord t{records_[i].first_block, records_[i].n_blocks, records_[i].tag, records_[i].mtime};
         std::memcpy(table.data() + i * sizeof t, &t, sizeof t);
     }
     const uint64_t toc_hash = conversation_store_hash(table.data(), table.size(), kReserveSeedTable);
@@ -413,6 +427,8 @@ void ConversationReserve::close() {
     file_bytes_ = blocks_ = payload_block_ = payload_blocks_ = toc_bytes_ = records_max_ = seq_ = toc_slot_ = 0;
     path_.clear();
     lock_path_.clear();
+    dir_.clear();
+    basalt::platform::unlock_file(holder_);   // a lock not held is left alone
 }
 
 }  // namespace basalt::core

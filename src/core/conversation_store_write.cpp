@@ -1,5 +1,6 @@
 // src/core/conversation_store_write.cpp - writing a conversation into the store: entries, put, the writer thread and the container writes.
 #include "basalt/core/conversation_store.hpp"
+#include "conversation_reserve.hpp"
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
@@ -281,13 +282,19 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     std::string why;
     Header head{};
     std::vector<Section> table;
+    std::vector<uint64_t> hashes;
     bool ok = write_now(job, img, wrote, whole, why, &staged, false, progress);
     if (ok) {
-        ReadFd rf(staged);
-        std::vector<uint64_t> hashes;
-        ok = rf.fd >= 0 && basalt::platform::file_size(staged, file_bytes) &&
-             read_index(rf.fd, file_bytes, head, table, hashes, why);
-        if (!ok && why.empty()) why = "cannot read " + staged;
+        if (job.reserve) {   // the image is in the container: checked back through it
+            ok = read_index(reserve_->fd(), job.region_bytes, head, table, hashes, why, job.region_off);
+            file_bytes = job.region_bytes;
+            if (!ok && why.empty()) why = "cannot read " + job.name + " from the reserve";
+        } else {
+            ReadFd rf(staged);
+            ok = rf.fd >= 0 && basalt::platform::file_size(staged, file_bytes) &&
+                 read_index(rf.fd, file_bytes, head, table, hashes, why);
+            if (!ok && why.empty()) why = "cannot read " + staged;
+        }
     }
     // its entry before the file takes its name: from there to the index taking it, nothing allocates
     std::unique_ptr<Entry> fresh;
@@ -297,6 +304,9 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         fresh->table = std::move(table);
         fresh->blocks = std::move(job.blocks);
         fresh->check_keys = std::move(job.check_keys);
+        fresh->reserve = job.reserve;
+        fresh->region_off = job.region_off;
+        fresh->region_bytes = job.region_bytes;
     }
     std::optional<DirLock> dl;   // before publish_mu_ / mu_: the rename below needs the directory's lock
     if (ok) dl.emplace(*this);
@@ -328,7 +338,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     if (ok && !dl->held()) {
         ok = false;
         why = "cannot lock the directory";
-    } else if (ok && !basalt::platform::rename_replace(staged, dir_ + "/" + job.name)) {
+    } else if (ok && !job.reserve && !basalt::platform::rename_replace(staged, dir_ + "/" + job.name)) {
+        // a container image is already where it lives; a plain file takes its name here
         ok = false;
         why = "cannot replace " + job.name;
     }
@@ -403,7 +414,15 @@ void ConversationStore::writer() {
         if (mine == nullptr) {
             // dropped while it was being written: the file is nobody's
             if (ok) {
-                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
+                if (job->reserve) {
+                    reserve_->free({job->region_off, job->region_bytes});
+                    std::string why2;
+                    if (!commit_reserve(why2))
+                        basalt::log::warn("basalt serve", "conversation cache: the reserve's table did not land "
+                                          "(%s); the next commit tries the give-back again", why2.c_str());
+                } else {
+                    try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
+                }
             }
             release_locked(job->held);
         } else if (!ok) {
@@ -411,17 +430,35 @@ void ConversationStore::writer() {
                 if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
             release_locked(job->held);
             ++stats_.dropped;
+            if (job->reserve) {   // this job's own image is in the container, and nobody indexes it: it goes back
+                reserve_->free({job->region_off, job->region_bytes});
+                std::string why2;
+                if (!commit_reserve(why2))
+                    basalt::log::warn("basalt serve", "conversation cache: the reserve's table did not land "
+                                      "(%s); the next commit tries the give-back again", why2.c_str());
+            }
+            // a plain job's name is the stored snapshot's: nothing of this write is on disk to remove
         } else {
             // the index switches to the file: header and table as written
             bool indexed = false;
             try {
                 std::string why2;
-                ReadFd rf(dir_ + "/" + job->name);
                 uint64_t file_bytes = 0;
                 std::vector<uint64_t> hashes;
-                if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
-                    read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
+                if (job->reserve) {
+                    indexed = read_index(reserve_->fd(), job->region_bytes, mine->head, mine->table, hashes, why2,
+                                         job->region_off);
+                    file_bytes = mine->head.file_bytes > 0 ? mine->head.file_bytes : job->region_bytes;
+                } else {
+                    ReadFd rf(dir_ + "/" + job->name);
+                    indexed = rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
+                              read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2);
+                }
+                if (indexed) {
                     mine->bytes = file_bytes;
+                    mine->reserve = job->reserve;
+                    mine->region_off = job->region_off;
+                    mine->region_bytes = job->region_bytes;
                     mine->blocks = std::move(job->blocks);
                     mine->check_keys = std::move(job->check_keys);
                     mine->refs = std::move(job->held);
@@ -430,7 +467,6 @@ void ConversationStore::writer() {
                     over_said_ = false;
                     queue_said_ = false;
                     stats_.whole_bytes += whole;
-                    indexed = true;
                 }
             } catch (const std::bad_alloc&) {
                 indexed = false;
@@ -439,7 +475,15 @@ void ConversationStore::writer() {
             if (!indexed) {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
-                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
+                if (job->reserve) {   // its record landed: the image goes back, the table lands it
+                    reserve_->free({job->region_off, job->region_bytes});
+                    std::string why2;
+                    if (!commit_reserve(why2))
+                        basalt::log::warn("basalt serve", "conversation cache: the reserve's table did not land "
+                                          "(%s); the next commit tries the give-back again", why2.c_str());
+                } else {
+                    try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
+                }
                 release_locked(job->held);
                 ++stats_.dropped;
             }
@@ -467,6 +511,8 @@ void ConversationStore::writer() {
 bool ConversationStore::write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole,
                                   std::string& why, std::string* staged, bool background,
                                   const std::function<void()>& progress) {
+    if (reserve_mode()) return write_job(job, src, wrote, whole, why, staged, background, progress);
+    // the container's bytes were set aside when it was created: a volume that filled since costs nothing here
     const uint64_t free_bytes = basalt::platform::disk_free_bytes(dir_);
     if (free_bytes >= kSpaceFloor && job.bytes <= free_bytes - kSpaceFloor)
         return write_job(job, src, wrote, whole, why, staged, background, progress);
@@ -598,7 +644,6 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         h.layer_lo = img.layer_lo;
         h.layer_hi = img.layer_hi;
         uint64_t file_bytes = 0;
-        const std::string path = dir_ + "/" + name, tmp = temp_path(path);
         auto unnamed = [&] {   // not written: the name goes, or a later write takes the file for there
             std::lock_guard<std::mutex> lk(mu_);
             parts_.erase(name);
@@ -606,7 +651,31 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         };
         bool placed = false;
         try {
-            placed = write_container(tmp, h, srcs, &hashes, stage, file_bytes, error) && place(tmp, path, error);
+            if (reserve_mode()) {
+                const uint64_t need = container_bytes_of(srcs);
+                ConversationReserve::Range r;
+                std::string why2;
+                if (!reserve_->alloc(need, reserve_tag(name), basalt::platform::file_time_now(), r, why2)) {
+                    error = "conversation store: the reserve cannot hold " + name + " (" + why2 + ")";
+                    unnamed();
+                    return false;
+                }
+                placed = write_container_at(reserve_->fd(), r.off, h, srcs, &hashes, stage, file_bytes, error, name);
+                if (placed) placed = commit_reserve(error);
+                if (placed) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    PartFile& p = parts_[name];
+                    p.bytes = file_bytes;
+                    p.reserve = true;
+                    p.region_off = r.off;
+                    p.region_bytes = r.bytes;
+                } else {
+                    reserve_->free(r);   // the record never landed: the region goes, no commit needed
+                }
+            } else {
+                const std::string path = dir_ + "/" + name, tmp = temp_path(path);
+                placed = write_container(tmp, h, srcs, &hashes, stage, file_bytes, error) && place(tmp, path, error);
+            }
         } catch (const std::bad_alloc&) {
             unnamed();
             throw;
@@ -725,15 +794,33 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     h.block_cells = nb > 0 ? kBlockCells : 0;
     h.n_blocks = nb;
     uint64_t conv_bytes = 0;
-    const std::string path = dir_ + "/" + job.name, tmp = temp_path(path);
-    if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error)) return false;
-    if (staged) {
-        *staged = tmp;
-    } else {   // placed under the directory's lock: another process's removal sees it or does not run meanwhile
-        DirLock dl(*this);   // before mu_, and only when held
-        if (!dl.held()) { error = "conversation store: cannot lock the directory"; return false; }
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!place(tmp, path, error)) return false;
+    if (reserve_mode()) {
+        const uint64_t need = container_bytes_of(srcs);
+        ConversationReserve::Range r;
+        std::string why2;
+        if (!reserve_->alloc(need, reserve_tag(job.name), basalt::platform::file_time_now(), r, why2)) {
+            error = "conversation store: the reserve cannot hold " + job.name + " (" + why2 + ")";
+            return false;
+        }
+        if (!write_container_at(reserve_->fd(), r.off, h, srcs, nullptr, stage, conv_bytes, error, job.name) ||
+            !commit_reserve(error)) {
+            reserve_->free(r);   // the record never landed: the region goes, no commit needed
+            return false;
+        }
+        job.reserve = true;
+        job.region_off = r.off;
+        job.region_bytes = r.bytes;
+    } else {
+        const std::string path = dir_ + "/" + job.name, tmp = temp_path(path);
+        if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error)) return false;
+        if (staged) {
+            *staged = tmp;
+        } else {   // placed under the directory's lock: another process's removal sees it or does not run meanwhile
+            DirLock dl(*this);   // before mu_, and only when held
+            if (!dl.held()) { error = "conversation store: cannot lock the directory"; return false; }
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!place(tmp, path, error)) return false;
+        }
     }
     wrote += conv_bytes;
     whole += conv_bytes;

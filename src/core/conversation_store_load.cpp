@@ -21,10 +21,12 @@ namespace basalt::core {
 
 namespace {
 
-// a file of a read, checked: its descriptor, header, section table and block hashes
+// a file of a read, checked: its descriptor, header, section table and block hashes; an image in the reserve
+// container has no descriptor of its own, and is read through the container's at its place there
 struct Opened {
     std::string name;
     std::unique_ptr<ReadFd> rf;
+    uint64_t base = 0;
     Header h{};
     std::vector<Section> tab;
     std::vector<uint64_t> hashes;
@@ -58,7 +60,7 @@ public:
                 return sink(layer, kind, base + o, src, n);
             };
         std::vector<Source> sources;
-        for (const auto& f : opened_) sources.push_back({f.rf->fd, &f.hashes});
+        for (const auto& f : opened_) sources.push_back({f.rf ? f.rf->fd : store_.reserve_fd(), &f.hashes, f.base});
         uint64_t got = 0;
         size_t bad = SIZE_MAX;
         std::string why;
@@ -70,7 +72,8 @@ public:
             if (end == Read::kFault) store_.drop_read(name_, entry_id_, part, error);
             return false;
         }
-        for (const auto& f : opened_) basalt::platform::touch_file(store_.dir_ + "/" + f.name);
+        for (const auto& f : opened_)
+            if (f.rf) basalt::platform::touch_file(store_.dir_ + "/" + f.name);
         std::lock_guard<std::mutex> lk(store_.mu_);
         store_.stats_.read_bytes += got;
         return true;
@@ -81,7 +84,8 @@ private:
     void release() {
         if (released_) return;
         released_ = true;
-        for (auto& f : opened_) f.rf->close();
+        for (auto& f : opened_)
+            if (f.rf) f.rf->close();
         std::lock_guard<std::mutex> lk(store_.mu_);
         for (const auto& f : opened_) {
             auto it = store_.reading_.find(f.name);
@@ -139,8 +143,18 @@ void ConversationStore::drop_read(const std::string& name, uint64_t entry_id, co
     if (!part.empty()) error += " (" + part + ")";
     std::lock_guard<std::mutex> lk(mu_);
     if (!part.empty()) {
-        basalt::platform::remove_file(dir_ + "/" + part);
-        parts_.erase(part);
+        auto it = parts_.find(part);
+        if (it != parts_.end() && it->second.reserve) {   // a corrupt container image: its bytes go back
+            release_region_locked(part, it->second.bytes);
+            parts_.erase(it);
+            std::string why;
+            if (!commit_reserve(why))
+                basalt::log::warn("basalt serve", "conversation cache: the reserve's table did not land (%s); the "
+                                  "next commit tries the give-back again", why.c_str());
+        } else {
+            basalt::platform::remove_file(dir_ + "/" + part);
+            parts_.erase(part);
+        }
     }
     bool dropped_self = false;
     for (size_t i = 0; i < entries_.size();) {
@@ -278,7 +292,8 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     std::vector<Opened> opened;
     opened.reserve(3 + blocks.size());   // no reallocation: parts point into the tables
     auto fail = [&](const std::string& why, size_t bad) {
-        for (auto& f : opened) f.rf->close();
+        for (auto& f : opened)
+            if (f.rf) f.rf->close();
         error = "conversation store: " + name + ": " + why;
         drop_read(name, entry_id, bad > 0 && bad < opened.size() ? opened[bad].name : "", error);
         return false;
@@ -286,13 +301,26 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     auto open_file = [&](const std::string& fname, uint32_t kind, uint64_t key) -> bool {
         Opened f;
         f.name = fname;
-        const std::string path = dir_ + "/" + fname;
-        f.rf = std::make_unique<ReadFd>(path);
-        uint64_t file_bytes = 0;
+        uint64_t off = 0, region = 0;
+        bool in_reserve = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            in_reserve = region_of_locked(fname, off, region);
+        }
         std::string why;
-        const bool ok = f.rf->fd >= 0 && basalt::platform::file_size(path, file_bytes) &&
-                        read_index(f.rf->fd, file_bytes, f.h, f.tab, f.hashes, why) && f.h.identity == identity_ &&
-                        f.h.file_kind == kind && f.h.key == key;
+        bool ok;
+        if (in_reserve) {   // the image lives in the container, at its own place there
+            f.base = off;
+            ok = read_index(reserve_fd(), region, f.h, f.tab, f.hashes, why, off) && f.h.identity == identity_ &&
+                 f.h.file_kind == kind && f.h.key == key;
+        } else {
+            const std::string path = dir_ + "/" + fname;
+            f.rf = std::make_unique<ReadFd>(path);
+            uint64_t file_bytes = 0;
+            ok = f.rf->fd >= 0 && basalt::platform::file_size(path, file_bytes) &&
+                 read_index(f.rf->fd, file_bytes, f.h, f.tab, f.hashes, why) && f.h.identity == identity_ &&
+                 f.h.file_kind == kind && f.h.key == key;
+        }
         opened.push_back(std::move(f));
         if (!ok) error = why.empty() ? "a file of the read does not check out" : why;
         return ok;
@@ -512,10 +540,11 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     uint64_t read = 0;
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
-    for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
+    for (const auto& f : opened) sources.push_back({f.rf ? f.rf->fd : reserve_fd(), &f.hashes, f.base});
     const Read end = read_parts(sources, parts, read, error, bad, read_bufs_);
     if (end == Read::kStopped) {   // no read buffer: the files are as good as they were and stay
-        for (auto& f : opened) f.rf->close();
+        for (auto& f : opened)
+            if (f.rf) f.rf->close();
         error = "conversation store: " + name + ": " + error;
         return false;
     }
@@ -540,8 +569,10 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
                                                 std::move(want_bytes));
     } else {
         for (auto& f : opened) {
-            f.rf->close();
-            basalt::platform::touch_file(dir_ + "/" + f.name);
+            if (f.rf) {   // a container image's read time lives in the entry, not a file's write time
+                f.rf->close();
+                basalt::platform::touch_file(dir_ + "/" + f.name);
+            }
         }
     }
     std::lock_guard<std::mutex> lk(mu_);

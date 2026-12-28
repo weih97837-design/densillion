@@ -100,7 +100,7 @@ int run() {
           "the recorded ranges cover the container");
 
     ConversationReserve::Range rg;
-    check(reserve.alloc(need, 0x1234, rg, why), "the image's range is allocated");
+    check(reserve.alloc(need, 0x1234, basalt::platform::file_time_now(), rg, why), "the image's range is allocated");
     check(rg.off % kAlign == 0 && rg.bytes >= need, "the range is aligned and covers the image");
     uint64_t file_bytes = 0;
     check(write_container_at(reserve.fd(), rg.off, h, srcs, nullptr, stage, file_bytes, why, "reserve"),
@@ -108,6 +108,21 @@ int run() {
     check(file_bytes == need, "the write answers the size the layout promised");
     check(reserve.commit(why), "the record is committed");
     check(reserve.used_bytes() == rg.bytes, "the used bytes follow the record");
+    {   // the holder lock covers the container's whole life: a second holder is refused at its open, before
+        // any alloc, write or commit of its own, and the first holder's records stand untouched
+        ConversationReserve second;
+        std::string second_why;
+        check(!second.open(dir, kContainer, second_why) &&
+                  second.state() == ReserveState::Failed && second_why.find("another process holds") != std::string::npos,
+              "a second holder is refused at open, before any write");
+        check(second.used_bytes() == 0 && second.fd() == -1, "the refused holder holds no bytes and no descriptor");
+        ConversationReserve::Range refused;
+        check(!second.alloc(kAlign, 77, basalt::platform::file_time_now(), refused, second_why),
+              "the refused holder places nothing");
+        // the first holder's records: still exactly the one image, nothing doubled
+        check(reserve.used_bytes() == rg.bytes && reserve.state() == ReserveState::Reserved,
+              "the first holder's records stand untouched");
+    }
 
     Header h2;
     std::vector<Section> table;
@@ -123,7 +138,7 @@ int run() {
     for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = (int32_t) (i * 40503u + 7);
     const std::vector<int32_t> tokens_b = tokens;
     ConversationReserve::Range rg_b;
-    check(reserve.alloc(need, 0x5678, rg_b, why), "the second image's range is allocated");
+    check(reserve.alloc(need, 0x5678, basalt::platform::file_time_now(), rg_b, why), "the second image's range is allocated");
     check(rg_b.off > rg.off, "the second range sits past the first");
     check(write_container_at(reserve.fd(), rg_b.off, h, srcs, nullptr, stage, file_bytes, why, "reserve"),
           "the second image is written");
@@ -136,7 +151,7 @@ int run() {
     check(reserve.open(dir, kContainer, why), "the container opens again");
     check(reserve.held_bytes() == kContainer, "the reopened container holds the same span");
     ConversationReserve::Range rg_again;
-    check(reserve.alloc(need, 0x9999, rg_again, why) && rg_again.off == freed_off,
+    check(reserve.alloc(need, 0x9999, basalt::platform::file_time_now(), rg_again, why) && rg_again.off == freed_off,
           "the freed range is handed out first");
     Header h3;
     std::vector<Section> table_b;

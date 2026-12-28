@@ -39,6 +39,8 @@
 
 namespace basalt::core {
 
+class ConversationReserve;
+
 /// The stored-conversation format, written in every file header; a file of another format is dropped.  Change it
 /// whenever the stored bytes of a conversation change: the file layouts, the snapshot layout, the K/V or GDN state
 /// layout, a checkpoint state.
@@ -80,6 +82,8 @@ public:
         uint64_t streamed_bytes = 0;   ///< what the streamed writes put in the folder
         uint64_t counted = 0;   ///< every byte the budget holds: other settings' included, read-held files and queued writes counted
         uint64_t budget = 0;    ///< the byte budget open() was given
+        bool reserve_on = false;   ///< an adopted reserve container is in use: the files live in its ranges
+        uint64_t reserve_bytes = 0, reserve_used = 0;   ///< the container's verified span and what its records hold
     };
 
     ConversationStore();
@@ -96,6 +100,20 @@ public:
     bool open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error);
     bool enabled() const { return open_; }
     uint64_t budget() const { return budget_; }
+
+    /// Hands the store a reserve container opened for it (the disk reservation's holder, on the configured
+    /// cache directory's volume): its conversation and part files are then written into the container's
+    /// ranges and read back through it, beside the plain files already there (those stay as they are, none is
+    /// migrated or removed).  open() fails when the container is not Reserved - a store handed one never
+    /// falls back to plain files while saying the reserve is on.  One process holds a container: a second
+    /// store that adopts one on the same directory fails its open.
+    void adopt_reserve(std::unique_ptr<ConversationReserve> r);
+    /// The adopted container open() kept; null when none was handed or it was refused.
+    const ConversationReserve* reserve() const { return reserve_.get(); }
+    /// The container's descriptor, for the reads it serves; -1 when the store holds none.
+    int reserve_fd() const;
+    /// Lets the container go (the start's tier was refused after the reservation): the holder lock frees.
+    void drop_reserve();
 
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and
     /// adapter), at most prompt.size() - 1 tokens; tokens == 0 when there is none.  Indexes first what other processes
@@ -209,14 +227,19 @@ private:
         uint64_t bytes = 0;
         int refs = 0;
         int64_t mtime = 0;
+        bool reserve = false;                ///< its bytes live in the store's reserve container, not a file
+        uint64_t region_off = 0, region_bytes = 0;   ///< where, when reserve (region_bytes counts the alignment)
     };
     class KvFileRead;
     class KvQueuedRead;
     class DirLock;                           ///< the directory's lock file, held for this process at one level
     void writer();
     /// The index entry of the conversation file `f`: null with `why` when it does not check out (`stopped`: it could
-    /// not be read for want of a read buffer, and stays).
+    /// not be read for want of a read buffer, and stays).  `off`/`region` place the image in the reserve
+    /// container (0, false for a file of its own).
     std::unique_ptr<Entry> index_file(const basalt::platform::DirFile& f, std::string& why, bool& stopped);
+    std::unique_ptr<Entry> index_image(int fd, uint64_t off, uint64_t region_bytes, const std::string& name,
+                                       int64_t mtime, bool reserve, std::string& why, bool& stopped);
     /// Indexes what other processes stored in the directory or removed from it since the last look; removes nothing.
     void refresh_locked();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
@@ -251,8 +274,24 @@ private:
     /// Whether a volume with `free_bytes` free takes an image of `bytes` behind `queued` bytes of images and still
     /// keeps the floor free.  The term fits() counts a refusal at, asked here without the counting.
     static bool within_volume(uint64_t bytes, uint64_t queued, uint64_t free_bytes);
+    /// Whether the store's writes land in its reserve container (one was adopted and kept).
+    bool reserve_mode() const { return reserve_ != nullptr; }
+    /// The container region of `name` (its conversation image or a part file), false for a plain file or none.
+    bool region_of_locked(const std::string& name, uint64_t& off, uint64_t& bytes) const;
+    /// Gives `name`'s container region back unless a read holds the name (the giving-back waits for its close
+    /// then, as a plain file's removal does).  `bytes` is the entry's counted figure for the unlinked maps.
+    void release_region_locked(const std::string& name, uint64_t bytes);
+    /// Lands the container's records; false with `why` when the store holds one and the table failed to write.
+    bool commit_reserve(std::string& why);
+    /// Indexes the container's records: the parts, then the conversations (they refer to the parts), a record
+    /// whose image no longer checks out given back.  False with `error` when the container cannot be indexed.
+    bool index_reserve_locked(std::string& error);
 
     std::string dir_;
+    std::unique_ptr<ConversationReserve> reserve_;   ///< the store's container, when the reserve is on
+    std::unique_ptr<ConversationReserve> adopt_;     ///< a container handed over before open(), kept or refused there
+    /// Dropped container images a read still holds open: freed when the read closes (unlinked_ counts their bytes).
+    std::map<std::string, std::pair<uint64_t, uint64_t>> unlinked_regions_;
     mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
     mutable std::atomic<bool> over_said_{false};   ///< the budget gate said why once (an image larger than it, or no room for it)
     mutable std::atomic<bool> queue_said_{false};  ///< within_queue() said an image is larger than the queue's cap

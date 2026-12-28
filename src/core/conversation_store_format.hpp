@@ -193,6 +193,9 @@ std::vector<Section> table_of(const Srcs& srcs);
 // when a copy failed
 bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes);
 
+// The tag a container record holds for an image named `name`: the name's hash under the reserve's own seed.
+uint64_t reserve_tag(const std::string& name);
+
 // the temporary file a write of `path` goes through, in the same directory
 std::string temp_path(const std::string& path);
 
@@ -340,6 +343,8 @@ struct ConversationStore::Job {
     SavedConversation image;                  ///< what put() queued (empty for a write())
     std::string name;
     uint64_t key = 0, bytes = 0;
+    bool reserve = false;                     ///< the conversation file lands in the reserve container
+    uint64_t region_off = 0, region_bytes = 0;   ///< where, when reserve
     std::vector<std::string> held;            ///< part files it refers to, counted while it is written
     std::vector<uint64_t> blocks, check_keys;
 };
@@ -351,6 +356,8 @@ struct ConversationStore::Entry {
     int64_t mtime = 0;                        ///< last written or read, by any process (the file's write time)
     bool mine = true;                         ///< written under this identity (others count for the budget only)
     uint64_t adapter = 0;
+    bool reserve = false;                     ///< its bytes live in the store's reserve container, not a file
+    uint64_t region_off = 0, region_bytes = 0;   ///< where, when reserve (region_bytes counts the alignment)
     std::vector<int32_t> ids;                 ///< live tokens
     std::vector<ConversationImageKey> imgs;   ///< live pictures
     std::vector<int64_t> checks;              ///< checkpoint lengths, in stored order

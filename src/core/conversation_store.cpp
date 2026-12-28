@@ -17,6 +17,7 @@
 // A conversation stores every checkpoint in its image. Earlier images stay available until the disk budget evicts
 // them, including checkpoints that a later image no longer holds.
 #include "basalt/core/conversation_store.hpp"
+#include "conversation_reserve.hpp"
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
@@ -80,6 +81,21 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         error = "conversation store: cannot lock " + dir_ + "/" + kLockName;
         return false;
     }
+    // A container handed over before open(): kept when it is Reserved and on this directory, refused with a
+    // failed open otherwise - a store handed one never writes plain files while saying the reserve is on.
+    if (adopt_) {
+        std::string why;
+        if (adopt_->state() != ReserveState::Reserved || adopt_->dir() != dir_) {
+            why = adopt_->dir() != dir_ && !adopt_->dir().empty()
+                      ? "the reserve container is on " + adopt_->dir() + ", not " + dir_
+                      : "the reserve container is " +
+                            std::string(adopt_->state() == ReserveState::Failed ? "refused" : "not open");
+            error = "conversation store: " + why;
+            adopt_.reset();
+            return false;
+        }
+        reserve_ = std::move(adopt_);
+    }
     auto reset_index = [&] {   // a failed open leaves no partial index: a retry on this object starts clean
         entries_.clear();
         parts_.clear();
@@ -128,6 +144,11 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         }
         entries_.push_back(std::move(e));
     }
+    // the container's records join the index: the store's new files land in its ranges, the plain ones stay
+    if (reserve_ && !index_reserve_locked(error)) {
+        reset_index();
+        return false;
+    }
     // a conversation whose block or state files are gone is gone too; the rest count their parts
     for (size_t i = 0; i < entries_.size();) {
         Entry& e = *entries_[i];
@@ -154,18 +175,28 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
 
 std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const basalt::platform::DirFile& f,
                                                                       std::string& why, bool& stopped) {
+    ReadFd rf(dir_ + "/" + f.name);
+    return index_image(rf.fd, 0, f.bytes, f.name, f.mtime, false, why, stopped);
+}
+
+std::unique_ptr<ConversationStore::Entry> ConversationStore::index_image(int fd, uint64_t off, uint64_t region_bytes,
+                                                                         const std::string& name, int64_t mtime,
+                                                                         bool reserve, std::string& why,
+                                                                         bool& stopped) {
     stopped = false;
     auto e = std::make_unique<Entry>();
     e->id = ++next_id_;
-    e->name = f.name;
-    e->bytes = f.bytes;
+    e->name = name;
+    e->bytes = region_bytes;
     e->used = ++clock_;
-    e->mtime = f.mtime;
-    e->mine = name_kind(f.name, hex16(identity_) + "-") == NameKind::kConversation;
-    if (!e->mine) return e;   // another identity's: counted for the budget only
-    ReadFd rf(dir_ + "/" + f.name);
+    e->mtime = mtime;
+    e->mine = name_kind(name, hex16(identity_) + "-") == NameKind::kConversation;
+    e->reserve = reserve;
+    e->region_off = off;
+    e->region_bytes = region_bytes;
+    if (!e->mine) return e;   // another identity's: counted for the budget only (its container records likewise)
     std::vector<uint64_t> hashes;
-    bool ok = rf.fd >= 0 && read_index(rf.fd, f.bytes, e->head, e->table, hashes, why) &&
+    bool ok = fd >= 0 && read_index(fd, region_bytes, e->head, e->table, hashes, why, off) &&
               e->head.identity == identity_ && e->head.file_kind == kConversationFile;
     if (ok) {
         const Section* ids = nullptr;
@@ -205,7 +236,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
             size_t bad = 0;
             // not read_bufs_: a load on another thread may be using them
             std::vector<std::unique_ptr<ConversationStoreBuffer>> bufs;
-            const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, bufs);
+            const Read end = read_parts({Source{fd, &hashes, off}}, parts, read, why, bad, bufs);
             if (end == Read::kStopped) {
                 stopped = true;
                 return nullptr;
@@ -214,6 +245,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
         }
         ok = ok && key_of(e->ids, e->imgs, (uint64_t) e->head.position) == e->head.key;
         for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
+        if (ok) e->bytes = e->head.file_bytes;   // the image's own size, within its region
     }
     if (!ok) {
         if (why.empty()) why = "its tokens do not match its key";
@@ -224,6 +256,125 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
     for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
     for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
     return e;
+}
+
+// The name a conversation image answers to: its key folded with every checkpoint's boundary, as the write
+// spelled it (a conversation file's key is the tokens' key; its name's key carries the boundaries).
+std::string conversation_image_name(int fd, uint64_t off, uint64_t region_bytes, const Header& h,
+                                    std::string& why);
+
+// Indexes the container's records: the images name themselves through their headers, a record whose image no
+// longer checks out is given back, and the same name twice keeps the newer placement (a crash between a
+// rewrite's landing and the old record's give-back).
+bool ConversationStore::index_reserve_locked(std::string& error) {
+    struct Found {
+        Header h{};
+        uint64_t off = 0, bytes = 0;
+        int64_t mtime = 0;
+    };
+    std::map<std::string, Found> found;
+    std::vector<std::pair<uint64_t, uint64_t>> gone;
+    reserve_->each_record([&](uint64_t off, uint64_t bytes, uint64_t tag, int64_t mtime) {
+        Aligned buf(kAlign);
+        if (!buf.p || !basalt::platform::pread_all(reserve_->fd(), buf.data(), kAlign, off)) {
+            gone.push_back({off, bytes});
+            return;
+        }
+        Header h;
+        std::memcpy(&h, buf.data(), sizeof h);
+        Header z = h;
+        z.header_hash = 0;
+        if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kConversationFormat ||
+            h.header_bytes != kAlign || h.one != 1 || h.file_kind > kStateFile || h.file_bytes == 0 ||
+            h.file_bytes > bytes || conversation_store_hash(&z, sizeof z, 7) != h.header_hash) {
+            gone.push_back({off, bytes});
+            return;
+        }
+        std::string name;
+        if (h.file_kind == kConversationFile) {
+            std::string index_why;
+            name = conversation_image_name(reserve_->fd(), off, bytes, h, index_why);
+            if (name.empty()) {   // its table does not read: the image goes back (its bytes stay until reused)
+                gone.push_back({off, bytes});
+                return;
+            }
+        } else {
+            name = part_name(h.identity, h.file_kind == kBlockFile ? 'b' : 's', h.key);
+        }
+        if (reserve_tag(name) != tag) {
+            gone.push_back({off, bytes});
+            return;
+        }
+        auto [it, fresh] = found.try_emplace(name, Found{h, off, bytes, mtime});
+        if (!fresh) {   // the same name twice: the later placement stands
+            if (it->second.mtime >= mtime) gone.push_back({off, bytes});
+            else {
+                gone.push_back({it->second.off, it->second.bytes});
+                it->second = Found{h, off, bytes, mtime};
+            }
+        }
+    });
+    for (const auto& [name, im] : found) {
+        if (im.h.file_kind != kConversationFile) {   // a block or state file: checked when a conversation reads it
+            if (parts_.count(name) != 0) {   // a plain file of the same name stands (older, already shared)
+                gone.push_back({im.off, im.bytes});
+                continue;
+            }
+            PartFile& p = parts_[name];
+            p.bytes = im.h.file_bytes;
+            p.mtime = im.mtime;
+            p.reserve = true;
+            p.region_off = im.off;
+            p.region_bytes = im.bytes;
+            continue;
+        }
+        const bool known =
+            std::any_of(entries_.begin(), entries_.end(), [&](const auto& e) { return e->name == name; });
+        if (known) {   // a plain file of the same name stands
+            gone.push_back({im.off, im.bytes});
+            continue;
+        }
+        std::string why;
+        bool stopped = false;
+        auto e = index_image(reserve_->fd(), im.off, im.bytes, name, im.mtime, true, why, stopped);
+        if (stopped) {   // no read buffer: the records stay, for an open that has one
+            error = "conversation store: cannot index the reserve (" + why + ")";
+            return false;
+        }
+        if (!e) {   // fail closed: an image that does not check out is given back
+            basalt::log::warn("basalt serve", "conversation cache: %s dropped from the reserve (%s)", name.c_str(),
+                              why.c_str());
+            gone.push_back({im.off, im.bytes});
+            ++stats_.dropped;
+            continue;
+        }
+        entries_.push_back(std::move(e));
+    }
+    for (const auto& [off, bytes] : gone) reserve_->free({off, bytes});
+    if (!gone.empty()) {
+        std::string why;
+        if (!commit_reserve(why))
+            basalt::log::warn("basalt serve", "conversation cache: the reserve's table did not land (%s); the "
+                              "next open tries the give-back again", why.c_str());
+    }
+    return true;
+}
+
+// The name a conversation image answers to: its key folded with every checkpoint's boundary, as the write
+// spelled it (a conversation file's key is the tokens' key; its name's key carries the boundaries).
+std::string conversation_image_name(int fd, uint64_t off, uint64_t region_bytes, const Header& h,
+                                    std::string& why) {
+    Header head = h;
+    std::vector<Section> table;
+    std::vector<uint64_t> hashes;
+    if (!read_index(fd, region_bytes, head, table, hashes, why, off)) return {};
+    uint64_t key = head.key;
+    for (const Section& s : table)
+        if (s.kind == kCheck) {
+            const uint64_t boundary[] = {(uint64_t) s.meta[0], (uint64_t) s.meta[3]};
+            key = conversation_store_hash(boundary, sizeof boundary, key);
+        }
+    return conversation_name(head.identity, key);
 }
 
 void ConversationStore::refresh_locked() {
@@ -252,6 +403,10 @@ void ConversationStore::refresh_locked() {
         Entry& e = *entries_[i];
         auto it = on_disk.find(e.name);
         if (e.job || reading_.count(e.name)) { ++i; continue; }
+        if (e.reserve) {   // the container's images are this holder's alone: the directory does not hold them
+            ++i;
+            continue;
+        }
         if (it == on_disk.end()) {
             release_locked(e.refs);
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
@@ -282,8 +437,10 @@ void ConversationStore::refresh_locked() {
         for (const auto& r : e->refs) ++parts_[r].refs;
         entries_.push_back(std::move(e));
     }
-    // a part file gone from the directory that nothing here refers to is forgotten
+    // a part file gone from the directory that nothing here refers to is forgotten; the container's parts are
+    // the holder's own, not the directory's, and stay
     for (auto it = parts_.begin(); it != parts_.end();) {
+        if (it->second.reserve) { ++it; continue; }
         if (it->second.refs == 0 && !on_disk.count(it->first) && !reading_.count(it->first)) it = parts_.erase(it);
         else ++it;
     }
@@ -381,8 +538,10 @@ void ConversationStore::touch(const Match& m) {
     std::lock_guard<std::mutex> lk(mu_);
     if (Entry* e = find_entry_locked(m)) {
         e->used = ++clock_;
-        // the other processes on the directory read its use from the file's write time
-        if (!e->job && basalt::platform::touch_file(dir_ + "/" + e->name)) e->mtime = basalt::platform::file_time_now();
+        // the other processes on the directory read its use from the file's write time; a container image's
+        // use is this holder's alone, and lives as long as it does
+        if (e->reserve) e->mtime = basalt::platform::file_time_now();
+        else if (!e->job && basalt::platform::touch_file(dir_ + "/" + e->name)) e->mtime = basalt::platform::file_time_now();
     }
 }
 
@@ -441,8 +600,12 @@ void ConversationStore::drop_locked(size_t index, bool keep_file) {
         }
         // a write in progress finishes into a file nobody indexes: the writer removes it (see writer)
     } else {
-        if (reading_.count(e.name)) unlinked_[e.name] += e.bytes;
-        else if (!keep_file) {
+        if (reading_.count(e.name)) {   // a read is in flight: its image's bytes must not be reused under it
+            unlinked_[e.name] += e.bytes;
+            if (e.reserve) unlinked_regions_[e.name] = {e.region_off, e.region_bytes};
+        } else if (e.reserve) {
+            release_region_locked(e.name, e.bytes);   // the table lands the give-back with the next commit
+        } else if (!keep_file) {
             const auto path = dir_ + "/" + e.name;
             uint64_t bytes = 0;
             if (!basalt::platform::remove_file(path) && basalt::platform::file_size(path, bytes))
@@ -454,6 +617,7 @@ void ConversationStore::drop_locked(size_t index, bool keep_file) {
 }
 
 void ConversationStore::unlink_unread_locked() {
+    bool freed = false;
     for (auto it = unlinked_.begin(); it != unlinked_.end();) {
         const std::string& name = it->first;
         const auto again =
@@ -461,11 +625,25 @@ void ConversationStore::unlink_unread_locked() {
         // open for a read still, or queued again under the name: the next pass
         if (reading_.count(name) || (again != entries_.end() && (*again)->job)) { ++it; continue; }
         if (again == entries_.end()) {
+            if (auto r = unlinked_regions_.find(name); r != unlinked_regions_.end()) {
+                // the read closed: the region's bytes may be reused again, and the table lands it
+                reserve_->free({r->second.first, r->second.second});
+                unlinked_regions_.erase(r);
+                it = unlinked_.erase(it);
+                freed = true;
+                continue;
+            }
             const auto path = dir_ + "/" + name;
             uint64_t bytes = 0;
             if (!basalt::platform::remove_file(path) && basalt::platform::file_size(path, bytes)) { ++it; continue; }
         }
         it = unlinked_.erase(it);
+    }
+    if (freed) {
+        std::string why;
+        if (!commit_reserve(why))
+            basalt::log::warn("basalt serve", "conversation cache: the reserve's table did not land (%s); the "
+                              "next commit tries the give-back again", why.c_str());
     }
 }
 
@@ -477,7 +655,19 @@ void ConversationStore::gc_locked(int64_t min_age) {
     refresh_locked();
     if (another_writes_locked()) return;   // the files it takes up again are not told apart: that process's next pass
     const int64_t now = basalt::platform::file_time_now();
+    bool freed = false;
     for (auto it = parts_.begin(); it != parts_.end();) {
+        if (it->second.reserve) {   // the container's own bookkeeping: give the region back, the table lands it
+            if (it->second.refs > 0 || reading_.count(it->first) ||
+                (min_age > 0 && now - it->second.mtime < min_age)) {
+                ++it;
+                continue;
+            }
+            reserve_->free({it->second.region_off, it->second.region_bytes});
+            it = parts_.erase(it);
+            freed = true;
+            continue;
+        }
         if (it->second.refs > 0 || reading_.count(it->first) || (min_age > 0 && now - it->second.mtime < min_age)) {
             ++it;
             continue;
@@ -486,6 +676,12 @@ void ConversationStore::gc_locked(int64_t min_age) {
         uint64_t bytes = 0;
         if (basalt::platform::remove_file(path) || !basalt::platform::file_size(path, bytes)) it = parts_.erase(it);
         else ++it;   // open somewhere (a read in progress): the next pass
+    }
+    if (freed) {
+        std::string why;
+        if (!commit_reserve(why))
+            basalt::log::warn("basalt serve", "conversation cache: the reserve's table did not land (%s); the "
+                              "next commit tries the give-back again", why.c_str());
     }
 }
 
@@ -558,6 +754,15 @@ ConversationStore::Stats ConversationStore::stats() const {
     for (const auto& [n, p] : parts_) s.bytes += p.bytes;
     s.counted = counted_bytes_locked();
     s.budget = budget_;
+    if (reserve_) {
+        s.reserve_on = true;
+        s.reserve_bytes = reserve_->held_bytes();
+        s.reserve_used = reserve_->used_bytes();
+    } else {
+        s.reserve_on = false;
+        s.reserve_bytes = 0;
+        s.reserve_used = 0;
+    }
     s.refused_budget = refused_budget_.load();
     s.refused_volume = refused_volume_.load();
     s.refused_queue = refused_queue_.load();
@@ -578,7 +783,8 @@ ConversationStore::PutRoom ConversationStore::put_room(uint64_t bytes, uint64_t 
         if (!projected_budget_locked(bytes, counted_bytes_locked())) return PutRoom::Budget;
     }
     const uint64_t queued = queued_bytes();
-    if (!within_volume(bytes, queued, basalt::platform::disk_free_bytes(dir_))) return PutRoom::Volume;
+    if (!reserve_mode() && !within_volume(bytes, queued, basalt::platform::disk_free_bytes(dir_)))
+        return PutRoom::Volume;   // the container's room was set aside when it was created: no volume ask
     if (!conversation_queue_takes(queued, bytes, queue_cap)) return PutRoom::QueueFull;
     return PutRoom::Ok;
 }
@@ -691,8 +897,8 @@ bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
         return false;
     }
     const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
-    const bool room = within_volume(bytes, queued, free_bytes);
-    if (!room) ++refused_volume_;
+    const bool room = reserve_mode() || within_volume(bytes, queued, free_bytes);   // the container was set aside
+    if (!room && !reserve_mode()) ++refused_volume_;
     if (!room && !full_said_.exchange(true))
         basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, so conversations are not written "
                           "to disk until it has room (%.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,
@@ -700,6 +906,52 @@ bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
     else if (room && full_said_.exchange(false))
         basalt::log::info("basalt serve", "conversation cache: %s has room again", dir_.c_str());
     return room;
+}
+
+void ConversationStore::adopt_reserve(std::unique_ptr<ConversationReserve> r) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (open_) return;   // the hand-over is the start's business, before open(); a late one is refused
+    adopt_ = std::move(r);
+}
+
+bool ConversationStore::commit_reserve(std::string& why) {
+    if (!reserve_) return true;
+    try {   // the table write allocates: a failed one is a false, never an exception out of the store
+        return reserve_->commit(why);
+    } catch (const std::bad_alloc&) {
+        why = "conversation store: allocation failed";
+        return false;
+    }
+}
+
+int ConversationStore::reserve_fd() const { return reserve_ ? reserve_->fd() : -1; }
+
+void ConversationStore::drop_reserve() { reserve_.reset(); }
+
+bool ConversationStore::region_of_locked(const std::string& name, uint64_t& off, uint64_t& bytes) const {
+    if (auto it = parts_.find(name); it != parts_.end() && it->second.reserve) {
+        off = it->second.region_off;
+        bytes = it->second.region_bytes;
+        return true;
+    }
+    for (const auto& e : entries_)
+        if (e->reserve && e->name == name) {
+            off = e->region_off;
+            bytes = e->region_bytes;
+            return true;
+        }
+    return false;
+}
+
+void ConversationStore::release_region_locked(const std::string& name, uint64_t bytes) {
+    uint64_t off = 0, region = 0;
+    if (!region_of_locked(name, off, region)) return;
+    if (reading_.count(name)) {   // a read is in flight: the image's bytes must not be reused under it
+        unlinked_[name] += bytes;
+        unlinked_regions_[name] = {off, region};
+        return;
+    }
+    reserve_->free({off, region});   // the table lands the give-back with the operation's next commit
 }
 
 ConversationSource conversation_image_source(const SavedConversation& image) { return image_source(image); }

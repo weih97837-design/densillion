@@ -19,16 +19,23 @@
 #include "basalt/platform/file.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace basalt::core {
 
-/// The store directory's container file and its commit lock, in the shared folder beside the locks (a listing
-/// of the directory's files never meets them).  The name carries the format's version: a v2 container is
-/// another file, and a v1 file means nothing to it.
+/// The block every region and the container's own tables keep to (the format's alignment).
+inline constexpr uint32_t kReserveBlock = 4096;
+
+/// The store directory's container file and its locks, in the shared folder beside the locks (a listing of the
+/// directory's files never meets them).  The name carries the format's version: a v2 container is another file,
+/// and a v1 file means nothing to it.  The holder lock is taken for the container's whole life: one process
+/// owns the container, and a second one that wants it fails outright (its reservation fails) rather than share
+/// the table - ranges are handed out only by the holder.
 inline constexpr const char* kReserveContainerName = ".shared/reserve-v1";
 inline constexpr const char* kReserveLockName = ".shared/reserve-lock";
+inline constexpr const char* kReserveHolderName = ".shared/reserve-holder";
 
 /// Whether the store's reserved container is in use.
 enum class ReserveState {
@@ -50,20 +57,25 @@ public:
     ConversationReserve(const ConversationReserve&) = delete;
     ConversationReserve& operator=(const ConversationReserve&) = delete;
 
-    /// Opens `dir`'s container, creating it under the shared lock when missing and pinning `want_bytes` of the
-    /// volume for it then; an open of an existing one keeps the size it was created with (no resize: nothing in
-    /// it moves).  False with `why` and the state Off or Failed when the container cannot be used - a volume
-    /// that cannot hold or verify the reservation, too little free room to keep the store's floor free, or a
-    /// file of another version or a broken one - and the store then writes plain files as before.
+    /// Opens `dir`'s container, taking the holder lock for this process's whole use of it (a second process
+    /// that wants the same container fails outright), and creating it under the shared lock when missing and
+    /// pinning `want_bytes` of the volume for it then; an open of an existing one keeps the size it was created
+    /// with (no resize: nothing in it moves).  False with `why` and the state Off or Failed when the container
+    /// cannot be used - the holder is another process, the volume cannot hold or verify the reservation, too
+    /// little free room to keep the store's floor free, or a file of another version or a broken one.  A caller
+    /// that asked for the container treats that as its reservation failed: it never falls back to plain files
+    /// while saying the reserve is on.
     bool open(const std::string& dir, uint64_t want_bytes, std::string& why);
 
-    /// Marks [a region of at least `bytes`, block-aligned] as holding an image tagged `tag`: where it is in
-    /// `out`.  The record stays this process's own until commit() lands it.  False when the payload area has no
-    /// room left for it (or holds no room for one more record).
-    bool alloc(uint64_t bytes, uint64_t tag, Range& out, std::string& why);
+    /// Marks [a region of at least `bytes`, block-aligned] as holding an image tagged `tag`, written `mtime`
+    /// (the clock list_files gives: the record's age after a restart): where it is in `out`.  The record stays
+    /// this process's own until commit() lands it.  False when the payload area has no room left for it (or
+    /// holds no room for one more record).
+    bool alloc(uint64_t bytes, uint64_t tag, int64_t mtime, Range& out, std::string& why);
 
     /// Gives a range alloc() handed out back (its record goes; the bytes stay until a later write covers them).
-    /// The caller commits to land the giving back.
+    /// The caller commits to land the giving back; an uncommitted give-back is forgotten at close, and the
+    /// record stands again after a restart, so a crash never reclaims a place whose image may still be read.
     void free(const Range& r);
 
     /// Lands this process's records (allocs and frees since the last one) in the container's table: the other
@@ -79,6 +91,14 @@ public:
     const std::vector<basalt::platform::AllocatedRange>& held_ranges() const { return ranges_; }
     /// The payload bytes the committed and uncommitted records together hold.
     uint64_t used_bytes() const;
+    /// The payload bytes the container offers its records (the reserved span less its own tables).
+    uint64_t payload_bytes() const { return payload_blocks_ * (uint64_t) kReserveBlock; }
+    /// The directory the container was opened in, with no trailing separator; empty when closed.
+    const std::string& dir() const { return dir_; }
+    /// Every record, oldest placement first as the table holds them: where it is (bytes from the file's
+    /// start), what it covers, its tag, and its placement time.  Under the caller's own serialisation (the
+    /// store's locks; the container holds none of its own for reads).
+    void each_record(const std::function<void(uint64_t off, uint64_t bytes, uint64_t tag, int64_t mtime)>& f) const;
     /// The descriptor every region is read and written through, at its offset from the file's start.
     int fd() const { return fd_; }
     void close();
@@ -86,6 +106,7 @@ public:
 private:
     struct Record {
         uint64_t first_block = 0, n_blocks = 0, tag = 0;
+        int64_t mtime = 0;
     };
 
     /// The records on disk, read again under the shared lock: 1 when a committed container read, 0 when the
@@ -108,7 +129,9 @@ private:
     std::vector<uint64_t> dropped_;  ///< first blocks this process freed since its last commit (the merge may
                                      ///< not resurrect a record the disk still holds for one of them)
     std::vector<basalt::platform::AllocatedRange> ranges_;
+    std::string dir_;               ///< the store directory the container lives in
     std::string lock_path_;         ///< the commit lock, in the store directory's shared folder
+    basalt::platform::FileLock holder_;   ///< the whole-life holder lock: one process owns the container
 };
 
 }  // namespace basalt::core

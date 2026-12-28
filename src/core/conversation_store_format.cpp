@@ -380,6 +380,11 @@ bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) 
     return true;
 }
 
+// The tag a container record holds for an image named `name`: the name's hash under the reserve's own seed.
+uint64_t reserve_tag(const std::string& name) {
+    return conversation_store_hash(name.data(), name.size(), 0x52565331);   // "RVS1"
+}
+
 // the temporary file a write of `path` goes through, in the same directory
 std::string temp_path(const std::string& path) {
     return path + "." + std::to_string((long long) basalt::platform::process_id()) + ".tmp";

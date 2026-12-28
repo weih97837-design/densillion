@@ -568,6 +568,15 @@ int main() {
     continued_by_another_store(dir + "-continued", id);
     full_of_another_stores(dir + "-full", id);
     full_while_another_writes(dir + "-writing", id);
+    reserve_write_load(dir + "-reserve-io", id);
+    reserve_evict_reuse(dir + "-reserve-evict", id);
+    reserve_restart(dir + "-reserve-restart", id);
+    reserve_coexist_plain(dir + "-reserve-plain", id);
+    reserve_no_silent_fallback(dir + "-reserve-refuse", id);
+    reserve_two_holders(dir + "-reserve-holders", id);
+    reserve_two_dirs(dir + "-reserve-dir-a", dir + "-reserve-dir-b", id);
+    reserve_dir_override(dir + "-reserve-effective", dir + "-reserve-old", id);
+    reserve_read_pin(dir + "-reserve-pin", id);
     {
         const std::string dir2 = dir + "-rows";
         compressed_rows(dir2);
