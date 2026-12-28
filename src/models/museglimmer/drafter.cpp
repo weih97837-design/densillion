@@ -53,51 +53,63 @@ void* PromptPath::saved_tap(int j) const {
     return j == kTaps - 1 ? dact_ : wb_ + (size_t) (kTaps - 2 - j) * kChunk * m_->geo().n_embd;
 }
 
-void PromptPath::finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st) {
-    const size_t bytes = (size_t) rows * m_->geo().n_embd * sizeof(uint16_t);
+void PromptPath::finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st, int row0) {
+    const int tap_rows = rows - row0;
+    if (tap_rows <= 0) return;
+    const size_t bytes = (size_t) tap_rows * m_->geo().n_embd * sizeof(uint16_t);
+    const size_t off = (size_t) row0 * m_->geo().n_embd;
     for (int j = 0; j < kTaps; ++j) {
         if (m_->geo().draft.tap(j) < m_->cut().begin(1)) continue;
-        split_check(cudaMemcpyPeerAsync(dact_, m_->device(), other.saved_tap(j), dev, bytes, st), "cudaMemcpyPeerAsync");
-        project_tap(j, rows, tmp_, st);
+        split_check(cudaMemcpyPeerAsync(static_cast<uint16_t*>(dact_) + off, m_->device(),
+                                        static_cast<uint16_t*>(other.saved_tap(j)) + off, dev, bytes, st),
+                    "cudaMemcpyPeerAsync");
+        project_tap(j, tap_rows, tmp_, st, row0);
     }
 }
 
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
 // attention's): only the drafts depend on them.
-void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
+void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st, int row0) {
     if (!m_->has_drafter()) return;
+    const int tap_rows = rows - row0;
+    if (tap_rows <= 0) return;
     const int E = m_->geo().n_embd;
-    // Pack where the residual lives. Only the BF16 input to the projection crosses the split.
+    const float* xt = x + (size_t) row0 * E;
+    const size_t off = (size_t) row0 * E;
+    // Pack only the surviving tail rows. Only the BF16 input to the projection crosses the split.
     if (defer_taps_) {
-        wg::pack(x, E, E, rows, saved_tap(j), st);
+        wg::pack(xt, E, E, tap_rows, static_cast<uint16_t*>(saved_tap(j)) + off, st);
         return;
     }
-    wg::pack(x, E, E, rows, dact_, st);
+    wg::pack(xt, E, E, tap_rows, static_cast<uint16_t*>(dact_) + off, st);
     if (main_) {
         int dev = 0;
         split_check(cudaGetDevice(&dev), "cudaGetDevice");
-        split_check(cudaMemcpyPeerAsync(main_->dact_, m_->device(), dact_, dev, (size_t) rows * E * sizeof(uint16_t), st), "cudaMemcpyPeerAsync");
+        split_check(cudaMemcpyPeerAsync(static_cast<uint16_t*>(main_->dact_) + off, m_->device(),
+                                        static_cast<uint16_t*>(dact_) + off, dev, (size_t) tap_rows * E * sizeof(uint16_t), st),
+                    "cudaMemcpyPeerAsync");
         split_check(cudaEventRecord(tap_sent_, st), "cudaEventRecord");
         {
             const core::OnDevice on(m_->device());
             split_check(cudaStreamWaitEvent(main_st_, tap_sent_, 0), "cudaStreamWaitEvent");
-            main_->project_tap(j, rows, main_->dacc_, main_st_);
+            main_->project_tap(j, tap_rows, main_->dacc_, main_st_, row0);
             split_check(cudaEventRecord(tap_used_, main_st_), "cudaEventRecord");
         }
         split_check(cudaStreamWaitEvent(st, tap_used_, 0), "cudaStreamWaitEvent");
         return;
     }
-    project_tap(j, rows, dacc_, st);
+    project_tap(j, tap_rows, dacc_, st, row0);
 }
 
-void PromptPath::project_tap(int j, int rows, float* sum, cudaStream_t st) {
+void PromptPath::project_tap(int j, int rows, float* sum, cudaStream_t st, int row0) {
     const int E = m_->geo().n_embd;
+    const size_t off = (size_t) row0 * E;
     // the chunk's MLP output is spent once its layer has ended
-    product(m_->drafter().fc_bf[j], j == 0 ? sum : mlp_, E, dact_, rows, st);
-    if (j > 0) bk::add_scaled(sum, mlp_, nullptr, (int64_t) rows * E, st);
+    product(m_->drafter().fc_bf[j], j == 0 ? sum + off : mlp_, E, static_cast<uint16_t*>(dact_) + off, rows, st);
+    if (j > 0) bk::add_scaled(sum + off, mlp_, nullptr, (int64_t) rows * E, st);
 }
 
-void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, bool earlier) {
+void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, bool earlier, int tap_row0) {
     if (!m_->has_drafter()) return;
     const Geometry& g = m_->geo();
     const DraftWeights& w = m_->drafter();
@@ -118,9 +130,12 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
     Ops ops{*this, w, kd, st};
     // A chunk may hold more rows than the ring has cells: two of them would write one cell in one launch, in no order.
-    const int64_t skip = std::max<int64_t>(0, rows - ds.cells);
+    // A tap_row0 >= 0 names the first surviving row (its cells are not overwritten before any block can reach them);
+    // -1 keeps the ring-cells drop below.
+    const int64_t skip = tap_row0 < 0 ? std::max<int64_t>(0, rows - ds.cells) : std::clamp<int64_t>(tap_row0, 0, rows);
     rows -= (int) skip;
     pos0 += skip;
+    if (rows <= 0) return;
     upload_positions(cpos_h_, cpos_, rows, pos0, st);
     // The norm consumes the earlier sum before the context layers reuse its rows.
     wg::norm_pack((earlier ? tmp_ : dacc_) + skip * g.n_embd, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);

@@ -63,12 +63,12 @@ public:
     };
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
                int l1 = -1, int adapter = -1, bool taps = true, bool kv_only = false, std::span<const PictureRows> pics = {},
-               std::span<const QuarkShadowView> shadow = {}, int64_t shadow_sealed = 0);
+               std::span<const QuarkShadowView> shadow = {}, int64_t shadow_sealed = 0, int tap_row0 = 0);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
     void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1,
-                 int adapter = -1);
+                 int adapter = -1, int tap_row0 = 0);
     /// The positions pos0 .. pos0 + rows - 1 on the card for forward() (staged before the call returns), queued on `st`.
     const int32_t* positions(int rows, int64_t pos0, cudaStream_t st);
     /// [vision] The overwriteable prefix of the idle prompt allocation. Only a larger picture needs park/unpark.
@@ -81,7 +81,7 @@ public:
     /// The drafter's view of a chunk: tap j is the residual after layer g.draft.tap(j), the pack's admitted target j
     /// (Session::drafter_tap), through its block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
     /// On a split's later card the tap's packed rows go to the main card's path (taps_to) and its block runs there, in j order.
-    void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
+    void drafter_tap(int j, const float* x, int rows, cudaStream_t st, int row0 = 0);
     /// [split] A later card's taps: into the main card's activation buffer on `main_st`.
     void taps_to(PromptPath* main, cudaStream_t main_st, bool defer) {
         main_ = main, main_st_ = main_st, defer_taps_ = defer;
@@ -89,9 +89,11 @@ public:
     /// [split] Keep this chunk's partial tap sum in tmp_ while the next starts a fresh sum in dacc_.
     void rotate_taps() { std::swap(tmp_, dacc_); }
     /// [split] On the main card after both forwards: finish the earlier sum without touching the later one.
-    void finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st);
+    void finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st, int row0 = 0);
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
-    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, bool earlier = false);
+    /// `tap_row0` >= 0: only rows from tap_row0 on are committed (the earlier rows' cells are overwritten
+    /// before any block can reach them); -1: drop only the rows past a ring's cells, as before.
+    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, bool earlier = false, int tap_row0 = -1);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input
@@ -102,7 +104,7 @@ public:
     /// these and no tap taken here follows it, ends at its keys and values, and x_rows() is then not the residual.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced, int adapter = -1, bool taps = true, bool kv_only = false,
-                 std::span<const QuarkShadowView> shadow = {}, int64_t shadow_sealed = 0);
+                 std::span<const QuarkShadowView> shadow = {}, int64_t shadow_sealed = 0, int tap_row0 = 0);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
@@ -117,7 +119,7 @@ private:
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
-    void project_tap(int j, int rows, float* sum, cudaStream_t st);
+    void project_tap(int j, int rows, float* sum, cudaStream_t st, int row0 = 0);
     void* saved_tap(int j) const;
     size_t stage_bytes_ = 0;
     struct Carve;

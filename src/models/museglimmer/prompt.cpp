@@ -291,17 +291,18 @@ const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
     return io_ + kChunk;
 }
 
-void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1, int adapter) {
+void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1, int adapter,
+                         int tap_row0) {
     const int E = m_->geo().n_embd;
     const int32_t* pos = positions(n, pos0, st);
     cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
     cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
-    forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, adapter);
+    forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, adapter, true, false, {}, 0, tap_row0);
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
                        int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics,
-                       std::span<const QuarkShadowView> shadow, int64_t shadow_sealed) {
+                       std::span<const QuarkShadowView> shadow, int64_t shadow_sealed, int tap_row0) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
@@ -323,7 +324,8 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     for (const PictureRows& p : pics)
         cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4, cudaMemcpyHostToDevice, st);
     const int32_t* pos = io_ + kChunk;
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only, shadow, shadow_sealed);
+    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only, shadow, shadow_sealed,
+            tap_row0);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -401,7 +403,7 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
                          cudaStream_t st, bool paced, int adapter, bool taps, bool kv_only,
-                         std::span<const QuarkShadowView> shadow, int64_t shadow_sealed) {
+                         std::span<const QuarkShadowView> shadow, int64_t shadow_sealed, int tap_row0) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const bool mx8 = m.pack().mx8;
@@ -637,7 +639,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (l + 1 < g.n_layers) attn_input(l + 1);
         }
         for (int j = 0; taps && j < kTaps; ++j)
-            if (g.draft.tap(j) == l) drafter_tap(j, x_, rows, st);
+            if (g.draft.tap(j) == l) drafter_tap(j, x_, rows, st, tap_row0);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }

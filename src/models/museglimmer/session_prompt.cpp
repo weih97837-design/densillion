@@ -82,13 +82,19 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
             const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(grid, left) : 0;
             const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
+            // Only rows from end - ds.cells on can still be in a ring when the read stops; the earlier rows' taps
+            // and their commit would be overwritten before any block can reach them.
+            const int tap_row0 = drafted && ds_ ? std::clamp<int>((int) (end - ds_->cells - at), 0, n) : 0;
+            const int next_tap_row0 = next_drafted && ds_ ? std::clamp<int>((int) (end - ds_->cells - (at + n)), 0, next) : 0;
             const bool kv_only = at + n < end;
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted);
+                if (m_.cut().split())
+                    split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted, tap_row0,
+                                 next_tap_row0);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics,
-                                       shadow_views, quark_.done);
+                                       shadow_views, quark_.done, tap_row0);
                 staged = next > 0;
-                if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged, tap_row0);
                 else if (ds_) note_skip(*ds_, at, n);
             } catch (const std::exception& e) {
                 if (pipeline) {
@@ -510,10 +516,11 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
         if (!prepare_quark(at, n, stream_, err)) return {model::Status::Error, "museglimmer: " + err};
+        const int tap_row0 = ds_ ? std::clamp<int>((int) (pos + n_rows - ds_->cells - at), 0, n) : 0;
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
-            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
+            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false, false, 0, false, tap_row0, 0);
+            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_, tap_row0);
+            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_, false, tap_row0);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }
