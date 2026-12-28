@@ -34,7 +34,8 @@ Flow SessionRequest::admit_room() {
     }
     mark_first_phase(FirstTokenTiming::Other);
     const basalt::model::Result r =
-        batch ? rt_.pool_admit(b, want, prompt_tokens) : rt_.pool_back(b, want, b != 0, false, prompt_tokens);
+        batch ? rt_.pool_admit(b, want, prompt_tokens)
+              : rt_.pool_back(b, want, b != 0, false, prompt_tokens, rt_.slot_session(b).kv_admit_waits_for_room());
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;

@@ -3,7 +3,7 @@
 
 namespace basalt::core {
 
-enum class ConversationDrop { Count, Budget, HostRam, Replaced };
+enum class ConversationDrop { Count, Budget, HostRam, Replaced, Value };
 
 /// The end of "dropped ... conversation of N tokens (M MiB): ".
 inline const char* conversation_drop_text(ConversationDrop cause) {
@@ -12,6 +12,7 @@ inline const char* conversation_drop_text(ConversationDrop cause) {
         case ConversationDrop::Budget: return "the tier is at its --conversation-cache-mib budget";
         case ConversationDrop::HostRam: return "the host is short of free RAM";
         case ConversationDrop::Replaced: return "no tier is on, and a newer one replaces it";
+        case ConversationDrop::Value: return "the disk tier would take no quicker to read back than its tokens";
     }
     return "unknown";
 }

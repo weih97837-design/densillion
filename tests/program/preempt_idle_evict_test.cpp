@@ -1,13 +1,18 @@
 // tests/program/preempt_idle_evict_test.cpp - preemptive idle-slot eviction before cold prefill (CPU only):
 // preserves the 15 s warm grace for short turns and decode windows, parks the largest unripe idle slot(s) losslessly
 // BEFORE kv_back/prefill when a cold read would degrade chunks or exhaust room, respects park_refused without dropping
-// or retrying, and verifies end-to-end BGEN admit_room cold-vs-warm prompt accounting.
+// or retrying, and verifies end-to-end BGEN admit_room cold-vs-warm prompt accounting. Then an admission that waits for
+// room (kv_admit_waits_for_room): the RAM cache takes a park before the VRAM goes, a second park makes the room the
+// first could not, a park the RAM refuses stays and the admission BWAITs, nothing idle preempts nothing, a full RAM
+// cache spills its oldest park to the disk tier (FIFO), a full disk tier evicts its least recently used, a park below
+// the spill value is dropped without disk budget, a loan is never spilled, and a refused disk write leaves all consistent.
 #include "session_runtime.hpp"
 
 #include "basalt/platform/clock.hpp"
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,6 +26,20 @@ int g_fail = 0;
     do {                                                                                 \
         if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
     } while (0)
+
+constexpr uint64_t kIdentity = 0x5117ca5e004365ull;   // the disk tier's identity, as session_spill_test's
+
+// A fresh folder under the temp directory for a disk tier; the test removes it once the store is closed.
+std::string make_temp_dir(const char* tag) {
+    const std::filesystem::path base = std::filesystem::temp_directory_path();
+    for (int n = 0; n < 1000; ++n) {
+        const std::filesystem::path p = base / ("basalt_preempt_idle_evict_" + std::string(tag) + "_" + std::to_string(n));
+        std::error_code ec;
+        if (std::filesystem::create_directory(p, ec)) return p.string();
+        if (ec) break;
+    }
+    return {};
+}
 
 struct Shared {
     std::vector<std::string> events;
@@ -41,6 +60,13 @@ struct Shared {
     uint64_t bytes_per_token = 1024;
     bool keep_slot_cells = true;
     bool copies = false;
+    bool waits = false;                  // the sessions' kv_admit_waits_for_room
+    bool spill_by_value = false;         // the sessions' kv_spill_by_value
+    int refuse_until_parks = 0;          // kv_back refuses while fewer parks than this have happened (the pool is short)
+    int fits_after = -1;                 // kv_fits_after's answer (-1: unknown)
+    int save_cells_calls = 0;            // the snapshots built (save_cells)
+    basalt::core::ConversationCache* cache = nullptr;   // the RAM cache, for what it held when a slot gave its VRAM back
+    std::vector<size_t> cache_size_at_trim;             // its size at each kv_trim(0)
 
     uint64_t total_kv() const {
         uint64_t s = 0;
@@ -110,6 +136,7 @@ struct PreemptSession final : basalt::model::ModelSession {
     bool copies_cells() const override { return sh->copies; }
     bool can_copy_cells_from(const ModelSession&, int64_t) const override { return false; }
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
+        ++sh->save_cells_calls;
         kv.clear();
         kv.resize(1);
         kv[0].cells = positions;
@@ -140,6 +167,10 @@ struct PreemptSession final : basalt::model::ModelSession {
     basalt::model::Result kv_back(int64_t positions) override {
         ++sh->kv_back_calls;
         sh->events.push_back("kv_back:" + std::to_string(slot) + ":" + std::to_string(positions));
+        if ((int) sh->parked_slots.size() < sh->refuse_until_parks) {
+            sh->events.push_back("kv_back_refused:" + std::to_string(slot));
+            return {basalt::model::Status::Refused, "the pool is short"};
+        }
         if ((size_t) slot < sh->slot_kv_bytes.size())
             sh->slot_kv_bytes[(size_t) slot] = std::max(sh->slot_kv_bytes[(size_t) slot], (uint64_t) positions * sh->bytes_per_token);
         return {};
@@ -148,6 +179,7 @@ struct PreemptSession final : basalt::model::ModelSession {
         if (positions == 0 && (size_t) slot < sh->slot_kv_bytes.size() && sh->slot_kv_bytes[(size_t) slot] > 0) {
             sh->parked_slots.push_back(slot);
             sh->events.push_back("park:" + std::to_string(slot));
+            sh->cache_size_at_trim.push_back(sh->cache ? sh->cache->size() : 0);
             sh->slot_kv_bytes[(size_t) slot] = 0;
         }
     }
@@ -185,6 +217,9 @@ struct PreemptSession final : basalt::model::ModelSession {
         ++sh->kv_room_take_calls;
         sh->events.push_back("room_take:" + std::to_string(slot));
     }
+    bool kv_admit_waits_for_room() const override { return sh->waits; }
+    bool kv_spill_by_value() const override { return sh->spill_by_value; }
+    int kv_fits_after(int64_t, const ModelSession&) override { return sh->fits_after; }
 };
 
 struct FakeModel final : basalt::model::LoadedModel {
@@ -206,7 +241,10 @@ struct Harness {
     std::shared_ptr<Shared> sh = std::make_shared<Shared>();
     std::vector<PreemptSession*> sessions;
 
-    explicit Harness(int slots, size_t ram_budget = 64ull << 20, int64_t min_tokens = 1, size_t ram_slots = 8) {
+    // A disk tier at `disk_dir` within `disk_budget` bytes (0: none), wired as SessionRuntime's start wires it: the RAM
+    // cache spills to it and asks the runtime what an eviction is worth.
+    explicit Harness(int slots, size_t ram_budget = 64ull << 20, int64_t min_tokens = 1, size_t ram_slots = 8,
+                     const std::string& disk_dir = {}, uint64_t disk_budget = 0) {
         opts.batch = slots;
         opts.max_context = 524288;
         opts.prompt_cache = 6;
@@ -220,6 +258,8 @@ struct Harness {
         opts.conversation_idle_seconds = 0;
         opts.eos_ids.clear();
         opts.turn_token = -1;
+        if (!disk_dir.empty()) opts.conversation_cache_disk_mib = (int64_t) (disk_budget >> 20);
+        if (!disk_dir.empty()) opts.conversation_cache_disk_min_tokens = 1;   // these conversations are 64 tokens
         sh->slot_kv_bytes.assign((size_t) slots, 0);
         started.model = std::make_unique<FakeModel>();
         for (int b = 0; b < slots; ++b) {
@@ -231,6 +271,13 @@ struct Harness {
         rt->bs.resize((size_t) slots);
         rt->slot_sampling.resize((size_t) slots);
         rt->conversations.emplace(ram_budget, ram_slots);
+        sh->cache = &*rt->conversations;
+        if (!disk_dir.empty()) {
+            std::string de;
+            CHECK(rt->disk.open(disk_dir, kIdentity, disk_budget, de));
+            rt->conversations->set_spill(true);
+            rt->conversations->set_spill_worth([this](const basalt::core::SavedConversation& image) { return rt->spill_worth(image); });
+        }
         rt->check_pool = 64;
         rt->check_bytes = sizeof(PreemptSession::Head);
         rt->policy.emplace(1);
@@ -251,6 +298,44 @@ struct Harness {
         sessions[(size_t) b]->cells = sl.ids;
         sessions[(size_t) b]->state = {12345ULL + (uint64_t) b, (int64_t) n_tok};
         sh->slot_kv_bytes[(size_t) b] = kv_bytes;
+    }
+    // The tokens make_idle gave slot `b`
+    static std::vector<int32_t> ids_of(int b, size_t n_tok = 64) {
+        std::vector<int32_t> ids(n_tok);
+        for (size_t i = 0; i < n_tok; ++i) ids[i] = (int32_t) ((b * 17 + i) % 200) + 1;
+        return ids;
+    }
+    // A prompt that starts with slot `b`'s conversation and goes on (a cache matches a strict prefix)
+    static std::vector<int32_t> prompt_of(int b) {
+        std::vector<int32_t> p = ids_of(b);
+        p.push_back(201);
+        return p;
+    }
+    // What the RAM cache and the disk tier hold of slot `b`'s conversation: the tokens a restore would save
+    int64_t ram_tokens(int b) const {
+        const auto p = prompt_of(b);
+        return rt->conversations->best(p, {}, 0).tokens;
+    }
+    int64_t disk_tokens(int b) const {
+        const auto p = prompt_of(b);
+        return rt->disk.best(p.data(), p.size(), {}, 0).tokens;
+    }
+    // Idle slot `idle` leaves VRAM for slot `toward`'s admission, the pool staying short until `parks` parks happened
+    void park_via_admission(int toward, int parks) {
+        sh->refuse_until_parks = parks;
+        CHECK(rt->pool_admit(toward, 4096, 4096).ok());
+    }
+    // The image of a conversation of `ids` tokens as the runtime parks it (its live turn and cells, no checkpoint):
+    // what a park or a disk write carries
+    basalt::core::SavedConversation image_of(const std::vector<int32_t>& ids) const {
+        PreemptSession source(sh.get(), 0);
+        CHECK(source.feed(ids.data(), (int) ids.size(), 0).ok());
+        basalt::core::SavedConversation saved;
+        saved.live.ids = ids;
+        saved.live.state_a.resize(sizeof(PreemptSession::Head));
+        std::memcpy(saved.live.state_a.data(), &source.state, sizeof source.state);
+        CHECK(source.save_cells(saved.kv, (int64_t) ids.size()).ok());
+        return saved;
     }
 };
 
@@ -476,6 +561,252 @@ void test_deferred_bgen_admit_room_preempts_before_prefill() {
     CHECK(!h.rt->batch_running());
 }
 
+// ---- an admission that waits for room (kv_admit_waits_for_room): the tiers in order, then the wait --------------------------------
+
+// What one parked conversation of 64 tokens takes in the RAM cache, measured through a park
+size_t one_image_bytes() {
+    static const size_t n = [] {
+        Harness h(4);
+        h.make_idle(1, 80.0, 1024);
+        h.park_via_admission(3, 1);
+        return h.rt->conversations->bytes();
+    }();
+    return n;
+}
+
+// What one such image's files count against the disk tier's budget
+uint64_t disk_counted_per_image(const std::string& dir) {
+    basalt::core::ConversationStore store;
+    std::string err;
+    CHECK(store.open(dir + "/calib", kIdentity, 1ull << 30, err));
+    Harness h(2);
+    CHECK(store.put(h.image_of(Harness::ids_of(1)), 1ull << 30));
+    store.flush();
+    return store.stats().counted;
+}
+
+void test_admit_waits_ram_takes_before_vram_goes() {
+    Harness h(3);
+    h.sh->waits = true;
+    h.make_idle(1, 99.0, 2000 * 1024);        // unripe: only the short path parks it
+    h.sh->refuse_until_parks = 1;             // the pool is short until a park
+    CHECK(h.rt->pool_admit(2, 4096, 4096).ok());
+    CHECK(h.sh->save_cells_calls == 1);                                           // one snapshot built...
+    CHECK((h.sh->cache_size_at_trim == std::vector<size_t>{1}));                  // ...the RAM cache held it when the VRAM went back
+    CHECK((h.sh->parked_slots == std::vector<int>{1}));
+    CHECK(h.rt->conversations->size() == 1);
+    CHECK(!h.rt->bs[1].cached);
+}
+
+void test_admit_waits_second_park_makes_the_room() {
+    Harness h(4);
+    h.sh->waits = true;
+    h.make_idle(1, 99.0, 1000 * 1024);
+    h.make_idle(2, 98.0, 1000 * 1024);
+    h.sh->refuse_until_parks = 2;             // one park is not enough, two are
+    CHECK(h.rt->pool_admit(3, 4096, 4096).ok());   // the pool asked again after each park: no wait
+    CHECK((h.sh->parked_slots == std::vector<int>{2, 1}));   // the longest idle first
+    CHECK(h.rt->conversations->size() == 2);
+}
+
+void test_admit_waits_ram_refused_keeps_and_waits() {
+    Harness h(3, 16, 1, 1);                   // the RAM tier holds no image
+    h.sh->waits = true;
+    h.make_idle(1, 99.0, 2000 * 1024);
+    h.rt->bs[0].active = true;                // a request runs in slot 0: its end would give room back
+    h.sh->refuse_until_parks = 1;
+    CHECK(h.rt->pool_admit(2, 4096, 4096).status == basalt::model::Status::Refused);
+    CHECK(h.sh->parked_slots.empty() && h.rt->bs[1].cached && h.rt->conversations->size() == 0);   // kept in VRAM, nowhere else
+    // through admit_room: the server's BWAIT, the slot not taken, no prompt read
+    std::vector<int32_t> cold(1024);
+    for (size_t i = 0; i < cold.size(); ++i) cold[i] = (int32_t) ((i * 7 + 50) % 200) + 1;
+    const uint64_t handle = h.rt->hold_prompt({cold, false});
+    {
+        std::lock_guard<std::mutex> lk(h.rt->in_mu);
+        h.rt->in_lines.push_back("BGEN 2 2 #" + std::to_string(handle));
+    }
+    CHECK(h.rt->dispatch() == Flow::next);
+    CHECK(h.rt->admit_slot == -1 && !h.rt->bs[2].active);   // BWAIT
+    CHECK(h.sh->parked_slots.empty() && h.rt->bs[1].cached);
+    // room comes back (the running slot ended): the admission goes on, the idle conversation still cached
+    h.rt->bs[0].active = false;
+    h.sh->refuse_until_parks = 0;
+    CHECK(h.rt->pool_admit(2, 4096, 4096).ok());
+    CHECK(h.rt->bs[1].cached && h.sh->parked_slots.empty());
+}
+
+void test_admit_waits_nothing_idle_preempts_nothing() {
+    Harness h(3);
+    h.rt->bs[0].active = true;                // a request runs in slot 0, holding VRAM
+    h.rt->bs[0].p = 64;
+    h.sh->slot_kv_bytes[0] = 100 * 1024;
+    h.sessions[0]->state = {777ULL, 64};
+    h.sh->fits_after = 0;                     // no single running slot's end would room the admission
+    h.sh->refuse_until_parks = 1;             // the pool is short, and nothing is idle to park
+    h.sh->waits = true;
+    CHECK(h.rt->pool_admit(1, 4096, 4096).status == basalt::model::Status::Refused);
+    CHECK(!h.rt->bs[0].swapped && h.sh->parked_slots.empty());   // the running slot keeps its pages: the admission waits
+    h.sh->waits = false;                      // upstream's order, for contrast: the newest running slot gives its pages back
+    CHECK(h.rt->pool_admit(1, 4096, 4096).ok());
+    CHECK(h.rt->bs[0].swapped);
+}
+
+void test_admit_waits_spills_oldest_to_disk() {
+    const size_t one = one_image_bytes();
+    const std::string dir = make_temp_dir("fifo");
+    {
+        Harness h(5, 2 * one + one / 8, 1, 8, dir, 1ull << 30);   // RAM: two images; disk: a GiB
+        h.sh->waits = true;
+        h.make_idle(1, 90.0, 1000 * 1024);
+        h.park_via_admission(4, 1);                                 // A in RAM
+        h.make_idle(2, 88.0, 1000 * 1024);
+        h.park_via_admission(4, 2);                                 // C in RAM
+        CHECK(h.rt->conversations->size() == 2 && h.rt->disk.stats().written == 0);   // RAM first: nothing went to disk
+        const auto a = h.rt->conversations->best(Harness::prompt_of(1), {}, 0);
+        CHECK(a.tokens == 64);
+        h.rt->conversations->note_hit(a.index);                     // A was used since C was parked
+        h.make_idle(3, 86.0, 1000 * 1024);
+        h.park_via_admission(4, 3);                                 // D: the RAM cache is full
+        h.rt->disk.flush();
+        CHECK((h.sh->parked_slots == std::vector<int>{1, 2, 3}));
+        CHECK(h.rt->conversations->size() == 2);                    // C and D in RAM
+        CHECK(h.rt->disk.stats().written == 1);                     // A on disk
+        CHECK(h.ram_tokens(1) == 0);   // the oldest park left first...
+        CHECK(h.disk_tokens(1) > 0);   // ...not the least recently used one
+        CHECK(h.ram_tokens(2) == 64);
+        CHECK(h.ram_tokens(3) == 64);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+void test_admit_waits_disk_evicts_least_recently_used() {
+    const size_t one = one_image_bytes();
+    const std::string dir = make_temp_dir("lru");
+    const uint64_t per = disk_counted_per_image(dir);
+    {
+        Harness h(6, one + one / 8, 1, 8, dir + "/store", 2 * per + per / 8);   // RAM: one image; disk: two
+        h.sh->waits = true;
+        h.make_idle(1, 90.0, 1000 * 1024);
+        h.park_via_admission(5, 1);                                 // X in RAM
+        h.make_idle(2, 88.0, 1000 * 1024);
+        h.park_via_admission(5, 2);                                 // Y: X spills to disk
+        h.rt->disk.flush();
+        h.make_idle(3, 86.0, 1000 * 1024);
+        h.park_via_admission(5, 3);                                 // Z: Y spills
+        h.rt->disk.flush();
+        CHECK(h.rt->disk.stats().written == 2 && h.rt->disk.stats().evicted == 0);
+        const auto px = Harness::prompt_of(1);
+        const auto x = h.rt->disk.best(px.data(), px.size(), {}, 0);
+        CHECK(x.tokens > 0);
+        h.rt->disk.touch(x);                                        // X is read after Y was written
+        h.make_idle(4, 84.0, 1000 * 1024);
+        h.park_via_admission(5, 4);                                 // W: Z spills and the disk tier is over its budget
+        h.rt->disk.flush();
+        const auto st = h.rt->disk.stats();
+        CHECK(st.written == 3 && st.evicted == 1);
+        CHECK(h.disk_tokens(2) == 0);   // Y, the least recently used, left
+        CHECK(h.disk_tokens(1) > 0);   // X, touched, stays...
+        CHECK(h.disk_tokens(3) > 0);   // ...and Z
+        CHECK(h.ram_tokens(4) == 64);  // W in RAM
+    }
+    std::filesystem::remove_all(dir);
+}
+
+void test_admit_waits_spill_by_value() {
+    const size_t one = one_image_bytes();
+    const double tokens = 64.0;
+    struct Case { const char* what; Runtime::SpillCost cost; bool measured_rate; bool policy; bool written; };
+    // the read back: one / (one x 1024) = 2^-10 s; the re-read: 64 / (64 x k) = 1/k s
+    const Case cases[] = {
+        {"a re-read dearer than the read back is written", {(double) one * 1024.0, tokens * 512.0, 0.0}, false, true, true},
+        {"a re-read as dear as the read back is dropped", {(double) one * 1024.0, tokens * 1024.0, 0.0}, false, true, false},
+        {"a re-read cheaper than the read back is dropped", {(double) one * 1024.0, tokens * 4096.0, 0.0}, false, true, false},
+        {"no rate to price a re-read: written", {0.0, 0.0, 0.0}, false, true, true},
+        {"the measured read rate against the fallback disk rate: written", {0.0, 0.0, 0.0}, true, true, true},
+        {"without the policy: written whatever its value", {(double) one * 1024.0, tokens * 4096.0, 0.0}, false, false, true},
+    };
+    for (const Case& c : cases) {
+        const std::string dir = make_temp_dir("value");
+        {
+            Harness h(4, one + one / 8, 1, 8, dir, 1ull << 30);   // RAM: one image
+            h.sh->waits = true;
+            h.sh->spill_by_value = c.policy;
+            h.rt->set_spill_cost(c.cost);
+            if (c.measured_rate) h.rt->note_read_rate(1024, 1000.0);   // a long prompt read at 1024 tokens a second
+            h.make_idle(1, 90.0, 1000 * 1024);
+            h.park_via_admission(3, 1);                             // A in RAM
+            h.make_idle(2, 88.0, 1000 * 1024);
+            h.park_via_admission(3, 2);                             // C: RAM full, A leaves the RAM cache
+            h.rt->disk.flush();
+            const auto st = h.rt->disk.stats();
+            const int before = g_fail;
+            if (c.written) {
+                CHECK(st.written == 1 && h.rt->conversations->dropped() == 0);
+            } else {
+                CHECK(st.written == 0 && st.counted == 0 && st.bytes == 0);   // no disk budget spent
+                CHECK(h.rt->conversations->dropped() == 1);
+            }
+            CHECK(h.rt->conversations->size() == 1 && (h.sh->parked_slots == std::vector<int>{1, 2}));
+            if (g_fail != before) std::printf("  case: %s\n", c.what);
+        }
+        std::filesystem::remove_all(dir);
+    }
+}
+
+void test_admit_waits_loan_is_not_spilled() {
+    const size_t one = one_image_bytes();
+    const std::string dir = make_temp_dir("loan");
+    {
+        Harness h(4, one + one / 8, 1, 8, dir, 1ull << 30);   // RAM: one image
+        h.sh->waits = true;
+        h.make_idle(1, 90.0, 1000 * 1024);
+        h.park_via_admission(3, 1);                                 // A in RAM
+        const size_t a = h.rt->conversations->best(Harness::prompt_of(1), {}, 0).index;
+        auto loan = h.rt->conversations->take(a);                   // a restore borrows A: it is nobody's to evict
+        CHECK(h.rt->conversations->size() == 0);
+        h.make_idle(2, 88.0, 1000 * 1024);
+        h.park_via_admission(3, 2);                                 // C parks beside the loan
+        h.rt->disk.flush();
+        CHECK(h.rt->disk.stats().written == 0);                     // nothing went to disk: the loan was not evicted
+        CHECK(h.rt->conversations->put_back(std::move(loan), 6));   // A returns: C, the oldest park now, makes room
+        for (auto& sc : h.rt->conversations->take_spilled()) h.rt->disk.put(std::move(sc), h.rt->disk_queue_cap());   // as the runtime hands them over
+        h.rt->disk.flush();
+        CHECK(h.rt->disk.stats().written == 1);
+        CHECK(h.disk_tokens(2) > 0);
+        CHECK(h.ram_tokens(1) == 64);
+        CHECK(h.ram_tokens(2) == 0);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+void test_admit_waits_disk_write_refused() {
+    const size_t one = one_image_bytes();
+    const std::string dir = make_temp_dir("refused");
+    {
+        Harness h(4, 16, 1, 1, dir + "/small", 16);   // the RAM tier holds no image, and the disk tier's budget none
+        h.sh->waits = true;
+        h.make_idle(1, 99.0, 2000 * 1024);
+        h.sh->refuse_until_parks = 1;
+        CHECK(h.rt->pool_admit(2, 4096, 4096).status == basalt::model::Status::Refused);   // neither tier takes it: it stays, the admission waits
+        CHECK(h.rt->bs[1].cached && h.sh->parked_slots.empty() && h.rt->conversations->size() == 0);
+        h.rt->disk.flush();
+        CHECK(h.rt->disk.stats().written == 0 && h.rt->disk.stats().counted == 0);   // nothing written, nothing half-written
+    }
+    {
+        Harness h(4, one + one / 8, 1, 8, dir + "/full", 16);   // RAM: one image; the disk tier refuses an eviction
+        h.sh->waits = true;
+        h.make_idle(1, 90.0, 1000 * 1024);
+        h.park_via_admission(3, 1);                                 // A in RAM
+        h.make_idle(2, 88.0, 1000 * 1024);
+        h.park_via_admission(3, 2);                                 // C: A leaves the RAM cache, the disk tier refuses it
+        h.rt->disk.flush();
+        CHECK(h.rt->conversations->size() == 1 && h.ram_tokens(2) == 64);
+        CHECK(h.rt->disk.stats().written == 0 && h.rt->disk.stats().refused_budget == 1);   // A is a miss to read again
+        CHECK(h.disk_tokens(1) == 0);
+    }
+    std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -489,6 +820,15 @@ int main() {
     test_no_idle_slots_no_op();
     test_bgen_admit_room_cold_vs_warm();
     test_deferred_bgen_admit_room_preempts_before_prefill();
+    test_admit_waits_ram_takes_before_vram_goes();
+    test_admit_waits_second_park_makes_the_room();
+    test_admit_waits_ram_refused_keeps_and_waits();
+    test_admit_waits_nothing_idle_preempts_nothing();
+    test_admit_waits_spills_oldest_to_disk();
+    test_admit_waits_disk_evicts_least_recently_used();
+    test_admit_waits_spill_by_value();
+    test_admit_waits_loan_is_not_spilled();
+    test_admit_waits_disk_write_refused();
     if (g_fail) return 1;
     std::printf("preempt_idle_evict_test: ok\n");
     return 0;

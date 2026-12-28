@@ -220,6 +220,7 @@ Flow Request::read_prompt() {
     const auto t_end = Clock::now();
     prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
     read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here
+    runtime_.note_read_rate(read_n, read_ms);   // a long read moves the rate the RAM cache's value spill prices a re-read at
     std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
     std::fflush(stdout);
 

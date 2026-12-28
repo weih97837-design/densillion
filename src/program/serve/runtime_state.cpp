@@ -123,6 +123,12 @@ bool Runtime::idle_expired(int b) const {
     return idle_expired_at(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now(), o.conversation_idle_seconds);
 }
 
+void Runtime::note_read_rate(int64_t tokens, double ms) {
+    if (tokens < kReadRateTokens || !(ms > 0)) return;
+    const double rate = 1000.0 * (double) tokens / ms;
+    read_tok_s_ = read_tok_s_ > 0 ? 0.5 * (read_tok_s_ + rate) : rate;   // the running mean of the long reads
+}
+
 double Runtime::busy_now() const {
     return busy_s + (busy_on ? std::chrono::duration<double>(Clock::now() - busy_from).count() : 0.0);
 }

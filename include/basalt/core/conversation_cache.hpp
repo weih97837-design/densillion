@@ -334,6 +334,10 @@ public:
 
     /// With spilling on, what make_room evicts waits in take_spilled() for the tier below (the disk) instead of going.
     void set_spill(bool on) { spill_ = on; }
+    /// With spilling on, which evictions the tier below is worth: one `worth` refuses is destroyed on the spot, as
+    /// without spilling (its conversation is read again if it comes back), and counts in `dropped`. Unset: every one goes.
+    using SpillWorth = std::function<bool(const SavedConversation&)>;
+    void set_spill_worth(SpillWorth worth) { spill_worth_ = std::move(worth); }
     std::vector<SavedConversation> take_spilled() { return std::exchange(spilled_, {}); }
 
     // Drop parked entries whose deepest checkpoint this outgoing conversation holds (earlier turns of the same chat);
@@ -395,6 +399,7 @@ private:
     std::function<void(const SavedConversation&, ConversationDrop)> drop_note_ = [](const auto&, auto) {};
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
+    SpillWorth spill_worth_;
     std::vector<SavedConversation> spilled_;
     ConversationSegmentPool segment_pool_;
     ConversationKvReuse reuse_;

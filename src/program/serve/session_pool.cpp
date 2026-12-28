@@ -338,7 +338,8 @@ bool SessionRuntime::release_partials(int b) {
 /// beside one's write failed (pool_park). `force_yield`: a preempted slot resumes (it needs the cells, not the experts'
 /// room): if the pool already backs it no idle conversation moves; otherwise eligible idle conversations leave one at a
 /// time, stopping as soon as the back fits, before the short path offers every idle conversation.
-basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield, int64_t prompt_tokens) {
+basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield, int64_t prompt_tokens,
+                                                bool lossless) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
     basalt::model::Result r;
@@ -386,7 +387,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         }
         noted = true;
         bool beside_failed = false;
-        pool_park(idle.second, false, &beside_failed, b);
+        pool_park(idle.second, lossless, &beside_failed, b);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.status != basalt::model::Status::Refused) {
@@ -401,13 +402,32 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 /// is left to take, but not before it asked preempt_for: one starved slot must not park every longer admission in BWAIT.
 /// With no slot running, whose end would give room back, the reads that gave way (to this very request, it may be) leave
 /// VRAM like idle conversations: waiting for one could have two of them wait for each other.
+/// A session with kv_admit_waits_for_room parks losslessly throughout (pool_back's `lossless`) and preempts nothing:
+/// the admission's Refused is left for the server's wait.
 basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions, int64_t prompt_tokens) {
+    const bool waits = sessions_[(size_t) b]->kv_admit_waits_for_room();
     basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
-    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0, false, prompt_tokens);
-    if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);
+    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0, false, prompt_tokens, waits);
+    if (r.status == basalt::model::Status::Refused && !waits) r = preempt_for(b, positions, r);
     if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b))
-        r = pool_back(b, positions, b != 0, false, prompt_tokens);
+        r = pool_back(b, positions, b != 0, false, prompt_tokens, waits);
     return r;
+}
+
+/// The most a restore of a parked image saves a prompt: its live tokens, else its deepest checkpoint's.
+int64_t restorable_tokens(const basalt::core::SavedConversation& image) {
+    int64_t n = image.live.ids.empty() ? 0 : (int64_t) image.live.ids.size();
+    for (const auto& c : image.checkpoints) n = std::max(n, (int64_t) c.ids.size());
+    return n;
+}
+
+bool SessionRuntime::spill_worth(const basalt::core::SavedConversation& image) const {
+    if (sessions_.empty() || !sessions_.front()->kv_spill_by_value()) return true;
+    const double disk_bps = spill_cost.disk_bytes_per_second > 0 ? spill_cost.disk_bytes_per_second : kDiskReadBytesPerSecond;
+    const double prefill_tps = spill_cost.prefill_tokens_per_second > 0 ? spill_cost.prefill_tokens_per_second : read_tok_s();
+    if (!(prefill_tps > 0) || !(disk_bps > 0)) return true;   // nothing prices a re-read: the eviction is written
+    const double read_back_s = (double) image.bytes() / disk_bps + std::max(0.0, spill_cost.restore_overhead_s);
+    return (double) restorable_tokens(image) / prefill_tps > read_back_s;   // equal: not worth the disk tier
 }
 
 /// Before slot `b` backs `positions` positions: while the model's experts want room back (kv_room_wanted), ripe idle

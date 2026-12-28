@@ -188,6 +188,11 @@ public:
     /// Writes the `CONV` line with the RAM tier's figures (a restore adds the tokens it returned and its ms), for
     /// every model after it parks or restores a conversation.
     void report_conversations(long long restored = -1, double restored_ms = 0);
+    /// A prompt's net read of `tokens` tokens in `ms`: one of kReadRateTokens or more moves the running mean the RAM
+    /// cache's value spill prices a re-read at (SessionRuntime::spill_worth).
+    void note_read_rate(int64_t tokens, double ms);
+    /// The prompt read rate measured so far, tokens a second (0: no long read yet).
+    double read_tok_s() const { return read_tok_s_; }
     /// Once per drop below the RAM guard's floor, between steps: the parked conversations leave RAM (to the disk tier
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
@@ -372,6 +377,16 @@ public:
     // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
     // refused= stays the total; these name which gate turned the capture away
     basalt::core::ParkFigures park_figures;
+    double read_tok_s_{};   ///< the running mean of the prompt reads' net rates, tokens a second (note_read_rate)
+    /// What the RAM cache's value spill prices a parked conversation's read back and its re-read at: the startup
+    /// calibration's figures (SessionRuntime::set_spill_cost). A zero takes the fallback SessionRuntime::spill_worth
+    /// names: the disk tier at kDiskReadBytesPerSecond, the re-read at the measured read_tok_s().
+    struct SpillCost {
+        double disk_bytes_per_second = 0;      ///< bytes a second an image reads back at
+        double prefill_tokens_per_second = 0;  ///< tokens a second a prompt reads at
+        double restore_overhead_s = 0;         ///< what every read back pays beyond its bytes (0: none measured)
+    };
+    SpillCost spill_cost;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
@@ -642,6 +657,12 @@ public:
     // conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
     static constexpr int kExpireCheckMs = 30000;   // how often a quiet engine looks for expired conversations
+    /// A prompt's net read of at least this many tokens measures the model's read rate, which the RAM cache's value spill
+    /// prices a re-read at: a shorter read's rate says nothing of a long prompt's.
+    static constexpr int64_t kReadRateTokens = 256;
+    /// The rate a parked conversation's image reads back from the disk tier (bytes a second), what the RAM cache's value
+    /// spill holds the cost of reading its tokens again against.
+    static constexpr double kDiskReadBytesPerSecond = 1.5e9;
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
         std::vector<int32_t> live;

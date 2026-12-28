@@ -462,8 +462,13 @@ bool ConversationCache::evict_oldest(bool from_slot, ConversationDrop cause, siz
     SavedConversation gone = std::move(entries_[pick]);
     entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
     forget(gone);
-    if (spill_) spilled_.push_back(std::move(gone));
-    else { drop_note_(gone, cause); drop_image(gone, recycle_limit); ++dropped_; }   // nowhere below: the park is lost, not moved
+    if (spill_ && (!spill_worth_ || spill_worth_(gone))) spilled_.push_back(std::move(gone));
+    else {   // nowhere below, or the tier below not worth it: the park is lost, not moved
+        if (spill_) cause = ConversationDrop::Value;
+        drop_note_(gone, cause);
+        drop_image(gone, recycle_limit);
+        ++dropped_;
+    }
     ++evictions_;
     return true;
 }

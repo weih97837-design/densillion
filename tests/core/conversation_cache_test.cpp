@@ -422,6 +422,22 @@ int run_conversation_cache_test() {
                   spilled[1].live.ids == std::vector<int32_t>{9, 8, 7},
               "both wait for the tier below, oldest first");
     }
+    {   // with spilling on and a worth asked, an eviction for room it refuses is dropped on the spot, not handed down
+        auto first = image({1, 2, 3});
+        const size_t one = first.bytes();
+        ConversationCache cache(one + one / 8, 4);   // room for one of two
+        cache.set_spill(true);
+        check(cache.put(std::move(first)), "park the first (spilling on, a worth asked)");
+        size_t asked = 0;
+        cache.set_spill_worth([&](const SavedConversation& e) { ++asked; return !e.live.ids.empty() && e.live.ids.front() == 9; });
+        check(cache.put(image({9, 8, 7})), "the second parks, the first leaving for room");
+        check(asked == 1 && cache.take_spilled().empty(), "the worth refused the eviction: nothing waits for the tier below");
+        check(cache.dropped() == 1 && cache.evictions() == 1 && cache.size() == 1, "it is counted dropped on the spot");
+        check(cache.put(image({5, 6, 7})), "a third parks, the second leaving for room");
+        const auto spilled = cache.take_spilled();
+        check(spilled.size() == 1 && spilled[0].live.ids == std::vector<int32_t>{9, 8, 7}, "the eviction worth the tier below waits for it");
+        check(cache.dropped() == 1 && cache.evictions() == 2, "a handed-down eviction is not a drop");
+    }
     {   // retained K/V belongs to the session it was restored into
         int s0 = 0, s1 = 0;
         auto one_layer = [] { ConversationKv layer; layer.k.resize(64); std::vector<ConversationKv> v; v.push_back(std::move(layer)); return v; };

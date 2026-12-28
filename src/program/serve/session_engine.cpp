@@ -70,6 +70,7 @@ int SessionRuntime::init_before_input() {
                     basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
                 } else {
                     conversations->set_spill(true);
+                    conversations->set_spill_worth([this](const basalt::core::SavedConversation& image) { return spill_worth(image); });
                     const auto st = disk.stats();
                     basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
                                       "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "

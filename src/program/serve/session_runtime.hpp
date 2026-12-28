@@ -183,12 +183,22 @@ public:
     bool pool_trim_partials(int b);
     bool release_partials(int b);
     basalt::model::Result pool_admit(int b, int64_t positions, int64_t prompt_tokens = 0);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0);
+    /// `lossless`: the short path's parks yield (a conversation no tier keeps stays in VRAM and the pool is asked
+    /// again after the next) instead of dropping it: an admission of a session with kv_admit_waits_for_room.
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0,
+                                    bool lossless = false);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
     bool batch_running() const;
+    /// Whether an eviction of the RAM cache (its oldest parked conversation) is worth the disk tier: true without
+    /// kv_spill_by_value, and with nothing to price a re-read at (the eviction is written, as before); else the image's
+    /// bytes read back at the disk rate against its restorable tokens read again at the prefill rate, an equal cost not
+    /// worth it. The rates are spill_cost's, a zero taking kDiskReadBytesPerSecond and the measured read_tok_s().
+    bool spill_worth(const basalt::core::SavedConversation& image) const;
+    /// The startup calibration's figures for spill_worth; a zero keeps its fallback.
+    void set_spill_cost(Runtime::SpillCost cost) { spill_cost = cost; }
 
     basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     int active_slot() const { return active_; }

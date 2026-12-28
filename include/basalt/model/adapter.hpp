@@ -596,6 +596,17 @@ public:
                                            const ModelSession* const* idle = nullptr, int n_idle = 0);
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
+    /// An admission the KV pool is short for: idle conversations leave VRAM down the tiers without one being dropped
+    /// (the RAM cache, then the disk tier when it is on; a conversation neither keeps stays), the pool is asked again
+    /// after each, and while no idle conversation is left to go the admission waits for the pool (BWAIT while a slot
+    /// runs) rather than preempting a running slot. False: a park the tiers refuse drops the conversation, and a request
+    /// that no single running slot's end would room preempts the newest running slot.
+    virtual bool kv_admit_waits_for_room() const { return false; }
+    /// A conversation the RAM cache evicts (the oldest parked first) is written to the disk tier only when reading its
+    /// image back would be quicker than reading its tokens again: the image's bytes at the disk tier's rate against
+    /// its tokens at the measured prompt read rate. One that would not is dropped from RAM and read again if it comes
+    /// back. False: every eviction is written, as the disk tier's budget and room allow.
+    virtual bool kv_spill_by_value() const { return false; }
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
     /// the slots a prompt chunk needs; -1 without an elastic KV.
     virtual int64_t kv_ceiling() { return -1; }
