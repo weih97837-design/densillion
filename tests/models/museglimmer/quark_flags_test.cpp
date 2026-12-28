@@ -1,6 +1,6 @@
-// tests/models/museglimmer/quark_flags_test.cpp - the flag path the CLI takes: the test build's --kv quark passes the
-// adapter's flag checks (and reaches the model's own refusals at load), an unknown value is refused, the default and
-// the advertised values keep their answers. CPU only.
+// tests/models/museglimmer/quark_flags_test.cpp - the flag path the CLI takes: --kv quark passes the adapter's flag
+// checks (and reaches the model's own refusals at load), an unknown value is refused, the default and the other
+// advertised values keep their answers, and QuarkKV's conversation tiers take their defaults. CPU only.
 #include "models/museglimmer/adapter.hpp"
 
 #include "basalt/model/adapter.hpp"
@@ -31,9 +31,9 @@ int main() {
         std::printf("FAIL no museglimmer adapter\n");
         return 1;
     }
-    // The advertised values are untouched, and the server's list carries no QuarkKV.
+    // The advertised values: the four storage formats plus QuarkKV.
     const model::KvFormats kf = a->kv_formats();
-    check(kf.size() == 4, "the advertised --kv list stays fp16, fp8, int8, nvfp4");
+    check(kf.size() == 5, "the advertised --kv list is fp16, fp8, int8, nvfp4, quark");
     for (const char* v : {"fp16", "fp8", "int8", "nvfp4"}) {
         program::CommonOptions o;
         o.kv = v;
@@ -47,16 +47,10 @@ int main() {
     {
         program::CommonOptions o;
         o.kv = "quark";
-        const std::optional<int> code = a->finish_flags(o);
-#if defined(BASALT_KV_TEST)
-        check(code == std::nullopt, "the test build's --kv quark passes the flag checks (the model refuses what it cannot run)");
-#else
-        check(code.has_value(), "a release build refuses --kv quark like any unknown value");
-#endif
+        check(a->finish_flags(o) == std::nullopt, "--kv quark passes the flag checks (the model refuses what it cannot run)");
         // QuarkKV's tiers start at 32 GiB of RAM and a 128 GiB disk tier when the command line left them out; a value
         // given (0 included: off) keeps what it was given, and a format without defaults leaves both off.
         const program::ConversationTierDefaults d = a->conversation_tier_defaults(o);
-#if defined(BASALT_KV_TEST)
         check(d.ram_mib == 32768 && d.disk_mib == 131072, "--kv quark defaults 32 GiB RAM and 128 GiB disk");
         int64_t ram = 0, disk = 0;
         program::resolve_conversation_tiers(ram, false, d.ram_mib, disk, false, d.disk_mib);
@@ -67,9 +61,6 @@ int main() {
         ram = 4096, disk = 8192;
         program::resolve_conversation_tiers(ram, true, d.ram_mib, disk, true, d.disk_mib);
         check(ram == 4096 && disk == 8192, "tiers given values override the defaults");
-#else
-        check(d.ram_mib == 0 && d.disk_mib == 0, "without the opt-in there is no QuarkKV tier default to resolve");
-#endif
     }
     {
         program::CommonOptions o;

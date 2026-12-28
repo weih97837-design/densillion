@@ -320,7 +320,7 @@ int main(int argc, char** argv) {
         {"gemma4", {"fp16", "fp8", "nvfp4"}, {}},
         {"glm5next", {}, {}},
         {"mistral5", {"fp8", "int8"}, {}},
-        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},
+        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4", "quark"}, {}},
     };
     const auto names_of = [](const model::KvFormats& f, bool experimental_only) {
         std::vector<std::string> out;

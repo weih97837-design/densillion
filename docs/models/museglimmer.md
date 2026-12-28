@@ -114,7 +114,7 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
 in another order, so it is not used there and the prompt is read again.
 
-`quark` (a test build's opt-in until real-device validation) keeps the 13 global layers' sealed blocks in host RAM: the
+`quark` (QuarkKV) keeps the 13 global layers' sealed blocks in host RAM: the
 serve start reserves 32 GiB of page-locked RAM and names a 128 GiB disk tier for parked conversations
 (`--conversation-cache-mib`, `--conversation-cache-disk-mib`; a value given, 0 included, wins, and a reservation the host
 cannot give turns its tier off). The sink, the newest cells and prompt chunks stay fp16 in VRAM as before.

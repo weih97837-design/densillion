@@ -71,8 +71,8 @@ public:
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
-    // --kv: the attention caches
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+    // --kv: the attention caches, "quark" the QuarkKV stores (one card, the model's own refusals at load)
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"quark"}}; }
     bool kv_resident_host() const override { return true; }
     bool kv_resident_auto() const override { return true; }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
@@ -87,16 +87,7 @@ public:
         return {32768, 131072};   // 32 GiB of page-locked RAM, a 128 GiB disk tier
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        // The test build's opt-in (--kv quark) until it has run on real hardware: the model's advertised values, the
-        // server's list and the flag table stay without it, and a release build refuses it like any unknown value.
-#if defined(BASALT_KV_TEST)
-        const bool kv_quark_test = o.kv == "quark";
-#else
-        const bool kv_quark_test = false;
-#endif
-        if (!kv_quark_test) {
-            if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
         // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
         if (o.prompt_cache_every % kCheckpointGrid != 0) {
             basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kCheckpointGrid);

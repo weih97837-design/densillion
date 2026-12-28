@@ -32,8 +32,7 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-// --kv's word as the cache format (the adapter checked it; "quark" reaches only a test entry until its real-device
-// validation, the CLI's list of accepted values does not carry it)
+// --kv's word as the cache format (the adapter checked it; "quark" reaches the model's own refusals below)
 KvType kv_type_of(const std::string& kv) {
     return kv == "quark" ? KvType::Quark : kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
