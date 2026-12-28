@@ -214,4 +214,37 @@ uint64_t disk_free_bytes(const std::string& path);
 /// same path. False when the platform cannot name it; the caller then has the path alone.
 bool volume_identity(const std::string& path, std::string& out);
 
+/// A range of a file the volume holds storage for.
+struct AllocatedRange {
+    uint64_t off = 0;
+    uint64_t bytes = 0;
+};
+
+/// Pins `bytes` of the volume's storage to `path`, from offset 0: the volume then holds that much drive space
+/// for the file whether or not the bytes are written, and the file's size becomes `bytes`. Creates `path` when
+/// missing and replaces it when there, so a file with contents loses them. `held` answers with the storage the
+/// volume then holds for the file, verified against the ranges the file system reports; 0 with `error` when the
+/// pin or the check failed - a file system that cannot hold or cannot account the bytes refuses here, which is
+/// the caller's sign that a reservation cannot be kept on this volume.
+bool reserve_file_bytes(const std::string& path, uint64_t bytes, uint64_t& held, std::string& error);
+
+/// The storage the volume holds for `path`, as ranges of ascending offsets (a reserved file's cover it whole; a
+/// plain written file's cover only the ranges that were written). False with `error` where the file system
+/// cannot say.
+bool file_allocated_ranges(const std::string& path, std::vector<AllocatedRange>& out, std::string& error);
+
+/// The storage the volume holds for `path`, in bytes: the ranges' sum where it can say them, else what the
+/// file's own allocation answers; 0 when neither can.
+uint64_t file_allocated_bytes(const std::string& path);
+
+/// Whether the volume verifiably holds `bytes` for `path` as they were pinned (every range of the span
+/// present, none missing): `out` takes the ranges, ascending, when the file system reports them. False with
+/// `error` when it holds less, or cannot hold a check at all - the caller treats the file as unreserved then.
+bool verify_reserved_bytes(const std::string& path, uint64_t bytes, std::vector<AllocatedRange>& out,
+                           std::string& error);
+
+/// Opens `path` for reading and writing, binary, creating it when missing and keeping what is there. A
+/// descriptor for `pwrite_all` and `pread`; -1 on failure.
+int open_rw_utf8(const std::string& path);
+
 }  // namespace basalt::platform
