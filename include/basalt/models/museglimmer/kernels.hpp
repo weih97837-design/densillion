@@ -120,8 +120,10 @@ struct QuarkShadowPlane {
     int64_t valid_end = 0;
 };
 
-/// The shadow plane's cap: at most 32768 cells a layer, halved until every global layer's pair of planes fits
-/// in 2 GiB in total, and 0 (no shadow plane) below 4096 cells.
+/// The shadow planes' cap: at most 32768 cells a layer, halved until every session's global layers' pairs
+/// fit in an engine-wide 2 GiB budget shared across `sessions` (so `sessions` planes never take more than
+/// that in total), and 0 (no shadow plane) below 4096 cells. Planning (kv_floor_shape / conv_bytes) and
+/// Session::quark_init call this with the same session count, so admission counts what runtime allocates.
 inline constexpr int64_t kQuarkShadowMaxCells = 32768;
 inline constexpr int64_t kQuarkShadowMinCells = 4096;
 inline constexpr uint64_t kQuarkShadowBudgetBytes = uint64_t(2) << 30;
@@ -131,11 +133,16 @@ inline uint64_t quark_shadow_plane_bytes(int64_t cap_cells, int n_kv, int hd) {
            uint64_t(2);  // fp16 bytes per element
 }
 
-inline int64_t quark_shadow_cap(int64_t context, int globals, int n_kv, int hd) {
+/// One session's shadow planes in total (both planes of every global layer) at `cap_cells`.
+inline uint64_t quark_shadow_session_bytes(int64_t cap_cells, int globals, int n_kv, int hd) {
+    return uint64_t(globals > 0 ? globals : 0) * 2 * quark_shadow_plane_bytes(cap_cells, n_kv, hd);
+}
+
+inline int64_t quark_shadow_cap(int64_t context, int globals, int n_kv, int hd, int sessions = 1) {
     int64_t cap = std::min(context, kQuarkShadowMaxCells);
     if (globals <= 0 || n_kv <= 0 || hd <= 0) return 0;
-    while (cap >= kQuarkShadowMinCells &&
-           uint64_t(globals) * 2 * quark_shadow_plane_bytes(cap, n_kv, hd) > kQuarkShadowBudgetBytes)
+    const uint64_t per_session = kQuarkShadowBudgetBytes / uint64_t(sessions > 0 ? sessions : 1);
+    while (cap >= kQuarkShadowMinCells && quark_shadow_session_bytes(cap, globals, n_kv, hd) > per_session)
         cap /= 2;
     return cap >= kQuarkShadowMinCells ? cap : 0;
 }

@@ -77,9 +77,10 @@ bool Session::quark_init(std::string& err) {
         caches_[(size_t) l] = {dense[2 * i], dense[2 * i + 1], cap, stride, stride, quark_.device + i};
         ++i;
     }
-    // Resident fp16 shadow planes for the prompt path, one pair per global layer, capped by the context and
-    // the 2 GiB budget; a plane that does not fit stays null and its chunks keep the borrowed staging plane.
-    const int64_t shadow_cap = quark_shadow_cap(m_.context(), globals, g_.n_kv, g_.hd);
+    // Resident fp16 shadow planes for the prompt path, one pair per global layer, at the cap the
+    // engine-wide budget gives this session count (the cap admission counted); a plane that does not
+    // fit stays null and its chunks keep the borrowed staging plane.
+    const int64_t shadow_cap = quark_shadow_cap(m_.context(), globals, g_.n_kv, g_.hd, m_.sessions());
     if (shadow_cap > 0) {
         quark_.shadow.resize((size_t) globals);
         const size_t plane_bytes = (size_t) shadow_cap * (size_t) g_.n_kv * (size_t) g_.hd * sizeof(uint16_t);

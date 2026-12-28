@@ -2,9 +2,11 @@
 // invalidation rules: a staged decode reuses only a sealed prefix the plane already holds, and any doubt
 // re-decodes from 0. CPU only.
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include <cstdio>
 #include <cstdint>
+#include <vector>
 
 using namespace basalt;
 namespace mg = basalt::models::museglimmer;
@@ -51,6 +53,28 @@ int main() {
     check(mg::quark_shadow_cap(32768, 64, 4, 128) == 16384, "the budget halves the cap until the planes fit 2 GiB");
     check(mg::quark_shadow_cap(32768, 256, 8, 128) == 0, "a cap below 4096 disables the shadow plane");
     check(mg::quark_shadow_cap(32768, 0, 2, 128) == 0, "no global layers means no shadow plane");
+    // multi-session: the 2 GiB budget is engine-wide, shared across sessions, never per session
+    check(mg::quark_shadow_session_bytes(32768, 28, 2, 128) == uint64_t(896) << 20,
+          "a solo 28-layer session at 32768 cells takes 896 MiB");
+    check(mg::quark_shadow_cap(131072, 28, 2, 128, 12) == 4096, "12 sessions shrink the cap to 4096 cells");
+    check(12 * mg::quark_shadow_session_bytes(mg::quark_shadow_cap(131072, 28, 2, 128, 12), 28, 2, 128) <=
+              mg::kQuarkShadowBudgetBytes,
+          "12 sessions together stay inside the engine-wide 2 GiB budget");
+    check(mg::quark_shadow_cap(131072, 28, 2, 128, 12) <= mg::quark_shadow_cap(131072, 28, 2, 128, 4) &&
+              mg::quark_shadow_cap(131072, 28, 2, 128, 4) <= mg::quark_shadow_cap(131072, 28, 2, 128, 1),
+          "the cap never grows with the session count");
+    check(mg::quark_shadow_cap(131072, 48, 4, 128, 12) == 0,
+          "48 four-head layers at 12 sessions do not fit even 4096 cells: shadow off, borrowed plane");
+    check(mg::quark_shadow_session_bytes(0, 28, 2, 128) == 0, "a zero cap takes no shadow bytes");
+    // admission counts it: conv_bytes (one conversation) carries the session-count cap's planes
+    mg::Geometry g;
+    g.n_layers = 32, g.n_kv = 2, g.hd = 128, g.n_vocab = 1024;
+    g.swa.assign(32, false);
+    const uint64_t solo = mg::conv_bytes(g, 131072, mg::KvType::Quark, false, mg::kRows, false, 1);
+    const uint64_t twelve = mg::conv_bytes(g, 131072, mg::KvType::Quark, false, mg::kRows, false, 12);
+    check(solo - twelve == mg::quark_shadow_session_bytes(32768, 32, 2, 128) -
+                               mg::quark_shadow_session_bytes(4096, 32, 2, 128),
+          "conv_bytes differs by exactly the shadow planes between one and twelve sessions");
     std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
 }

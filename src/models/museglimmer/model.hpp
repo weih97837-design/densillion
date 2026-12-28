@@ -195,7 +195,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
 SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes);
 /// One conversation's device caches and fixed region at `context` positions.
-uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false);
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false,
+                    int sessions = 1);
 /// Whether an optional second staging buffer (counted in `need`) leaves room for the rest of the requested KV pool.
 bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan, int64_t floor);
 int global_layers(const Geometry& g);

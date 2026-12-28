@@ -170,11 +170,14 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     return out;
 }
 
-uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm) {
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm,
+                    int sessions) {
     uint64_t n = pool_fixed_bytes(g, drafter, rows);
+    int quark_globals = 0;
     for (int l = 0; l < g.n_layers; ++l) {
         const bool window = g.swa[(size_t) l];
         if (kv == KvType::Quark && !window) {   // the dense region's cap and the sealed blocks, all on the GPU
+            ++quark_globals;
             n += 2 * cell_bytes(g, kv, false) * (uint64_t) std::min<int64_t>(context, kQuarkDenseCells);
             n += (uint64_t) quark_blocks(context) * g.n_kv * kQuarkHeadBytes;
             continue;
@@ -182,6 +185,10 @@ uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter,
         if (kv_host_vmm && !window) continue;
         n += 2 * cell_bytes(g, kv, window) * (window ? (uint64_t) ring_cells(g) : (uint64_t) context);
     }
+    // One session's resident shadow planes, at the cap the engine-wide budget gives this session count.
+    if (quark_globals > 0)
+        n += quark_shadow_session_bytes(quark_shadow_cap(context, quark_globals, g.n_kv, g.hd, sessions), quark_globals,
+                                        g.n_kv, g.hd);
     return n;
 }
 
@@ -222,7 +229,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
     const int rows = verify_rows(pack, req, false);
     const uint64_t packed_w = packed_card_weight_bytes(pack, req, want) + adapter_bytes;
     const uint64_t res_b = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, stage_cells);
-    const uint64_t conv_b = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, kv_host_vmm);
+    const uint64_t conv_b = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, kv_host_vmm, (int) n_sess);
     int alloc_slots = 0;
     if (kv_host_vmm) {
         if (n_sess == 1 && prompt_aliases_two(g, want, kv)) {
@@ -294,6 +301,17 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
             quark_block += (uint64_t) g.n_kv * kQuarkHeadBytes;
         }
     const int64_t stored_cells = quark_blocks(context) * kQuarkBlock;
+    // A session's resident shadow planes are a fixed charge beside its KV, at the cap its session count
+    // gives it; conv(p) is per conversation, so plan.bytes() scales it by the slots. Single-card only:
+    // QuarkKV refuses a split, which never allocates a plane.
+    uint64_t shadow_b = 0;
+    if (kv == KvType::Quark && l0 == 0 && l1 < 0) {
+        int globals = 0;
+        for (int l = l0; l < g.n_layers; ++l)
+            if (!g.swa[(size_t) l]) ++globals;
+        shadow_b = quark_shadow_session_bytes(quark_shadow_cap(context, globals, g.n_kv, g.hd, sessions), globals,
+                                              g.n_kv, g.hd);
+    }
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
@@ -301,7 +319,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
         return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
                core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran) +
                core::kv_pages((uint64_t) std::min<int64_t>(p, kQuarkDenseCells) * quark_dense, gran) +
-               core::kv_pages((uint64_t) std::min<int64_t>(p, stored_cells) * quark_block, gran);
+               core::kv_pages((uint64_t) std::min<int64_t>(p, stored_cells) * quark_block, gran) + shadow_b;
     };
     return s;
 }
