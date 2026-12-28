@@ -20,7 +20,7 @@ namespace codec = seal128;
 
 #include "seal_body.inc"
 
-void seal128_encode_blocks(const float* x, int n_blocks, int b, const float* cb, const int8_t* signs, uint8_t* out,
+void seal128_encode_blocks(float* x, int n_blocks, int b, const float* cb, const int8_t* signs, uint8_t* out,
                            void* stream, const int32_t* gates, int blocks_per_gate, bool unbiased) {
     encode_blocks(x, n_blocks, b, cb, signs, out, stream, gates, blocks_per_gate, unbiased);
 }

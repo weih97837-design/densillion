@@ -20,7 +20,7 @@ namespace codec = seal;
 
 #include "seal_body.inc"
 
-void seal_encode_blocks(const float* x, int n_blocks, int b, const float* cb, const int8_t* signs, uint8_t* out,
+void seal_encode_blocks(float* x, int n_blocks, int b, const float* cb, const int8_t* signs, uint8_t* out,
                         void* stream, const int32_t* gates, int blocks_per_gate, bool unbiased) {
     encode_blocks(x, n_blocks, b, cb, signs, out, stream, gates, blocks_per_gate, unbiased);
 }

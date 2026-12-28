@@ -10,6 +10,7 @@
 // (rotate -> encode_block -> decode_block -> unrotate) and the CUDA path
 // (encode blocks -> decode blocks), then checks that
 //   * the encoded byte streams are bit-identical,
+//   * x after the encode is the rotated input, bit for bit (the encoder rotates the rows once, in place),
 //   * the reconstructed values agree to within 1e-4 absolute,
 // and reports the relative squared error plus the encode time for 4096 blocks, and at the end the time of a
 // QuarkKV head (keys at 3 bits and values at 2, the unbiased scale) at each dimension.
@@ -43,7 +44,7 @@ struct Dim256 {
         bk::seal::encode_block(x, b, cb, out, unbiased);
     }
     static void decode_block(const uint8_t* in, int b, const float* cb, float* out) { bk::seal::decode_block(in, b, cb, out); }
-    static void encode(const float* x, int n, int b, const float* cb, const int8_t* signs, uint8_t* out, void* stream,
+    static void encode(float* x, int n, int b, const float* cb, const int8_t* signs, uint8_t* out, void* stream,
                        bool unbiased) {
         bk::seal_encode_blocks(x, n, b, cb, signs, out, stream, nullptr, 1, unbiased);
     }
@@ -62,7 +63,7 @@ struct Dim128 {
         bk::seal128::encode_block(x, b, cb, out, unbiased);
     }
     static void decode_block(const uint8_t* in, int b, const float* cb, float* out) { bk::seal128::decode_block(in, b, cb, out); }
-    static void encode(const float* x, int n, int b, const float* cb, const int8_t* signs, uint8_t* out, void* stream,
+    static void encode(float* x, int n, int b, const float* cb, const int8_t* signs, uint8_t* out, void* stream,
                        bool unbiased) {
         bk::seal128_encode_blocks(x, n, b, cb, signs, out, stream, nullptr, 1, unbiased);
     }
@@ -227,6 +228,7 @@ int run(const float* cb, const float* d_cb, cudaStream_t stream, cudaEvent_t ev0
         // ---- host reference path -----------------------------------------
         std::vector<uint8_t> h_enc(static_cast<size_t>(kTestBlocks) * bb);
         std::vector<float> h_dec(test_floats);
+        std::vector<float> h_rot(test_floats);   // the rotated rows the device leaves in x
         std::vector<float> rot(block_floats);
         std::vector<float> dec(block_floats);
 
@@ -238,6 +240,8 @@ int run(const float* cb, const float* d_cb, cudaStream_t stream, cudaEvent_t ev0
                             sizeof(float) * kD);
                 C::rotate(dst, signs);
             }
+            std::memcpy(h_rot.data() + static_cast<size_t>(t) * block_floats, rot.data(),
+                        sizeof(float) * block_floats);
             C::encode_block(rot.data(), b, cb,
                             h_enc.data() + static_cast<size_t>(t) * bb, unbiased);
             C::decode_block(h_enc.data() + static_cast<size_t>(t) * bb, b, cb,
@@ -268,15 +272,21 @@ int run(const float* cb, const float* d_cb, cudaStream_t stream, cudaEvent_t ev0
 
         std::vector<uint8_t> g_enc(static_cast<size_t>(kTestBlocks) * bb);
         std::vector<float> g_dec(test_floats);
+        std::vector<float> g_rot(test_floats);
         SEAL_CUDA_CHECK(cudaMemcpyAsync(g_enc.data(), d_enc,
                                         static_cast<size_t>(kTestBlocks) * bb,
                                         cudaMemcpyDeviceToHost, stream));
         SEAL_CUDA_CHECK(cudaMemcpyAsync(g_dec.data(), d_dec, sizeof(float) * test_floats,
                                         cudaMemcpyDeviceToHost, stream));
+        SEAL_CUDA_CHECK(cudaMemcpyAsync(g_rot.data(), d_x, sizeof(float) * test_floats,
+                                        cudaMemcpyDeviceToHost, stream));
         SEAL_CUDA_CHECK(cudaStreamSynchronize(stream));
 
         // ---- checks -------------------------------------------------------
         const bool bytes_ok = compare_encoded(h_enc, g_enc, kTestBlocks, bb, cbn, kD);
+        const bool rows_ok = std::memcmp(h_rot.data(), g_rot.data(), sizeof(float) * test_floats) == 0;
+        std::printf("  rows: x after the encode is the rotated input: %s\n",
+                    rows_ok ? "bit for bit" : "DIFFERS");
         const ValueStats vs = compare_values(h_dec.data(), g_dec.data(), test_floats);
         if (vs.bad != 0) {
             std::printf("  FAIL values: %zu/%zu samples exceed %.1e absolute "
@@ -286,7 +296,7 @@ int run(const float* cb, const float* d_cb, cudaStream_t stream, cudaEvent_t ev0
         std::printf("  values: max|delta|=%.3e, relative squared error=%.6e\n",
                     vs.max_abs, vs.rse);
 
-        ok = ok && bytes_ok && (vs.bad == 0);
+        ok = ok && bytes_ok && rows_ok && (vs.bad == 0);
 
         cudaFree(d_x);
         cudaFree(d_enc);
@@ -308,6 +318,9 @@ int run(const float* cb, const float* d_cb, cudaStream_t stream, cudaEvent_t ev0
 
         float best_ms = 1e30f;
         for (int rep = 0; rep < kTimedReps; ++rep) {
+            // the encode rotates x in place: every timed run starts from the rows
+            SEAL_CUDA_CHECK(cudaMemcpy(d_tx, x.data(), sizeof(float) * x.size(),
+                                       cudaMemcpyHostToDevice));
             SEAL_CUDA_CHECK(cudaEventRecord(ev0, stream));
             C::encode(d_tx, kTimeBlocks, b, d_cb, d_signs, d_tenc,
                       reinterpret_cast<void*>(stream), unbiased);

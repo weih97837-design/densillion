@@ -513,12 +513,76 @@ static void test_block128() {
   }
 }
 
+// The device encoder rotates a block's rows once (its mean kernel, in place) and the Viterbi search codes them as
+// they lie. The two butterflies a kernel runs, a row at a time and the block's 16 rows together (each a thread a
+// dimension, a stage a barrier), are rotate() bit for bit, and a record coded from the rows rotated either way is the
+// reference's own: the QuarkKV widths at D = 128 with the unbiased scale.
+static void test_rotate_once() {
+  const int n = s128::D;
+  float cb[s128::CODEBOOK];
+  s128::build_codebook(cb);
+  int8_t signs[n];
+  s128::make_signs(signs);
+  // one stage of the butterfly over `rows` rows of `n`, as the kernels index it: thread t pairs base + grp with
+  // base + grp + len
+  auto stage = [n](float* rows, int count, int len) {
+    std::vector<float> from(rows, rows + static_cast<size_t>(count) * n);
+    for (int r = 0; r < count; ++r)
+      for (int t = 0; t < n; ++t) {
+        const int grp = t & (2 * len - 1);
+        if (grp >= len) continue;
+        const int base = t - grp;
+        const float u = from[static_cast<size_t>(r) * n + base + grp], v = from[static_cast<size_t>(r) * n + base + grp + len];
+        rows[static_cast<size_t>(r) * n + base + grp] = u + v;
+        rows[static_cast<size_t>(r) * n + base + grp + len] = u - v;
+      }
+  };
+  uint64_t seed = 12800;
+  bool rows_ok = true, bytes_ok = true;
+  for (int b : {s128::key_bits(s128::QUARK_K3V2), s128::value_bits(s128::QUARK_K3V2)}) {
+    const size_t nb = static_cast<size_t>(s128::block_bytes(b));
+    std::vector<uint8_t> got(nb), ref_bytes(nb);
+    for (int blk = 0; blk < 8; ++blk) {
+      std::vector<float> x(s128::BLOCK * n), one, many, ref;
+      for (int t = 0; t < s128::BLOCK; ++t)
+        for (int d = 0; d < n; ++d) {
+          float v = 0.0f;
+          for (int k = 0; k < 4; ++k) v += counter_noise(seed);
+          x[static_cast<size_t>(t) * n + d] = (blk % 2 ? 4.0f * counter_noise(seed) : 0.0f) + 3.0f * v;
+        }
+      one = many = ref = x;
+      for (int t = 0; t < s128::BLOCK; ++t) {   // a row at a time, as the search kernel's butterfly
+        float* r = one.data() + static_cast<size_t>(t) * n;
+        for (int d = 0; d < n; ++d) r[d] *= static_cast<float>(signs[d]);
+        for (int len = 1; len < n; len <<= 1) stage(r, 1, len);
+        for (int d = 0; d < n; ++d) r[d] *= s128::ROTATE_SCALE;
+      }
+      for (int t = 0; t < s128::BLOCK; ++t)   // the block's rows together, as the mean kernel's
+        for (int d = 0; d < n; ++d) many[static_cast<size_t>(t) * n + d] *= static_cast<float>(signs[d]);
+      for (int len = 1; len < n; len <<= 1) stage(many.data(), s128::BLOCK, len);
+      for (auto& v : many) v *= s128::ROTATE_SCALE;
+      for (int t = 0; t < s128::BLOCK; ++t) s128::rotate(ref.data() + static_cast<size_t>(t) * n, signs);
+      rows_ok = rows_ok && std::memcmp(one.data(), ref.data(), sizeof(float) * ref.size()) == 0 &&
+                std::memcmp(many.data(), ref.data(), sizeof(float) * ref.size()) == 0;
+      s128::encode_block(many.data(), b, cb, got.data(), true);
+      s128::encode_block(ref.data(), b, cb, ref_bytes.data(), true);
+      bytes_ok = bytes_ok && std::memcmp(got.data(), ref_bytes.data(), nb) == 0;
+    }
+  }
+  CHECK(rows_ok, "D = 128: the kernels' two butterflies are rotate(), bit for bit");
+  CHECK(bytes_ok, "D = 128: a record coded from rows rotated once is the reference's");
+  std::printf("rotate once: D = 128, K3 and V2 with the unbiased scale, 8 blocks each: both butterflies are rotate() and "
+              "the records the reference's (%s, %s)\n",
+              rows_ok ? "yes" : "NO", bytes_ok ? "yes" : "NO");
+}
+
 int main() {
   test_frozen256();
   test_format128();
   test_rotation128();
   test_window128();
   test_block128();
+  test_rotate_once();
   test_quark_format();
   test_encode_cost();
   test_patches();

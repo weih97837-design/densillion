@@ -9,7 +9,10 @@
 //         rotate every row with codec::rotate(signs)
 //         codec::encode_block(rotated, b, cb, out + blk*block_bytes(b))
 //
-// and decode_blocks() is the inverse (decode_block + codec::unrotate).
+// and decode_blocks() is the inverse (decode_block + codec::unrotate).  The rows are rotated once: the mean kernel
+// rotates a block's 16 rows and writes them back over x, and the Viterbi and patch kernels read them there (so x holds
+// the rotated rows after an encode with signs).  The rotation is sign, butterfly and a power of two, each exact or
+// ordered, so the rows the three kernels see are the same bits.
 
 namespace {
 
@@ -76,7 +79,7 @@ __device__ __forceinline__ void seal_fwht(float* x, float scale, bool dim) {
 // ---------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(SEAL_D)
-seal_mean_kernel(const float* __restrict__ x,
+seal_mean_kernel(float* __restrict__ x,
                  const int8_t* __restrict__ signs,
                  uint8_t* __restrict__ out, int b, const int32_t* gates, int blocks_per_gate) {
     if (gates != nullptr && gates[blockIdx.x / blocks_per_gate] == 0) return;
@@ -86,8 +89,8 @@ seal_mean_kernel(const float* __restrict__ x,
     const int tid = static_cast<int>(threadIdx.x);
     const size_t bb = static_cast<size_t>(blockIdx.x) *
                       static_cast<size_t>(codec::block_bytes(b));
-    const float* xb = x + static_cast<size_t>(blockIdx.x) *
-                              (SEAL_BLOCK * SEAL_D);
+    float* xb = x + static_cast<size_t>(blockIdx.x) *
+                      (SEAL_BLOCK * SEAL_D);
 
 #pragma unroll
     for (int t = 0; t < SEAL_BLOCK; ++t)
@@ -120,6 +123,13 @@ seal_mean_kernel(const float* __restrict__ x,
     for (int t = 0; t < SEAL_BLOCK; ++t)
         if (signs != nullptr) rows[t * SEAL_D + tid] *= codec::ROTATE_SCALE;
     __syncthreads();
+
+    // the rotated rows go back over x: the Viterbi and patch kernels take them from there, without rotating again
+    if (signs != nullptr) {
+#pragma unroll
+        for (int t = 0; t < SEAL_BLOCK; ++t)
+            xb[static_cast<size_t>(t) * SEAL_D + tid] = rows[t * SEAL_D + tid];
+    }
 
     // pairwise mean over the 16 rotated rows (same order as the reference)
     float p[8], q[4], r[2];
@@ -181,7 +191,6 @@ seal_mean_kernel(const float* __restrict__ x,
 template <int B>
 __global__ void __launch_bounds__(SEAL_THREADS_MAX)
 seal_viterbi_kernel(const float* __restrict__ x,
-                    const int8_t* __restrict__ signs,
                     const uint8_t* __restrict__ in,
                     const float* __restrict__ cb,
                     uint8_t* __restrict__ out, const int32_t* gates, int blocks_per_gate, int tries, int unbiased) {
@@ -224,14 +233,9 @@ seal_viterbi_kernel(const float* __restrict__ x,
     const int u = (tid & 1) ? (by >> 4) : (by & 0xF);
     const float muhat = m * static_cast<float>(u - 8);
 
-    // rotate the row
+    // the row, rotated by the mean kernel
     if (dim) work[tid] = x[row * SEAL_D + tid];
     __syncthreads();
-    if (signs != nullptr) {
-        if (dim) work[tid] *= static_cast<float>(signs[tid]);
-        __syncthreads();
-        seal_fwht(work, codec::ROTATE_SCALE, dim);
-    }
 
     // residual
     if (dim) work[tid] -= muhat;
@@ -443,7 +447,7 @@ seal_decode_kernel(const uint8_t* __restrict__ in,
 // dimension walks the 16 tokens and keeps its own best; thread 0 takes the block's from those, largest first, equal ones
 // in index order.
 __global__ void __launch_bounds__(SEAL_D)
-seal_patch_kernel(const float* __restrict__ x, const int8_t* __restrict__ signs, const float* __restrict__ cb,
+seal_patch_kernel(const float* __restrict__ x, const float* __restrict__ cb,
                   uint8_t* out, int b, const int32_t* gates, int blocks_per_gate) {
     if (gates != nullptr && gates[blockIdx.x / blocks_per_gate] == 0) return;
     extern __shared__ unsigned char smem[];
@@ -478,11 +482,6 @@ seal_patch_kernel(const float* __restrict__ x, const int8_t* __restrict__ signs,
         __syncthreads();
         work[tid] = x[(static_cast<size_t>(blockIdx.x) * SEAL_BLOCK + static_cast<size_t>(t)) * SEAL_D + tid];
         __syncthreads();
-        if (signs != nullptr) {
-            work[tid] *= static_cast<float>(signs[tid]);
-            __syncthreads();
-            seal_fwht(work, codec::ROTATE_SCALE, true);
-        }
         if (a == 0.0f) continue;
 
         const float e = work[tid] - muhat;
@@ -547,7 +546,7 @@ void seal_set_viterbi_attr() {
 // the entry points' bodies
 // ---------------------------------------------------------------------------
 
-void encode_blocks(const float* x, int n_blocks, int b, const float* cb,
+void encode_blocks(float* x, int n_blocks, int b, const float* cb,
                    const int8_t* signs, uint8_t* out, void* stream, const int32_t* gates, int blocks_per_gate,
                    bool unbiased) {
     if (n_blocks <= 0) return;
@@ -569,22 +568,22 @@ void encode_blocks(const float* x, int n_blocks, int b, const float* cb,
     switch (b) {
         case 2:
             seal_viterbi_kernel<2><<<grid, seal_threads(2), vit_smem, st>>>(
-                x, signs, out, cb, out, gates, blocks_per_gate, g_tries, unbiased ? 1 : 0);
+                x, out, cb, out, gates, blocks_per_gate, g_tries, unbiased ? 1 : 0);
             break;
         case 3:
             seal_viterbi_kernel<3><<<grid, seal_threads(3), vit_smem, st>>>(
-                x, signs, out, cb, out, gates, blocks_per_gate, g_tries, unbiased ? 1 : 0);
+                x, out, cb, out, gates, blocks_per_gate, g_tries, unbiased ? 1 : 0);
             break;
         default:
             seal_viterbi_kernel<4><<<grid, seal_threads(4), vit_smem, st>>>(
-                x, signs, out, cb, out, gates, blocks_per_gate, g_tries, unbiased ? 1 : 0);
+                x, out, cb, out, gates, blocks_per_gate, g_tries, unbiased ? 1 : 0);
             break;
     }
     seal_check_last("seal_viterbi_kernel launch");
 
     if (!g_patches) return;   // the record's patch bytes stay as the mean kernel cleared them
     const size_t patch_smem = SEAL_D * sizeof(float) + SEAL_D * codec::PATCHES * (sizeof(float) + sizeof(uint16_t));
-    seal_patch_kernel<<<n_blocks, SEAL_D, patch_smem, st>>>(x, signs, cb, out, b, gates, blocks_per_gate);
+    seal_patch_kernel<<<n_blocks, SEAL_D, patch_smem, st>>>(x, cb, out, b, gates, blocks_per_gate);
     seal_check_last("seal_patch_kernel launch");
 }
 

@@ -150,7 +150,11 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
     auto* xv = dev.alloc<float>((size_t) kBlocks * kKv * sc::BLOCK * kHd);
     auto* ck = dev.alloc<uint8_t>(kBlocks * kKv * sc::block_bytes(sc::key_bits(kFmt)));
     auto* cv = dev.alloc<uint8_t>(kBlocks * kKv * sc::block_bytes(sc::value_bits(kFmt)));
+    const size_t floats = (size_t) kBlocks * kKv * sc::BLOCK * kHd;   // a kind's gathered rows
+    std::vector<float> xkh(floats), xvh(floats);
     mg::kv_sim_gather(s, mg::kQuarkSink, kBlocks, xk, xv, nullptr);
+    check_at((int) 153, cudaMemcpy(xkh.data(), xk, floats * sizeof(float), cudaMemcpyDeviceToHost));
+    check_at((int) 154, cudaMemcpy(xvh.data(), xv, floats * sizeof(float), cudaMemcpyDeviceToHost));
     basalt::kernels::seal128_encode_blocks(xk, kBlocks * kKv, sc::key_bits(kFmt), cb_dev, signs_dev, ck, nullptr, nullptr, 1, true);
     basalt::kernels::seal128_encode_blocks(xv, kBlocks * kKv, sc::value_bits(kFmt), cb_dev, signs_dev, cv, nullptr, nullptr, 1, true);
     mg::quark_store(store, 0, kBlocks, kKv, ck, cv, nullptr);
@@ -159,20 +163,21 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
     check_at((int) 151, cudaDeviceSynchronize());
     // 1) the gather's rows (keys and values) against the fp16 cells they should have read: a difference names the
     //    gather. The device encode's records against the host's own rotate + encode of those rows, byte for byte: a
-    //    difference names the encoder. 2) The store's records against the encoder's output at their offset in the
-    //    block (every head's keys, then every head's values): a difference names the store's copy. Agreement names
-    //    the reader, asked in 3) below.
+    //    difference names the encoder; and the rows the encode left in x against the host's rotation of them, bit
+    //    for bit. 2) The store's records against the encoder's output at their offset in the block (every head's
+    //    keys, then every head's values): a difference names the store's copy. Agreement names the reader, asked in
+    //    3) below.
     constexpr int kKb = sc::block_bytes(sc::key_bits(kFmt)), kVb = sc::block_bytes(sc::value_bits(kFmt));
-    const size_t floats = (size_t) kBlocks * kKv * sc::BLOCK * kHd;
-    std::vector<float> xkh(floats), xvh(floats);
     std::vector<uint8_t> ck_host((size_t) kBlocks * kKv * kKb), cv_host((size_t) kBlocks * kKv * kVb);
     std::vector<uint8_t> kr(ck_host.size()), vr(cv_host.size());   // the host's records of the gathered rows
     std::vector<uint8_t> store_bytes((size_t) kBlocks * kStride);
-    check_at((int) 156, cudaMemcpy(xkh.data(), xk, floats * sizeof(float), cudaMemcpyDeviceToHost));
-    check_at((int) 157, cudaMemcpy(xvh.data(), xv, floats * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<float> krot(floats), vrot(floats), xk_rot(floats), xv_rot(floats);   // the rows, rotated
     check_at((int) 158, cudaMemcpy(ck_host.data(), ck, ck_host.size(), cudaMemcpyDeviceToHost));
     check_at((int) 159, cudaMemcpy(cv_host.data(), cv, cv_host.size(), cudaMemcpyDeviceToHost));
     check_at((int) 160, cudaMemcpy(store_bytes.data(), store.blocks, store_bytes.size(), cudaMemcpyDeviceToHost));
+    check_at((int) 162, cudaMemcpy(xk_rot.data(), xk, floats * sizeof(float), cudaMemcpyDeviceToHost));
+    check_at((int) 163, cudaMemcpy(xv_rot.data(), xv, floats * sizeof(float), cudaMemcpyDeviceToHost));
+    int rotated_bad = 0;   // the rows the encode left in x against the host's rotation, both kinds
     // the differing bytes of two records; the first one's place and both its bytes
     auto compare_bytes = [](const uint8_t* a, const uint8_t* b, int n, int& first, int& a0, int& b0) {
         int bad = 0;
@@ -194,6 +199,8 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
         const std::vector<float>& x = value ? xvh : xkh;
         const std::vector<uint8_t>& enc = value ? cv_host : ck_host;
         std::vector<uint8_t>& host = value ? vr : kr;
+        std::vector<float>& rot = value ? vrot : krot;   // the host's rotation of the gathered rows
+        const std::vector<float>& x_rot = value ? xv_rot : xk_rot;   // what the encode left in x
         int gather_bad = 0;
         for (int h = 0; h < kKv; ++h)
             for (int b = 0; b < kBlocks; ++b) {
@@ -213,12 +220,19 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
                     }
                     sc::rotate(block + t * kHd, signs.data());
                 }
+                std::memcpy(rot.data() + (size_t) (h * kBlocks + b) * sc::BLOCK * kHd, block, sizeof block);
                 uint8_t* record = host.data() + (size_t) (h * kBlocks + b) * rb;
                 std::memset(record, 0xEE, (size_t) rb);
                 sc::encode_block(block, bits, cb.data(), record, true);
             }
         std::printf("gather rows (%s): %d differences of %d (%s)\n", name, gather_bad, (int) floats,
                     gather_bad == 0 ? "the gather agrees with the cells" : "the gather disagrees");
+        int rot_bad = 0;
+        for (size_t i = 0; i < rot.size(); ++i)
+            rot_bad += std::memcmp(&x_rot[i], &rot[i], sizeof(float)) != 0;
+        rotated_bad += rot_bad;
+        std::printf("rotated rows (%s): x after the encode differs from the host's rotation in %d of %d floats (%s)\n", name,
+                    rot_bad, (int) floats, rot_bad == 0 ? "bit for bit" : "DIFFERS");
         for (int h = 0; h < kKv; ++h) {
             int enc_bad = 0, enc_blocks = 0, st_bad = 0, st_blocks = 0;
             for (int b = 0; b < kBlocks; ++b) {
@@ -365,7 +379,7 @@ bool check_store(const std::vector<float>& cb, const std::vector<int8_t>& signs,
                             std::sqrt(hnum) / std::sqrt(den + 1e-9f));
             }
     }
-    return mismatches == 0;
+    return mismatches == 0 && rotated_bad == 0;
 }
 
 bool check_attention() {
