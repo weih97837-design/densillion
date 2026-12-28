@@ -1,6 +1,7 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
-  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
+  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
+  src/models/museglimmer/kernels/kv_sim.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC stq_dense_kernels ${_gpu_runtime_target})
@@ -101,6 +102,13 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_kv_nvfp4_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_kv_nvfp4_parity COMMAND museglimmer_kv_nvfp4_parity)
   set_tests_properties(museglimmer_kv_nvfp4_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the QuarkKV block codec's readers and the encode-store path (gather, seal encode, store, sealed) against fp16
+  # images (GPU, synthetic)
+  add_executable(museglimmer_kv_quark_native tests/models/museglimmer/kv_quark_native.cu)
+  target_include_directories(museglimmer_kv_quark_native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/museglimmer/kernels)
+  target_link_libraries(museglimmer_kv_quark_native PRIVATE museglimmer_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_kv_quark_native COMMAND museglimmer_kv_quark_native)
+  set_tests_properties(museglimmer_kv_quark_native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # dense STQ_PAIR1 decode kernels: all 21 rates + W18 rates 44..64, all 5 Muse Glimmer geometries, T=1..64 bit-identity, SwiGLU/MLP, CUDA graph (GPU, synthetic)
   add_executable(museglimmer_stq_dense_parity tests/models/museglimmer/stq_dense_parity.cu)
   target_link_libraries(museglimmer_stq_dense_parity PRIVATE museglimmer_kernels kernels kernels_cpu window_gemm ${_gpu_runtime_target})
