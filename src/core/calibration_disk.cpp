@@ -149,10 +149,14 @@ ProbeResult probe_disk(const std::string& cache_dir, uint64_t key, const ProbeBo
     if (samples.empty()) { err = "the probe's bound passed before one small read"; return ProbeResult::TimedOut; }
     out.latency_s = median(samples) / 1e6;
     out.latency_samples = (int) samples.size();
-    // the rate: the pieces in a shuffled order, `readers` in flight, as the disk tier's restore reads an image
+    out.bytes_per_second = 0;
+    out.best_bytes_per_second = 0;
+    // the rate: the pieces in a shuffled order, `readers` in flight, as the disk tier's restore reads an image. A pass
+    // before the timed ones drops its time: the probe's own write is still the disk's business, a restore's read is not.
     std::vector<uint64_t> order((size_t) pieces);
     std::iota(order.begin(), order.end(), 0ull);
-    for (int pass = 0; pass < passes; ++pass) {
+    const int prime = std::clamp(b.prime_passes, 0, 2);
+    auto read_pass = [&](int pass, double& bps) -> ProbeResult {
         uint64_t shuf = key ^ ((uint64_t) pass + 1) * 0xA24BAED4963EE407ull;
         for (size_t i = order.size(); i > 1; --i) std::swap(order[i - 1], order[splitmix64(shuf) % i]);
         const double t = pf::now_us();
@@ -166,16 +170,25 @@ ProbeResult probe_disk(const std::string& cache_dir, uint64_t key, const ProbeBo
             while (got < n) {
                 pf::Completion c;
                 const int64_t left_ms = (budget_us - (int64_t) (pf::now_us() - t0)) / 1000;
-                if (left_ms <= 0 || probe.file.wait(&c, 1, (int) std::min<int64_t>(left_ms, 1000)) == 0) {
-                    if (out.passes_done == 0) { err = "the probe's bound passed in its first throughput pass"; return ProbeResult::TimedOut; }
-                    return ProbeResult::Measured;   // a later pass cut short: the passes that finished stand
-                }
+                if (left_ms <= 0 || probe.file.wait(&c, 1, (int) std::min<int64_t>(left_ms, 1000)) == 0) return ProbeResult::TimedOut;
                 if (c.tag == pf::DirectFile::WAKE_TAG) continue;
                 if (!c.ok) { err = "a probe read failed (" + pf::os_error_text(c.os_error) + ")"; return ProbeResult::Failed; }
                 ++got;
             }
         }
-        const double bps = (double) bytes / ((pf::now_us() - t) / 1e6);
+        bps = (double) bytes / ((pf::now_us() - t) / 1e6);
+        return ProbeResult::Measured;
+    };
+    for (int pass = 0; pass < prime + passes; ++pass) {
+        double bps = 0;
+        const ProbeResult r = read_pass(pass, bps);
+        if (r == ProbeResult::TimedOut) {
+            // the bound passed: the timed passes that finished stand, a priming one leaves nothing
+            if (out.passes_done == 0) { err = "the probe's bound passed before a throughput pass was timed"; return ProbeResult::TimedOut; }
+            return ProbeResult::Measured;
+        }
+        if (r != ProbeResult::Measured) return r;
+        if (pass < prime) continue;
         out.best_bytes_per_second = std::max(out.best_bytes_per_second, bps);
         out.bytes_per_second = out.passes_done == 0 ? bps : std::min(out.bytes_per_second, bps);
         ++out.passes_done;

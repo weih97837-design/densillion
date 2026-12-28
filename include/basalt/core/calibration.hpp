@@ -117,6 +117,7 @@ struct ProbeBounds {
     uint32_t small_bytes = 64u << 10;      ///< a read of a latency sample
     int small_reads = 32;
     int readers = 8;                       ///< pieces in flight (the disk tier's readers)
+    int prime_passes = 1;                  ///< reads before the timed ones, their time dropped: a disk still busy with the probe's own write
     int passes = 2;
 };
 struct DiskProbe {

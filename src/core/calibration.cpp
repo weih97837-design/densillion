@@ -426,6 +426,16 @@ SpillFigures spill_figures(const Rates& r) {
 }
 
 Calibration calibrate(const std::string& cache_dir, const Request& req) {
+    // a calibration that measured nothing: the fallback's rates, the crossover insufficient, and why
+    auto fallback = [&](Reason reason, std::string detail) {
+        Calibration c = fresh(req);
+        c.outcome = Outcome::Fallback;
+        c.reason = reason;
+        c.rates = fallback_rates();
+        c.crossover = crossover(c.rates, req.image_bytes, req.max_context, req.step);
+        c.detail = std::move(detail);
+        return c;
+    };
     Calibration c = fresh(req);
     const uint64_t key = req.scope.key();
     std::string err;
@@ -446,6 +456,8 @@ Calibration calibrate(const std::string& cache_dir, const Request& req) {
     c = fresh(req);
     if (err != "no record") c.detail = "the record was not used (" + err + "); measuring again";
     // no record of this scope: measure under the scope's lock, so two starts of one scope do not measure at once
+    // (the folder of records and locks comes first: a lock file is created, its folder is not)
+    if (!pf::make_dirs(record_dir(cache_dir))) return fallback(Reason::ProbeFailed, "cannot create " + record_dir(cache_dir));
     Lock lock;
     if (!pf::lock_file_within(lock_path(cache_dir, key), std::max<int64_t>(0, req.lock_wait_ms), lock.handle)) {
         if (pf::lock_failed_on_contention()) {
@@ -455,12 +467,7 @@ Calibration calibrate(const std::string& cache_dir, const Request& req) {
                 c.outcome = Outcome::Reused;
                 return c;
             }
-            c = fresh(req);
-            c.outcome = Outcome::Fallback;
-            c.reason = Reason::Locked;
-            c.rates = fallback_rates();
-            c.crossover = crossover(c.rates, req.image_bytes, req.max_context, req.step);   // nothing measured: insufficient
-            return c;
+            return fallback(Reason::Locked, std::string());
         }
         c.detail = "the scope's lock could not be taken; measuring unlocked";
     }
@@ -468,18 +475,16 @@ Calibration calibrate(const std::string& cache_dir, const Request& req) {
     std::string perr;
     const ProbeResult result = req.probe ? req.probe(cache_dir, key, req.bounds, probe, perr) : ProbeResult::Failed;
     if (!req.probe) perr = "no probe";
-    c.probe_bytes = probe.probe_bytes;
-    c.bypassed_cache = probe.bypassed_cache;
-    c.latency_samples = probe.latency_samples;
-    c.throughput_passes = probe.passes_done;
     if (result != ProbeResult::Measured) {
-        c.outcome = Outcome::Fallback;
-        c.rates = fallback_rates();
-        c.crossover = crossover(c.rates, req.image_bytes, req.max_context, req.step);   // nothing measured: insufficient
-        c.reason = result == ProbeResult::NoRoom ? Reason::NoRoom
-                 : result == ProbeResult::NotDeviceRead ? Reason::NotDeviceRead
-                 : result == ProbeResult::TimedOut ? Reason::TimedOut : Reason::ProbeFailed;
-        c.detail = perr;
+        if (!c.detail.empty()) perr += " (" + c.detail + ")";
+        c = fallback(result == ProbeResult::NoRoom ? Reason::NoRoom
+                        : result == ProbeResult::NotDeviceRead ? Reason::NotDeviceRead
+                        : result == ProbeResult::TimedOut ? Reason::TimedOut : Reason::ProbeFailed,
+                     perr);
+        c.probe_bytes = probe.probe_bytes;
+        c.bypassed_cache = probe.bypassed_cache;
+        c.latency_samples = probe.latency_samples;
+        c.throughput_passes = probe.passes_done;
         return c;
     }
     c.rates = Rates{};
@@ -487,6 +492,10 @@ Calibration calibrate(const std::string& cache_dir, const Request& req) {
     c.rates.disk_bytes_per_second = probe.bytes_per_second;
     c.rates.disk_measured = true;
     c.measured_at = pf::file_time_now();
+    c.probe_bytes = probe.probe_bytes;
+    c.bypassed_cache = probe.bypassed_cache;
+    c.latency_samples = probe.latency_samples;
+    c.throughput_passes = probe.passes_done;
     c = with_prefill(c, req, req.prefill_tokens_per_second, source);
     c.outcome = c.rates.prefill_measured ? Outcome::Calibrated : Outcome::DiskOnly;
     const std::string before = c.detail;
