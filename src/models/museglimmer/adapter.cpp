@@ -81,7 +81,16 @@ public:
         return draft_block(o.model);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        // The test build's opt-in (--kv quark) until it has run on real hardware: the model's advertised values, the
+        // server's list and the flag table stay without it, and a release build refuses it like any unknown value.
+#if defined(BASALT_KV_TEST)
+        const bool kv_quark_test = o.kv == "quark";
+#else
+        const bool kv_quark_test = false;
+#endif
+        if (!kv_quark_test) {
+            if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        }
         // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
         if (o.prompt_cache_every % kCheckpointGrid != 0) {
             basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kCheckpointGrid);

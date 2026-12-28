@@ -40,6 +40,12 @@ option(BASALT_TEST_INJECTION "Compile the loan-return failure-injection test hoo
 if(BASALT_TEST_INJECTION)
   add_compile_definitions(BASALT_TEST_INJECTION=1)
 endif()
+# The test build's experimental --kv values (a model still names its own); off in shipped builds, whose flag lists and
+# refusals are the release's.
+option(BASALT_KV_TEST "Accept the experimental test-only --kv values in the flag checks" OFF)
+if(BASALT_KV_TEST)
+  add_compile_definitions(BASALT_KV_TEST=1)
+endif()
 # A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
 if(BASALT_NVTX)
   find_path(BASALT_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)
