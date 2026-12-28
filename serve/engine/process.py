@@ -21,9 +21,12 @@ Protocol (one line each):
     `disk_whole_bytes`, `disk_read_bytes`, `disk_restored`, `disk_evicted`, `disk_dropped`, the streamed-path subset
     `disk_streamed`, `disk_streamed_bytes` and `disk_kv_in_files`, and the gate refusals `disk_refused_budget`,
     `disk_refused_volume` and `disk_refused_queue`.
-  * with the disk tier on, at the start and again when a first long read or a restore completes it: `CALIB outcome=<calibrated|reused|disk_only|fallback> reason=<none|locked|no_room|not_device_read|probe_failed|timed_out> disk_measured=N prefill_measured=N restore_overhead_measured=N fallback=N bypassed_cache=N disk_latency_ms=X disk_gbps=X prefill_tok_s=X prefill_source=<none|read|given> restore_overhead_ms=X crossover=<N|none|insufficient> max_context=N probe_bytes=N latency_samples=N passes=N key=<hex>`,
-    the cache directory's read speed measured past the OS file cache and the length from which a parked image is worth
-    the disk (none up to the context, or insufficient while a rate is not measured); never a reply line, like INFO.
+  * with the disk tier on, at the start and again when a restore completes it: `CALIB outcome=<calibrated|reused|disk_only|fallback> reason=<none|locked|no_room|not_device_read|probe_failed|timed_out|prefill_disabled|prefill_no_room|prefill_refused|prefill_failed> disk_measured=N prefill_measured=N restore_overhead_measured=N fallback=N bypassed_cache=N disk_latency_ms=X disk_gbps=X prefill_tok_s=X prefill_source=<none|probe|given> restore_overhead_ms=X crossover=<N|none|insufficient> max_context=N probe_bytes=N latency_samples=N passes=N page_cache_gbps=X observed_read_gbps=X observed_reads=N key=<hex>`,
+    the cache directory's read speed measured past the OS file cache by the disk tier's own reads, the length from
+    which a parked image is worth the disk (none up to the context, or insufficient while a rate is not measured), the
+    model's prefill figure from the start's own probe (`prefill_source=probe`; `reason=prefill_*` when the probe could
+    not), the same bytes hot through the OS cache for contrast, and what real restores read through the tier's reader;
+    never a reply line, like INFO.
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]`, a newline, then
     nbytes of raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text; pre-tokenizing starts
     afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with

@@ -77,7 +77,8 @@ def calibration_facts(line: str) -> dict:
         try:
             facts[k] = int(v)
         except ValueError:
-            facts[k] = float(v) if k in ("disk_latency_ms", "disk_gbps", "prefill_tok_s", "restore_overhead_ms") else v
+            facts[k] = float(v) if k in ("disk_latency_ms", "disk_gbps", "prefill_tok_s", "restore_overhead_ms", "page_cache_gbps",
+                                         "observed_read_gbps") else v
     return facts
 
 
