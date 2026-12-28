@@ -199,6 +199,19 @@ std::string temp_path(const std::string& path);
 // `tmp`, written whole, becomes `path`
 bool place(const std::string& tmp, const std::string& path, std::string& error);
 
+// The bytes an image of `srcs` (numbered) spans: header, section table, block hashes and the payload, aligned
+// as write_container_at lays them out. A caller that keeps the images in a fixed backing asks this before it
+// reserves a place for one.
+uint64_t container_bytes_of(const Srcs& srcs);
+
+// Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) into the open file `fd` at `base`:
+// the image begins at `base` (a reserved container's region; 0 is a file of its own) and spans `file_bytes`,
+// which the caller keeps to place and size its reads. `where` names the file the failures speak of. The file is
+// flushed before this returns; what it means for the caller's bookkeeping (the range committed, the container's
+// table) stays the caller's.
+bool write_container_at(int fd, uint64_t base, Header h, Srcs& srcs, std::vector<uint64_t>* known, Aligned& stage,
+                        uint64_t& file_bytes, std::string& error, const std::string& where);
+
 // Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) to the temporary file `tmp`, which the
 // caller puts in place.  `hashes`: the block hashes when known, else computed on the way.  The file's size in
 // `file_bytes`.
@@ -209,6 +222,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
 struct Source {
     int fd = -1;
     const std::vector<uint64_t>* hashes = nullptr;
+    uint64_t base = 0;   ///< the image's first byte in the file `fd` stands for (a container's region), else 0
 };
 
 // One part to read: section bytes [0, need) of file `file` into `dst(offset, src, n)` (false: the copy failed),
@@ -228,9 +242,11 @@ struct Part {
 // as good as they were (no read buffer, a destination that refused a piece).
 enum class Read { kDone, kFault, kStopped };
 
-// header, table and hashes of an open file; false when any check fails
+// header, table and hashes of an open file; false when any check fails. `base`: the image's first byte in the
+// file its `fd` stands for (a reserved container's region, the offsets read past it all shifted by), 0 for a
+// file of its own. `file_bytes` is the image's own size, as the write answered it.
 bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& table, std::vector<uint64_t>& hashes,
-                std::string& error);
+                std::string& error, uint64_t base = 0);
 
 // Reads the parts with a few threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first
 // use and kept; one that could not be allocated is tried again on the next read), up to the first failure; a fault

@@ -393,11 +393,22 @@ bool place(const std::string& tmp, const std::string& path, std::string& error) 
     return false;
 }
 
-// Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) to the temporary file `tmp`, which the
-// caller puts in place.  `hashes`: the block hashes when known, else computed on the way.  The file's size in
-// `file_bytes`.
-bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<uint64_t>* known, Aligned& stage,
-                     uint64_t& file_bytes, std::string& error) {
+// The bytes an image of `srcs` (numbered) spans: header, section table, block hashes and the payload, aligned
+// as write_container_at lays them out.
+uint64_t container_bytes_of(const Srcs& srcs) {
+    uint64_t n = 0;
+    for (const Src& s : srcs) n += blocks_of(s.s.bytes);
+    const uint64_t hash_offset = align_up(kAlign + srcs.size() * sizeof(Section), kAlign);
+    uint64_t at = align_up(hash_offset + n * 8, kAlign);
+    for (const Src& s : srcs) at = align_up(at + s.s.bytes, kAlign);
+    return at;
+}
+
+// Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) into the open file `fd` at `base`.
+// `where` names the file the failures speak of.  `hashes`: the block hashes when known, else computed on the
+// way.  The image's size in `file_bytes`.
+bool write_container_at(int fd, uint64_t base, Header h, Srcs& srcs, std::vector<uint64_t>* known, Aligned& stage,
+                        uint64_t& file_bytes, std::string& error, const std::string& where) {
     std::memcpy(h.magic, kMagic, sizeof kMagic);
     h.version = kConversationFormat;
     h.one = 1;
@@ -412,22 +423,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
     for (auto& s : srcs) { s.s.offset = at; at = align_up(at + s.s.bytes, kAlign); }
     h.file_bytes = at;
     file_bytes = at;
-    struct File {   // closed, and removed unless it was written whole, whichever way this ends
-        int fd = -1;
-        const std::string& path;
-        bool whole = false;
-        ~File() {
-            if (fd < 0) return;
-            basalt::platform::close_fd(fd);
-            try {   // a failed allocation leaves the file to the orphan pass of a later open
-                if (!whole) basalt::platform::remove_file(path);
-            } catch (const std::bad_alloc&) {
-            }
-        }
-    } file{basalt::platform::open_write_unbuffered(tmp), tmp};
-    if (file.fd < 0) file.fd = basalt::platform::open_write_utf8(tmp);
-    const int fd = file.fd;
-    if (fd < 0) { error = "cannot create " + tmp; return false; }
+    if (fd < 0) { error = "no file to write"; return false; }
     std::vector<uint64_t> own;
     std::vector<uint64_t>& hashes = known ? *known : own;
     if (!known) hashes.assign(h.hash_count, 0);
@@ -441,7 +437,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
                 for (uint64_t b = 0; b < n; b += kBlock)
                     hashes[s.s.first_hash + (from + b) / kBlock] =
                         conversation_store_hash(stage.data() + b, std::min(kBlock, n - b), s.s.kind * 131 + s.s.index);
-            ok = basalt::platform::pwrite_all(fd, stage.data(), len, s.s.offset + from);
+            ok = basalt::platform::pwrite_all(fd, stage.data(), len, base + s.s.offset + from);
         }
     }
     const std::vector<Section> table = table_of(srcs);
@@ -457,19 +453,45 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
             std::memcpy(meta.data(), &h, sizeof h);
             std::memcpy(meta.data() + h.table_offset, table.data(), h.table_bytes);
             std::memcpy(meta.data() + h.hash_offset, hashes.data(), h.hash_count * 8);
-            ok = basalt::platform::pwrite_all(fd, meta.data(), payload_at, 0);
+            ok = basalt::platform::pwrite_all(fd, meta.data(), payload_at, base);
         }
     }
-    file.whole = ok && basalt::platform::sync_fd(fd);
-    if (!file.whole) error = copied ? "cannot write " + tmp : "cannot read the state to write";
-    return file.whole;
+    ok = ok && basalt::platform::sync_fd(fd);
+    if (!ok) error = copied ? "cannot write " + where : "cannot read the state to write";
+    return ok;
 }
 
-// header, table and hashes of an open file; false when any check fails
+// Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) to the temporary file `tmp`, which the
+// caller puts in place.  `hashes`: the block hashes when known, else computed on the way.  The file's size in
+// `file_bytes`.
+bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<uint64_t>* known, Aligned& stage,
+                     uint64_t& file_bytes, std::string& error) {
+    struct File {   // closed, and removed unless it was written whole, whichever way this ends
+        int fd = -1;
+        const std::string& path;
+        bool whole = false;
+        ~File() {
+            if (fd < 0) return;
+            basalt::platform::close_fd(fd);
+            try {   // a failed allocation leaves the file to the orphan pass of a later open
+                if (!whole) basalt::platform::remove_file(path);
+            } catch (const std::bad_alloc&) {
+            }
+        }
+    } file{basalt::platform::open_write_unbuffered(tmp), tmp};
+    if (file.fd < 0) file.fd = basalt::platform::open_write_utf8(tmp);
+    if (file.fd < 0) { error = "cannot create " + tmp; return false; }
+    const bool ok = write_container_at(file.fd, 0, h, srcs, known, stage, file_bytes, error, tmp);
+    file.whole = ok;
+    return ok;
+}
+
+// header, table and hashes of an open file; false when any check fails. `base` shifts every read past it: an
+// image kept in a reserved container's region is read through the container's descriptor at its offset there.
 bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& table, std::vector<uint64_t>& hashes,
-                std::string& error) {
+                std::string& error, uint64_t base) {
     Aligned buf(kAlign);
-    if (!buf.p || !read_exact(fd, buf.data(), kAlign, 0)) { error = "unreadable header"; return false; }
+    if (!buf.p || !read_exact(fd, buf.data(), kAlign, base)) { error = "unreadable header"; return false; }
     std::memcpy(&h, buf.data(), sizeof h);
     Header z = h;
     z.header_hash = 0;
@@ -499,7 +521,7 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
     if (meta_end > file_bytes) { error = "truncated file"; return false; }
     const uint64_t span = meta_end - kAlign;
     Aligned meta(span);
-    if (!meta.p || !read_exact(fd, meta.data(), span, kAlign)) { error = "unreadable section table"; return false; }
+    if (!meta.p || !read_exact(fd, meta.data(), span, base + kAlign)) { error = "unreadable section table"; return false; }
     table.resize(h.n_sections);
     std::memcpy(table.data(), meta.data(), h.table_bytes);
     hashes.resize(h.hash_count);
@@ -562,7 +584,7 @@ Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
             const Section& s = *pc.part->s;
             const Source& f = files[pc.part->file];
             const uint64_t n = pc.to - pc.from, len = align_up(n, kAlign);
-            if (!read_exact(f.fd, buf.data(), len, s.offset + pc.from)) { fail("read failed", pc.part->file); return; }
+            if (!read_exact(f.fd, buf.data(), len, f.base + s.offset + pc.from)) { fail("read failed", pc.part->file); return; }
             for (uint64_t b = 0; b < n; b += kBlock) {
                 const uint64_t bn = std::min(kBlock, n - b);
                 const uint64_t idx = s.first_hash + (pc.from + b) / kBlock;
