@@ -42,6 +42,7 @@ struct Held {
     bool on = false;            ///< the disk tier is on and the start priced it
     bool awaiting = false;      ///< the disk is measured and the CALIB line waits for the model's figure
     std::string cache_dir;
+    Runtime* runtime = nullptr; ///< the runtime whose RAM cache's value spill takes the figures
 };
 
 Held& held() {
@@ -161,6 +162,12 @@ void keep() {
         basalt::log::warn("basalt serve", "conversation cache on disk: the calibration's record was not written: %s", err.c_str());
 }
 
+// The figures in force reach the RAM cache's value spill: a zero for what nobody measured, so its own fallback applies.
+void apply(Runtime& runtime) {
+    const cal::SpillFigures f = cal::spill_figures(held().current.rates);
+    runtime.spill_cost = {f.disk_bytes_per_second, f.prefill_tokens_per_second, f.restore_overhead_s};
+}
+
 bool moved(const cal::Calibration& a, const cal::Calibration& b) {
     return a.crossover.found != b.crossover.found || a.crossover.tokens != b.crossover.tokens;
 }
@@ -169,6 +176,7 @@ bool moved(const cal::Calibration& a, const cal::Calibration& b) {
 
 void calibrate_disk_tier(Runtime& runtime) {
     Held& h = held();
+    h.runtime = &runtime;
     h.on = h.awaiting = false;
     h.current = cal::Calibration{};
     const CommonOptions& o = runtime.o;
@@ -196,6 +204,7 @@ void calibrate_disk_tier(Runtime& runtime) {
     r.bounds.max_bytes = std::min<uint64_t>(r.bounds.max_bytes, (uint64_t) std::max<int64_t>(o.conversation_cache_disk_mib, 0) << 20);
     h.current = cal::calibrate(h.cache_dir, r);
     h.on = true;
+    apply(runtime);
     // the model's figure comes after READY; the line waits for it when the disk was measured
     h.awaiting = h.current.rates.disk_measured && !h.current.rates.prefill_measured;
     if (!h.awaiting) announce(h.current);
@@ -253,6 +262,7 @@ void probe_prefill_at_start(Runtime& runtime) {
             case cal::PrefillProbe::Outcome::Disabled: h.current.reason = cal::Reason::PrefillDisabled; break;
         }
         if (p.outcome != cal::PrefillProbe::Outcome::Measured) h.current.detail = p.detail;
+        apply(runtime);
     }
     announce(h.current);
 }
@@ -267,6 +277,7 @@ void calibration_note_restore(uint64_t image_bytes, double read_ms, double resto
     const double mean = h.current.rates.restore_overhead_measured ? 0.5 * (h.current.rates.restore_overhead_s + one) : one;
     h.current = cal::with_restore_overhead(h.current, h.request, mean);
     keep();
+    if (h.runtime) apply(*h.runtime);
     if (moved(before, h.current) || !before.rates.restore_overhead_measured) announce(h.current);
 }
 
