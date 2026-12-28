@@ -18,6 +18,7 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++g_failures;
 }
+void check(bool ok, const std::string& what) { check(ok, what.c_str()); }
 
 constexpr int64_t kSink = mg::kQuarkSink, kLag = mg::kQuarkLag, kBlock = mg::kQuarkBlock;
 
@@ -61,6 +62,20 @@ int main() {
     // the unsealed tail must hold every position past the sealed extent: the candidate's dense cap carries the lag,
     // two prompt chunks and a block beyond the sink, so a slot that seals in step never has a live cell overwritten
     check(mg::kQuarkDenseCells - kSink >= kLag + kBlock, "the dense tail is longer than the lag plus a block");
+    // a batch window's per-slot seal runs at the request's own pos + n_tokens before that window is written: the seal
+    // stays behind the written head for every window the engine supports, because a target crosses into unwritten
+    // cells only at a window of 224 rows (pos + n - lag reaching pos + 16), and the widest batch window is 64 rows
+    // (kBatchRows, spec lookup included), refused past the model's verify rows.
+    for (const int64_t pos : {int64_t{kSink}, int64_t{400}, int64_t{3000}, int64_t{8000}}) {
+        for (const int64_t n : {int64_t{1}, int64_t{8}, int64_t{16}, int64_t{32}, int64_t{64}}) {
+            check(mg::quark_seal_end(pos + n) <= pos,
+                  "a window of " + std::to_string(n) + " rows at " + std::to_string(pos) +
+                      " seals nothing past its own written head");
+        }
+    }
+    constexpr int64_t kCrossingRows = mg::kQuarkLag + mg::kQuarkBlock;   // 224: the window width a crossing would need
+    check(mg::kBatchRows < kCrossingRows, "the widest batch window (64 rows) is below the crossing window (224)");
+    check(mg::quark_seal_end(400 + kCrossingRows) > 400, "a 224-row window would cross (and none is supported)");
     std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
 }
