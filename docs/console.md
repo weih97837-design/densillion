@@ -22,8 +22,7 @@ the icons: Chat, Share, the cogwheel and the `...` menu.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
-The footer has the totals (below) and a heart that opens Support Basalt: the project's sponsorship links, and a community
-benchmark run as the way to help without money. It never opens by itself.
+The footer has the totals (below).
 
 ## The chat
 

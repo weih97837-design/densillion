@@ -73,9 +73,8 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
   2. Review the file. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community`.
   3. Commit the new or changed file.
   4. Open a pull request; the `community` workflow runs the same check.
-  5. Once merged, the row appears on the [runs page](https://basaltllm.com/community/).
+  5. Once merged, the row appears on the upstream runs page.
 - Any Blackwell (sm_120) machine with spare hours helps, also with a few hours of remote access. Bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
-- If you like Basalt, you can also leave a tip on [GitHub Sponsors](https://github.com/sponsors/jesdga95), [Ko-fi](https://ko-fi.com/jesdga) or [PayPal](https://paypal.me/jesdga). It helps with tokens and hardware to test on.
 
 ## License
 
