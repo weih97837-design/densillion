@@ -1,5 +1,6 @@
 // tests/core/conversation_store_write_cases.cpp - conversation_store_test cases for the writers: queued and streamed writes,
-// failures, the budget and the same name written again.
+// failures, the budget, the same name written again, and a whole-image layer (the QuarkKV conversation image) served at
+// its full extent only.
 #include "conversation_store_fixture.hpp"
 #include "../../src/core/conversation_store_format.hpp"
 
@@ -747,6 +748,119 @@ void interrupted_write(const std::string& dir, uint64_t id) {
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, x.kv));
         remove_dir(dir);
     }
+}
+
+// The QuarkKV conversation image as museglimmer parks it: page_size 1, a 16-byte sealed-extent header as k_scale,
+// block-packed K records, a sink-plus-tail dense V — no buffer a bytes-per-cell scale divides. Its full extent reads
+// back byte for byte from the write queue, from the files and after a restart, whole and with the K/V read through
+// their sink; a prefix of it is refused, the conversation staying stored, and a cell-cut layer beside it keeps
+// cutting. A second slot's conversation lives beside it.
+void whole_layer_kv(const std::string& dir, uint64_t id) {
+    std::string err;
+    constexpr int64_t kCells = 20000, kSink = 128, kTail = 3007;
+    std::vector<int32_t> ids((size_t) kCells);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 17 + 3);
+    constexpr int64_t kMoreCells = kCells + 3000;
+    std::vector<int32_t> more((size_t) kMoreCells);
+    for (size_t i = 0; i < more.size(); ++i) more[i] = (int32_t) (i * 13 + 91);
+    const auto quark = [&] {
+        ConversationKv k;
+        k.format = 0x514701;   // museglimmer's native QuarkKV image
+        k.page_size = 1;
+        k.cells = kCells;
+        k.heads = 2;
+        k.head_dim = 128;
+        k.pooled_rows = 0;
+        fill(k.k_scale, 16);                      // the sealed extent the restore lands
+        fill(k.k, (size_t) (41 * 2 * 330));       // the sealed blocks' records
+        fill(k.v, (size_t) (kSink + kTail) * 512);
+        fill(k.v_scale, (size_t) (kSink + kTail) * 512);
+        return k;
+    };
+    const SavedConversation one = [&] {
+        SavedConversation s;
+        s.live = state(ids, ids.size());
+        for (const size_t c : {size_t(2048), size_t(8192)}) s.checkpoints.push_back(state(ids, c));
+        s.kv.push_back(quark());
+        s.kv.push_back(kv_layer(kCells, false));   // a cell-cut layer beside the whole one
+        return s;
+    }();
+    SavedConversation two;
+    two.live = state(more, more.size());
+    two.checkpoints.push_back(state(more, 9000));
+    two.kv.push_back([&] {
+        ConversationKv k = quark();
+        k.cells = kMoreCells;
+        fill(k.k_scale, 16);
+        fill(k.k, (size_t) (58 * 2 * 330));
+        fill(k.v, (size_t) (kSink + 4800) * 512);
+        fill(k.v_scale, (size_t) (kSink + 4800) * 512);
+        return k;
+    }());
+    two.kv.push_back(kv_layer(kMoreCells, false));
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(st.put(SavedConversation(one), 1ull << 30));
+        const std::vector<int32_t> p = prompt_at(ids, ids.size());
+        const auto m = st.best(p.data(), p.size(), {}, 0);
+        CHECK(m.tokens == kCells);
+        // a prefix of the whole layer, while the write is still queued: refused, the conversation staying
+        std::vector<int32_t> q(ids.begin(), ids.begin() + 8600);
+        q.push_back(-5);
+        const auto cut = st.best(q.data(), q.size(), {}, 0);
+        CHECK(cut.tokens == 8192);
+        SavedConversation no;
+        const size_t dropped0 = st.stats().dropped;
+        CHECK(!st.load(cut, no, err) && err.find("do not serve a prefix") != std::string::npos);
+        CHECK(st.stats().dropped == dropped0 && st.holds(one.live.ids, one.live.imgs, one.adapter));
+        // the full extent, still queued: byte for byte
+        SavedConversation got;
+        CHECK(st.load(m, got, err) && same_kv(got.kv, one.kv));
+        check_kv_read(st, m);
+        st.flush();
+        CHECK(st.stats().written == 1);
+        // from the files: the whole layers' own bytes, never the floored rates' scale
+        SavedConversation got2;
+        CHECK(st.load(m, got2, err) && same_kv(got2.kv, one.kv));
+        CHECK(got2.kv.front().k_scale.size() == 16 && got2.kv.front().k.size() == one.kv.front().k.size());
+        check_kv_read(st, m);
+        // the prefix from the files: refused again, the conversation staying stored
+        err.clear();
+        CHECK(!st.load(cut, no, err) && err.find("do not serve a prefix") != std::string::npos);
+        CHECK(st.stats().dropped == dropped0 && st.holds(one.live.ids, one.live.imgs, one.adapter));
+        // a second slot's conversation, longer: both read back, each its own
+        CHECK(st.put(SavedConversation(two), 1ull << 30));
+        st.flush();
+        const std::vector<int32_t> pm = prompt_at(more, more.size());
+        const auto mm = st.best(pm.data(), pm.size(), {}, 0);
+        CHECK(mm.tokens == kMoreCells);
+        SavedConversation got3;
+        CHECK(st.load(mm, got3, err) && same_kv(got3.kv, two.kv));
+        CHECK(st.load(m, got, err) && same_kv(got.kv, one.kv));
+    }
+    {
+        // after a restart: the same byte for byte, the prefix still refused
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(st.stats().files == 2);
+        const std::vector<int32_t> p = prompt_at(ids, ids.size());
+        const auto m = st.best(p.data(), p.size(), {}, 0);
+        CHECK(m.tokens == kCells);
+        SavedConversation got;
+        CHECK(st.load(m, got, err) && same_kv(got.kv, one.kv));
+        std::vector<int32_t> q(ids.begin(), ids.begin() + 8600);
+        q.push_back(-5);
+        const auto cut = st.best(q.data(), q.size(), {}, 0);
+        SavedConversation no;
+        CHECK(cut.tokens == 8192 && !st.load(cut, no, err));
+        CHECK(st.holds(one.live.ids, one.live.imgs, one.adapter));
+        const std::vector<int32_t> pm = prompt_at(more, more.size());
+        const auto mm = st.best(pm.data(), pm.size(), {}, 0);
+        CHECK(mm.tokens == kMoreCells);
+        CHECK(st.load(mm, got, err) && same_kv(got.kv, two.kv));
+    }
+    remove_dir(dir);
 }
 
 #include "conversation_store_hash_cases.inc"

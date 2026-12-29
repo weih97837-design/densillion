@@ -560,6 +560,7 @@ int main() {
     xxh64_and_parallel_hash_parity();
     write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
+    whole_layer_kv(dir + "-quark", id);
     put_room_names_the_check(dir + "-room", id);
     read_without_buffers(dir + "-buffers", id);
     bad_block_after_its_reader_left(dir + "-reader-left", id);

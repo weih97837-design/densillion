@@ -554,6 +554,11 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < n_ids ||
             (kv.pooled_rows > 0 && kv.pooled_rows < n_ids / ib))
             blocky = false;
+        // a layer whose buffers do not divide into their extent is one whole unit (a sealed-block image's
+        // records and header): recorded, so a read serves its full extent byte for byte and refuses a prefix
+        rates[i].whole = !(cuts_by_units(kv.parts[0].size, kv.cells) && cuts_by_units(kv.parts[1].size, kv.cells) &&
+                           cuts_by_units(kv.parts[2].size, kv.cells) && cuts_by_units(kv.parts[3].size, kv.cells) &&
+                           cuts_by_units(kv.parts[4].size, kv.pooled_rows));
     }
     const int64_t nb = blocky ? n_ids / kBlockCells : 0;
     const int64_t tail_from = nb * kBlockCells;
@@ -768,6 +773,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         for (int k = 0; k < 4; ++k) r.meta[k] = (int64_t) rates[i].cell[k];
         r.meta[4] = (int64_t) rates[i].row;
         r.meta[5] = kv.cells;
+        r.meta[6] = rates[i].whole ? 1 : 0;
         for (int k = 0; k < 5; ++k) {
             const ConversationBytes& buf = kv.parts[(size_t) k];
             // with no blocks the rates are not needed: the whole buffer is the tail

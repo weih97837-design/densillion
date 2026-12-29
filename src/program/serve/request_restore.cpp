@@ -415,8 +415,8 @@ Flow Request::restore() {
                                   : basalt::core::conversation_refusal(why).c_str());
         } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
             incoming_kv.reset();
-            basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
-                              "dropped", de.c_str());
+            // a fault drops the files it named; a refusal (a whole-image layer's prefix, say) keeps the conversation
+            basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s)", de.c_str());
         } else {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             disk_read_ms = ms;   // the file read's own time, and the image's bytes: the disk tier's calibration reports the one and prices the other

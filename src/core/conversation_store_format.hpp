@@ -257,10 +257,12 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
 Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts, uint64_t& bytes_read,
                 std::string& error, size_t& bad_file, std::vector<std::unique_ptr<Aligned>>& bufs);
 
-// the K/V shapes a conversation file records: a layer's bytes per cell (k, v and their scales) and per pooled row
+// the K/V shapes a conversation file records: a layer's bytes per cell (k, v and their scales) and per pooled row,
+// and whether the layer cuts cell-wise at all
 struct Rate {
     uint64_t cell[4] = {0, 0, 0, 0};
     uint64_t row = 0;
+    bool whole = false;
 };
 
 // Name parts: `<16 hex>-<16 hex>.bcs` a conversation, `<16 hex>-b<16 hex>.bcs` a block, `-s` a state.
@@ -291,6 +293,14 @@ inline uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cel
     if (kind == kPooled) return stored_rows > 0 && rows > 0 ? stored / (uint64_t) stored_rows * (uint64_t) rows : 0;
     if (stored_cells <= 0) return 0;
     return stored / (uint64_t) stored_cells * (uint64_t) cells;
+}
+
+// Whether a buffer of `whole` bytes cuts into `units` extents (cells, or pooled rows) at all: a rate is bytes
+// per unit floored, so a buffer that does not divide into the extent is one whole unit — a sealed-block
+// image's records and its header, say. Such a layer is stored and read whole: a read of it below its full
+// extent is refused rather than scaled, and its full extent reads byte for byte. No extent cuts only nothing.
+inline bool cuts_by_units(uint64_t whole, int64_t units) {
+    return units > 0 ? whole / (uint64_t) units * (uint64_t) units == whole : whole == 0;
 }
 
 }  // namespace conversation_store_format

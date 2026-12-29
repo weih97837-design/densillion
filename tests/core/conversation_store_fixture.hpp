@@ -391,6 +391,7 @@ void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);
 void compressed_rows(const std::string& dir);
 void fp16_pooled_rows(const std::string& dir);
+void whole_layer_kv(const std::string& dir, uint64_t id);
 // the reserve container wired for real (small sizes): write/read, evict and reuse, restart, plain beside it,
 // the refusals, two holders, two directories, the effective directory, a read pinning its region
 void reserve_write_load(const std::string& dir, uint64_t id);

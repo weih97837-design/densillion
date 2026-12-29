@@ -171,6 +171,44 @@ void run_head(int64_t context, int64_t head, const std::vector<int64_t>& checkpo
     }
 }
 
+// two slots park and resume in turn, as serve's conversation cache does: each restore lands its own sealed extent
+// and decodes on from it, a re-park after the ring has moved on is predicted unsaveable instead of attempted, and
+// the slots' images stay distinct
+void run_two_slots(int64_t context) {
+    Mock a(context), b(context);
+    const int64_t head_a = 9000, head_b = 42000;
+    for (int64_t at = 0; at < head_a; at += 4096)
+        check(a.advance(at, (int) std::min<int64_t>(4096, head_a - at)), "slot a's prompt advance");
+    for (int64_t at = 0; at < head_b; at += 4096)
+        check(b.advance(at, (int) std::min<int64_t>(4096, head_b - at)), "slot b's prompt advance");
+    ImageBytes pa, pb;
+    check(save_mock(a, head_a, pa), "slot a parks at its head");
+    check(save_mock(b, head_b, pb), "slot b parks at its head");
+    // slot a resumes: its image lands, and decode advances on from the restored sealed extent
+    check(restore_mock(pa, head_a, a), "slot a's parked image restores");
+    for (int i = 0; i < 4 && head_a + 4096 * (i + 1) <= context; ++i) {
+        const int64_t at = head_a + 4096 * i;
+        const int64_t n = std::min<int64_t>(4096, context - at);
+        check(a.advance(at, (int) n), "slot a decodes on after its restore");
+    }
+    ImageBytes pa2;
+    check(save_mock(a, head_a + 16384, pa2), "slot a parks again after decoding on");
+    // slot b runs on past its ring's oldest cell: its older checkpoint is gone, and the prediction says so
+    check(b.advance(head_b + b.cap - kSink, 0), "slot b advances past its dense ring's oldest cell");
+    ImageBytes stale = pb;
+    check(!save_mock(b, head_b, stale), "slot b's older checkpoint is refused, not mis-saved");
+    check(!mg::quark_image_saveable(b.done, b.dense_from, head_b, b.cap), "the refusal is the prediction");
+    check(stale.sealed_k == pb.sealed_k && stale.dense_k == pb.dense_k, "the refused save left the park as it was");
+    // each slot's image restores into its own session, distinct, and re-saves byte for byte
+    Mock ra(context), rb(context);
+    check(restore_mock(pa2, head_a + 16384, ra), "slot a's later image restores");
+    check(restore_mock(pb, head_b, rb), "slot b's image restores, distinct from slot a's");
+    ImageBytes rb2;
+    check(save_mock(rb, head_b, rb2) && rb2.sealed_k == pb.sealed_k && rb2.dense_k == pb.dense_k &&
+              rb2.dense_v == pb.dense_v,
+          "slot b's image re-saves byte for byte after its restore");
+}
+
 }  // namespace
 
 int main() {
@@ -194,6 +232,7 @@ int main() {
     run_head(262144, 10000, {128, 1000, 4096, 8192, 10000 - 8192, 10000 - 8208, 10000 - 8416, 10000});
     run_head(262144, 183529, {163840, 180224, 183529 - 8192, 183529 - 8208, 183529 - 8416, 183529});
     run_head(2048, 1900, {128, 336, 1900});
+    run_two_slots(262144);
 
     std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
