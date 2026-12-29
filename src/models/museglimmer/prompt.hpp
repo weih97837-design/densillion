@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/kernels/stq_dense.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
@@ -173,6 +174,8 @@ private:
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
+    cudaEvent_t pace_start_[2] = {};   // the same slices' starts, timed only under BASALT_BESIDE_DIAG / _TIME_BUDGET
+    model::BesideTimeBudget beside_budget_;   // learned 100 ms slice cap; unused unless BASALT_BESIDE_TIME_BUDGET=1
     cudaStream_t beside_ = nullptr;
     cudaStream_t kv_copy_ = nullptr;   // async raw host-VMM prefix prefetch during prefill
     cudaEvent_t kv_ready_ = nullptr, kv_done_ = nullptr;

@@ -17,6 +17,7 @@
 #include "models/museglimmer/split_blas.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -134,6 +135,8 @@ void PromptPath::free_kv_prefetch() {
 PromptPath::~PromptPath() {
     for (cudaEvent_t e : {pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : {pace_start_[0], pace_start_[1]})
+        if (e) cudaEventDestroy(e);
     free_kv_prefetch();
     if (kv_ready_) cudaEventDestroy(kv_ready_);
     if (kv_done_) cudaEventDestroy(kv_done_);
@@ -155,7 +158,9 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreate(&pace_start_[0]) != cudaSuccess ||
+        cudaEventCreate(&pace_start_[1]) != cudaSuccess) {
         cudaGetLastError();
         err = "out of memory for the prompt path's staging";
         return false;
@@ -503,11 +508,42 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     };
     if (use_kv_prefetch) start_prefetch(next_global(l0));
     constexpr int kSlice = 2;
+    const bool budget_on = model::beside_time_budget_enabled();
+    const bool diag_on = model::beside_diag_enabled();
+    const auto chunk_t0 = diag_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    int slice_idx = -1;   // paced slices in order; slot = slice_idx % 2, as before (two in flight)
+    int next_boundary = ((l0 + kSlice - 1) / kSlice) * kSlice;   // first even layer >= l0: the first paced take
+    int64_t prev_cost[2] = {0, 0};
+    int prev_layers[2] = {0, 0};
+    float slice_ms_ = 0;
     for (int l = l0; l < l1; ++l) {
-        if (paced && l % kSlice == 0) {
-            const int i = l / kSlice;
-            if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
-            model::beside_take(model::beside_slice_cost(rows, std::min(kSlice, l1 - l), g.n_layers, pos0));
+        if (paced && l == next_boundary) {
+            ++slice_idx;
+            const int slice_layers = budget_on ? beside_budget_.max_slice_layers(std::min(kSlice, l1 - l))
+                                               : std::min(kSlice, l1 - l);
+            if (slice_idx >= 2) {
+                cudaEventSynchronize(pace_[slice_idx % 2]);
+                if (diag_on && cudaEventElapsedTime(&slice_ms_, pace_start_[slice_idx % 2], pace_[slice_idx % 2]) ==
+                                   cudaSuccess) {
+                    // The slice two back is complete: its GPU time against the credit it was charged.
+                    const int64_t us = (int64_t) std::llround(slice_ms_ * 1000.0);
+                    const int64_t predicted = beside_budget_.predicted_us(prev_layers[slice_idx % 2]);
+                    if (us > 0) {
+                        basalt::log::info("basalt museglimmer",
+                                          "beside-diag slice layers=%d rows=%d pos=%lld credit_cost=%lld measured_us=%lld "
+                                          "predicted_us=%lld",
+                                          prev_layers[slice_idx % 2], rows, (long long) pos0,
+                                          (long long) prev_cost[slice_idx % 2], (long long) us, (long long) predicted);
+                        beside_budget_.observe_slice(us, prev_layers[slice_idx % 2], rows);
+                    }
+                }
+            }
+            const int64_t cost = model::beside_slice_cost(rows, slice_layers, g.n_layers, pos0);
+            model::beside_take(cost);
+            if (diag_on) cudaEventRecord(pace_start_[slice_idx % 2], st);
+            prev_cost[slice_idx % 2] = cost;
+            prev_layers[slice_idx % 2] = slice_layers;
+            next_boundary = l + slice_layers;
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
@@ -529,7 +565,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         if (cut_last && l + 1 == l1) {
-            if (paced) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+            if (paced) cudaEventRecord(pace_[(slice_idx >= 0 ? slice_idx : l / kSlice) % 2], st);
             break;
         }
         AttnPrompt a;
@@ -655,7 +691,18 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 if (tap_fused && j == tap_j) project_tap(j, rows - tap_row0, dacc_, st, tap_row0);
                 else drafter_tap(j, x_, rows, st, tap_row0);
             }
-        if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+        if (paced && slice_idx >= 0 && (l + 1 == next_boundary || l + 1 == l1))
+            cudaEventRecord(pace_[slice_idx % 2], st);
+    }
+    if (diag_on) {
+        const int64_t host_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - chunk_t0).count();
+        basalt::log::info("basalt museglimmer",
+                          "beside-diag chunk rows=%d pos=%lld l0=%d l1=%d paced=%d host_span_us=%lld budget_samples=%lld "
+                          "us_per_layer=%lld us_per_token=%lld",
+                          rows, (long long) pos0, l0, l1, (int) paced, (long long) host_us,
+                          (long long) beside_budget_.samples, (long long) beside_budget_.us_per_layer,
+                          (long long) beside_budget_.us_per_token);
     }
 }
 

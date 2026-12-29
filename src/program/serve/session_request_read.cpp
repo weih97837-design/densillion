@@ -808,6 +808,10 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
             baseline_round_us = basalt::model::beside_update_round_us(baseline_round_us, round_us);
             last_round = t1;
             basalt::model::beside_grant(share());
+            if (basalt::model::beside_diag_enabled())
+                basalt::log::info("basalt serve", "beside-diag round rows=%lld round_us=%lld baseline_us=%lld share=%lld",
+                                  (long long) rt_.last_round_rows, (long long) round_us, (long long) baseline_round_us,
+                                  (long long) s);
             basalt::core::progress_beat();
         } else {
             unpaced.store(true, std::memory_order_release);   // nothing decodes: the chunk runs on unpaced

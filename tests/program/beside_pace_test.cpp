@@ -215,6 +215,76 @@ void test_concurrent_pacing_and_yield_isolation() {
     reset_beside_state();
 }
 
+void test_time_budget() {
+    using basalt::model::BesideTimeBudget;
+    using basalt::model::kBudgetStepTokens;
+    using basalt::model::kChunkShareUs;
+
+    // No sample yet: fall back to the caller's cap (the pre-learner behaviour).
+    BesideTimeBudget fresh;
+    check(fresh.max_slice_layers(2) == 2, "unlearned budget keeps the default 2-layer slice");
+    check(fresh.max_tokens(4096) == 4096, "unlearned budget keeps the caller's token cap");
+    check(fresh.predicted_us(2) == 0, "unlearned budget predicts nothing");
+
+    // A 40 ms/layer slice: two layers predict 80 ms and fit the 100 ms share.
+    BesideTimeBudget fast;
+    fast.observe_slice(80000, 2, 2048);
+    check(fast.us_per_layer == 40000 && fast.us_per_token == 39, "first sample sets the learned rates directly");
+    check(fast.max_slice_layers(2) == 2, "80 ms predicted slice fits the 100 ms share");
+    check(fast.max_tokens(4096) == 2560, "token cap rounds down to a 128 step inside the share");
+    check(fast.max_tokens(100) == 100, "token cap never exceeds what remains");
+
+    // A 60 ms/layer slice: two layers predict 120 ms, so the learner drops to one layer (the minimum).
+    BesideTimeBudget slow;
+    slow.observe_slice(120000, 2, 2048);
+    check(slow.max_slice_layers(2) == 1, "120 ms predicted slice drops to the one-layer minimum");
+    check(slow.max_tokens(4096) == 1664, "slow token rate caps at 13 steps inside the share");
+    check(slow.max_tokens(64) == 64, "a remainder below one step is taken as-is");
+    // A rate slower than one token per 128 steps still keeps exactly one step.
+    BesideTimeBudget glacial;
+    glacial.observe_slice(200000, 1, 128);   // 1562 us/token: 100 ms buys 64 tokens, below one step
+    check(glacial.max_tokens(4096) == 128, "very slow rate keeps at least one 128-token step");
+
+    // EWMA: one contention spike moves the rate by at most a quarter.
+    BesideTimeBudget damped;
+    damped.observe_slice(40000, 1, 1024);
+    damped.observe_slice(120000, 1, 1024);
+    check(damped.us_per_layer == 60000, "spike raises the rate by one quarter, not to the spike");
+    // A faster sample pulls the rate back toward it.
+    damped.observe_slice(20000, 1, 1024);
+    check(damped.us_per_layer == 50000, "faster sample pulls the rate back by one quarter");
+    // Degenerate observations are ignored.
+    const int64_t before = damped.us_per_layer;
+    damped.observe_slice(0, 2, 2048);
+    damped.observe_slice(50000, 0, 2048);
+    check(damped.us_per_layer == before && damped.samples == 3, "zero-time or zero-layer observations are ignored");
+    check(kChunkShareUs == 100000 && kBudgetStepTokens == 128, "share is 100 ms in 128-token steps");
+}
+
+void test_pick_policy() {
+    using basalt::model::BesideCandidate;
+    using basalt::model::BesidePickState;
+    using basalt::model::kBudgetGuaranteeEvery;
+
+    check(kBudgetGuaranteeEvery == 4, "oldest guarantee lands every 4th pick");
+
+    BesidePickState st;
+    check(st.pick({}) == -1, "empty queue has no pick");
+    // Shortest remaining first, ties toward the earlier arrival.
+    check(st.pick({{100, 0, 0}, {50, 0, 1}, {50, 0, 2}}) == 1, "shortest remaining wins, earliest seq breaks the tie");
+    check(st.pick({{100, 5, 0}, {50, 0, 1}}) == 1, "second pick is still shortest-first");
+    check(st.pick({{100, 6, 0}, {50, 0, 1}}) == 1, "third pick is still shortest-first");
+    // The 4th pick guarantees the oldest even though it is the longest.
+    check(st.pick({{100, 7, 0}, {50, 0, 1}}) == 0, "every 4th pick guarantees the oldest");
+    check(st.pick({{100, 8, 0}, {50, 0, 1}}) == 1, "guarantee resets and shortest-first resumes");
+    // Oldest tie: earliest arrival wins the guarantee.
+    BesidePickState st2;
+    (void) st2.pick({{10, 0, 0}, {20, 0, 1}});
+    (void) st2.pick({{10, 0, 0}, {20, 0, 1}});
+    (void) st2.pick({{10, 0, 0}, {20, 0, 1}});
+    check(st2.pick({{30, 9, 2}, {30, 9, 1}}) == 1, "oldest guarantee breaks age ties by arrival order");
+}
+
 }  // namespace
 
 int main() {
@@ -222,6 +292,8 @@ int main() {
     test_slice_cost();
     test_credit_refill_and_cap();
     test_wait_budget_and_round_trigger();
+    test_time_budget();
+    test_pick_policy();
     test_concurrent_pacing_and_yield_isolation();
     std::printf("beside_pace_test: %d checks passed\n", checks);
     return 0;
