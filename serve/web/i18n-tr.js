@@ -355,7 +355,6 @@ window.BASALT_LOCALES.tr = {
   "topbar.address": "Adres",
   "topbar.copyAddress": "Adresi kopyala",
   "topbar.copyModelTitle": "Model adını kopyala",
-  "topbar.copyBuild": "Sürümü ve commit'i kopyala",
   "topbar.language": "Dil",
   "topbar.buddy": "Salty'yi göster",
   "topbar.sleepModel": "Uykuya al",

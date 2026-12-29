@@ -355,7 +355,6 @@ window.BASALT_LOCALES.ko = {
   "topbar.address": "주소",
   "topbar.copyAddress": "주소 복사",
   "topbar.copyModelTitle": "모델 이름 복사",
-  "topbar.copyBuild": "버전과 커밋 복사",
   "topbar.language": "언어",
   "topbar.buddy": "Salty 표시",
   "topbar.sleepModel": "절전",

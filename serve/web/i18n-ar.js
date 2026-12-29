@@ -355,7 +355,6 @@ window.BASALT_LOCALES.ar = {
   "topbar.address": "العنوان",
   "topbar.copyAddress": "نسخ العنوان",
   "topbar.copyModelTitle": "نسخ اسم النموذج",
-  "topbar.copyBuild": "نسخ الإصدار والإيداع",
   "topbar.language": "اللغة",
   "topbar.buddy": "إظهار Salty",
   "topbar.sleepModel": "سكون",

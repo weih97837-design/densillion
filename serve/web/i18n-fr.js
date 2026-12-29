@@ -355,7 +355,6 @@ window.BASALT_LOCALES.fr = {
   "topbar.address": "Adresse",
   "topbar.copyAddress": "Copier l'adresse",
   "topbar.copyModelTitle": "Copier le nom du modèle",
-  "topbar.copyBuild": "Copier la version et le commit",
   "topbar.language": "Langue",
   "topbar.buddy": "Afficher Salty",
   "topbar.sleepModel": "Mettre en veille",

@@ -6,7 +6,8 @@
    when it is hidden: its polling, streams, timers and key handlers live between the two. The one state stream belongs to the shell;
    it hands each state to the view on screen. */
 const BTShell = (function () {
-  const VIEWS = { console: { path: "./", title: () => "Densillion" }, requests: { path: "api-monitor", title: () => BTI18N.t("static.monitor.basaltRequests") } };
+  const VIEWS = { console: { path: "./" }, requests: { path: "api-monitor" } };   // the tab's title is just the name, in every view
+  const TITLE = "Densillion";
   const parts = name => [document.getElementById("view-" + name), document.getElementById("foot-" + name)];
   let current = null, connect = null;
 
@@ -20,7 +21,7 @@ const BTShell = (function () {
     for (const other of Object.keys(VIEWS)) if (other !== name) parts(other).forEach(el => { el.hidden = true; });
     current = name;
     parts(name).forEach(el => { el.hidden = false; });     // shown first: a view measures itself in start()
-    document.title = VIEWS[name].title();
+    document.title = TITLE;
     BTBar.setPage(name);
     BTViews[name].start();
     if (focus) parts(name)[0].focus({ preventScroll: true });
@@ -39,8 +40,8 @@ const BTShell = (function () {
     show(name, true);
   }
 
-  // a language switch: the page title is the shell's; each view and the bar redraw themselves from their own subscriptions
-  BTI18N.onChange(() => { if (current) document.title = VIEWS[current].title(); });
+  // a language switch: the title doesn't move; each view and the bar redraw themselves from their own subscriptions
+  BTI18N.onChange(() => { if (current) document.title = TITLE; });
 
   function init() {
     BTBar.init(document.getElementById("top"), viewOf(location.pathname));

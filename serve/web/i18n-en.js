@@ -355,7 +355,6 @@ window.BASALT_LOCALES.en = {
   "topbar.address": "Address",
   "topbar.copyAddress": "Copy address",
   "topbar.copyModelTitle": "Copy model name",
-  "topbar.copyBuild": "Copy version and commit",
   "topbar.language": "Language",
   "topbar.buddy": "Show Salty",
   "topbar.sleepModel": "Sleep",
