@@ -247,16 +247,27 @@ function lastList(reqs, best) {
     + (bd ? `<div title="${esc(BTI18N.t('requests.bestDecodeTitle', { id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }))}"><dt>${esc(BTI18N.t('requests.decode'))}</dt><dd>${fmt(bd.tok_s, 1)} tok/s</dd></div>` : kv(BTI18N.t('requests.decode'), "-"))
     + (bp ? `<div title="${esc(BTI18N.t('requests.bestPrefillTitle', { id: bp.id, tokens: fmt(bp.read_tokens), time: clock(bp.time * 1000) }) + (bp.recent ? `, ${esc(BTI18N.t('requests.fastestRecent'))}` : ""))}"><dt>${esc(BTI18N.t('requests.prefill'))}</dt><dd>${fmt(bp.tok_s)} tok/s</dd></div>` : kv(BTI18N.t('requests.prefill'), "-")) + `</dl>`;
 }
-function cacheList(conv, live) {
+function cacheList(conv, live, eng) {
   const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv;
   if (!up) return "";
   // an off tier is said, not hidden: the server seeds the configured sizes (0 = that tier off); an engine too old
-  // to seed reports nothing and its figures stand in for the state
-  const ramOff = conv.cache_mib !== undefined && !(conv.cache_mib > 0 && (conv.cache_slots ?? 4) > 0);
+  // to seed reports nothing and its figures stand in for the state.  The engine's own resolved sizes stand over a
+  // silent config: a format that starts a tier by default (32 GiB of page-locked RAM, a 128 GiB disk tier) is on
+  // at those sizes, not off - the INFO line's conversation_cache_mib for the RAM tier, the CONV line's disk_budget
+  // (bytes) for the disk, beside the seeded MiB.
+  const ramMib = num(eng?.conversation_cache_mib) ? eng.conversation_cache_mib
+               : num(conv.cache_mib) ? conv.cache_mib : undefined;
+  const ramOff = ramMib !== undefined ? !(ramMib > 0 && (conv.cache_slots ?? 4) > 0)
+               : conv.cache_mib !== undefined && !(conv.cache_mib > 0 && (conv.cache_slots ?? 4) > 0);
   const diskOn = conv.disk_files !== undefined;
-  // only a seeded zero budget says the tier is off: an engine too old to report a disk figure leaves the tier unknown,
-  // and an unknown tier has no row (the figures above still stand in for whatever it is)
-  const diskOff = conv.disk_mib !== undefined ? conv.disk_mib <= 0 : false;
+  const diskCap = num(conv.disk_budget) && conv.disk_budget > 0 ? conv.disk_budget
+                : num(conv.disk_mib) && conv.disk_mib > 0 ? conv.disk_mib * 1048576 : undefined;
+  // only a zero budget with no resolved one says the tier is off: an engine too old to report a disk figure leaves
+  // the tier unknown, and an unknown tier has no row (the figures above still stand in for whatever it is)
+  const diskOff = diskCap === undefined && conv.disk_mib !== undefined ? conv.disk_mib <= 0 : false;
+  const tierPct = (used, cap) => num(used) && num(cap) && cap > 0 ? Math.round(used / cap * 100) : undefined;
+  const ramBudget = (ramMib !== undefined ? ramMib : (conv.cache_mib || 0)) * 1048576;
+  const ramPct = tierPct(conv.bytes, ramBudget);
   const ram = num(conv.parked) ? conv.parked : 0;
   const diskN = diskOn ? conv.disk_files : 0;
   const refused = num(conv.refused) ? conv.refused : 0;
@@ -275,8 +286,8 @@ function cacheList(conv, live) {
   // the GiB is what the tier's budget is charged, and the K/V retained for the next turn is part of it without being
   // a parked conversation: said on its own row, so an emptied tier does not read as 0 chats holding 0.3 GiB
   let rows = ramOff ? kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.tierOff')), "off")
-                    : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.ramTierLine', {
-                        n: ram, gib: gib(conv.bytes), budget: gib((conv.cache_mib || 0) * 1024 * 1024) })));
+                    : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t(ramPct !== undefined ? 'requests.ramTierLinePct' : 'requests.ramTierLine',
+                        { n: ram, gib: gib(conv.bytes), budget: gib(ramBudget), pct: ramPct })));
   if (!ramOff && retained) rows += kv(esc(BTI18N.t('requests.kvRetained')), esc(BTI18N.t('requests.kvRetainedLine', { gib: gib(retained) })));
   // both tiers' evictions say the same pair: what left the tier, and what of that was lost rather than handed down
   if (evicted || dropped) rows += kv(esc(BTI18N.t('requests.ramEvictions')), esc(BTI18N.t('requests.ramEvictionsLine', { evicted: fmt(evicted), dropped: fmt(dropped) })));
@@ -284,9 +295,11 @@ function cacheList(conv, live) {
   // the GiB beside the budget is the figure the tier's cap is enforced against: disk_bytes counts the conversations
   // queued for the writer too, whose files do not exist yet, so one park in flight read as a tier near its cap while
   // the trim's own figure sat well under it (#2581). An engine too old to report the counted figure keeps its number.
+  const diskUsed = num(conv.disk_counted) ? conv.disk_counted : conv.disk_bytes;
+  const diskPct = tierPct(diskUsed, diskCap);
   rows += diskOff ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.tierOff')), "off")
-                  : diskOn ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', {
-                      n: diskN, gib: gib(num(conv.disk_counted) ? conv.disk_counted : conv.disk_bytes), budget: gib(conv.disk_budget) })))
+                  : diskOn ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t(diskPct !== undefined ? 'requests.diskTierLinePct' : 'requests.diskTierLine',
+                      { n: diskN, gib: gib(diskUsed), budget: gib(diskCap ?? conv.disk_budget), pct: diskPct })))
                            : "";
   if (diskOn) {
     // the tier's own counters, already summed above: what moved, what was lost, and what admission turned away

@@ -122,7 +122,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     slot: Object.values(slotSections(input.slot, [], input.reqs, "full")).join(""),
     card: slotCard(input.slot, [], input.reqs, 100, "full", { draft: true, hit: true, cols: "1fr" }),
     gpu: gpuDetail(input.gpu),
-    cache: input.conv ? cacheList(input.conv, { state: "generation" }) : "",
+    cache: input.conv ? cacheList(input.conv, { state: "generation" }, input.eng) : "",
     split: splitCells([["VRAM", "", 0.9, "t0"], ["CPU", "", 0.1, "t2"]], 10),
     empty: splitCells([["VRAM", "", null, "t0"], ["CPU", "", null, "t2"]], 4),
     down: slotsDown(2),
@@ -151,12 +151,12 @@ class MissingFieldsHide(unittest.TestCase):
         self.slot = {**self.svc.slot_table()[0][0], "is_processing": True, "state": "generation", "generated": 10}
         self.gpu = {k: None for k in GPU_KEYS} | {"index": 0, "mem_used": 1, "mem_total": 2, "pcie_gen": 5, "pcie_width": 16}
 
-    def draw(self, slot, gpu, conv=None):
+    def draw(self, slot, gpu, conv=None, eng=None):
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
             f.write(HARNESS)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
-                           input=json.dumps({"slot": slot, "gpu": gpu, "reqs": [], "conv": conv}),
+                           input=json.dumps({"slot": slot, "gpu": gpu, "reqs": [], "conv": conv, "eng": eng}),
                            capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
@@ -209,6 +209,30 @@ class MissingFieldsHide(unittest.TestCase):
         for renamed in ("Evicted to make room", "Disk losses", "Disk tier eviction"):
             self.assertNotIn(renamed, row)                               # the RAM row is not the disk tier's
 
+    def test_each_tier_line_reads_its_share_of_the_cap(self):
+        """A tier that knows its cap and its occupancy says the share: the RAM tier's `bytes` against its own cap, the
+        disk tier's governed figure against the budget."""
+        conv = {"cache_mib": 12288, "cache_slots": 4, "disk_mib": 131072, "parked": 2, "bytes": 3221225472,
+                "retained": 0, "evictions": 1,
+                "disk_files": 12, "disk_bytes": 136639386976, "disk_counted": 68719476736, "disk_budget": 137438953472}
+        row = self.draw(self.slot, self.gpu, conv)["cache"]
+        self.assertIn("3.0 GiB / 12.0 GiB (25%)", row)                   # `bytes` against the RAM tier's cap
+        self.assertIn("64.0 GiB / 128.0 GiB (50%)", row)                 # disk_counted against the CONV line's budget
+
+    def test_the_engine_default_tiers_stand_over_a_silent_config(self):
+        """A format that starts its tiers by default (32 GiB of page-locked RAM, a 128 GiB disk tier) is on at those
+        sizes even when the server's config never mentions them: the engine's resolved sizes are the caps, not `off`.
+        Without the engine's figures the seeded zeros stand, and a silent config reads as the off tier it asked for."""
+        conv = {"cache_mib": 0, "cache_slots": 4, "disk_mib": 0, "parked": 2, "bytes": 3221225472,
+                "disk_files": 1, "disk_bytes": 1073741824, "disk_counted": 1073741824, "disk_budget": 137438953472}
+        row = self.draw(self.slot, self.gpu, conv, {"conversation_cache_mib": 32768})["cache"]
+        self.assertIn("3.0 GiB / 32.0 GiB (9%)", row)                    # the INFO line's resolved RAM tier
+        self.assertIn("1.0 GiB / 128.0 GiB (1%)", row)                   # the CONV line's disk budget
+        self.assertNotIn('class="off"', row)
+        row = self.draw(self.slot, self.gpu, conv)["cache"]              # no resolved figures: the seeds say
+        self.assertIn('<dt>RAM tier</dt><dd class="off">off</dd>', row)
+        self.assertIn("1.0 GiB / 128.0 GiB", row)                        # the disk budget the CONV line resolved
+
     def test_a_quiet_tier_says_nothing_and_a_counters_row_belongs_to_its_own_tier(self):
         """The panel stays out of the way: every activity row is its tier's own, and a cache that has done nothing
         shows no activity row at all. Only a configured-off tier is said (`off`), never a quiet one."""
@@ -246,12 +270,13 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertIn("<dt>Last restore</dt>", restored)                 # a tier that only ever restored is still active
         for gone in rows:
             self.assertNotIn(gone, restored)
-        # a seeded zero budget is said `off`; a tier the engine never reported is unknown, so it has no row
+        # a seeded zero budget is said `off` (the CONV line carries no resolved budget beside it); a tier the engine
+        # never reported is unknown, so it has no row
         unseeded = self.draw(self.slot, self.gpu, {"cache_mib": 6144, "cache_slots": 4, "parked": 2, "bytes": 5})["cache"]
         self.assertIn("<dt>RAM tier</dt>", unseeded)
         self.assertNotIn("<dt>Disk tier</dt>", unseeded)
         self.assertIn('<dt>Disk tier</dt><dd class="off">',
-                      self.draw(self.slot, self.gpu, {**both_on, "disk_mib": 0})["cache"])
+                      self.draw(self.slot, self.gpu, {**both_on, "disk_mib": 0, "disk_budget": 0})["cache"])
 
     def test_the_expert_map_without_a_per_expert_map_is_the_tier_split(self):
         out = self.draw(self.slot, self.gpu)

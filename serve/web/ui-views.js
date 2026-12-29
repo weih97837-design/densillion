@@ -189,6 +189,31 @@
     );
   }
 
+  // the conversation cache's tier facts, from /metrics' `conversation` (the engine's CONV figures) beside the
+  // configured sizes and the engine's own resolved ones: a format that starts a tier by default (32 GiB of
+  // page-locked RAM, a 128 GiB disk tier) is on at those sizes even when the config never mentions the tier - the
+  // INFO line's conversation_cache_mib for the RAM tier, the CONV line's disk_budget (bytes) for the disk, over the
+  // seeded MiB. A tier whose every figure is missing is unknown: the page says nothing about it.
+  function tierFacts(M) {
+    const conv = obj(M.conversation), eng = obj(M.engine);
+    const ramMib = num(eng.conversation_cache_mib) ?? num(conv.cache_mib);
+    const diskCap = num(conv.disk_budget) && conv.disk_budget > 0 ? conv.disk_budget
+                  : num(conv.disk_mib) && conv.disk_mib > 0 ? conv.disk_mib * 1048576 : null;
+    const diskSeeded = num(conv.disk_mib) != null;
+    return {
+      ramKnown: ramMib != null,
+      ramOff: ramMib != null && !(ramMib > 0 && (num(conv.cache_slots) ?? 4) > 0),
+      ramCap: ramMib != null && ramMib > 0 ? ramMib * 1048576 : null,
+      ramUsed: num(conv.bytes),
+      ramParked: num(conv.parked),
+      diskKnown: conv.disk_files !== undefined || diskCap != null || diskSeeded,
+      diskOff: diskCap == null && diskSeeded ? conv.disk_mib <= 0 : false,
+      diskCap,
+      diskUsed: num(conv.disk_counted) ?? num(conv.disk_bytes),
+      diskFiles: num(conv.disk_files),
+    };
+  }
+
   function memoryPanel(M) {
     const hw = obj(M.hardware);
     const gpus = arr(hw.gpus).map(obj);
@@ -220,32 +245,36 @@
     const p = { total: total, used: used, experts: experts, kv: kv, other: other, free: free,
       split: gpus.some((g) => g.vram_parts != null), hasKv: gpus.some((g) => num(obj(g.vram_parts).kv) != null) };
 
-    const conv = obj(M.conversation);
     const slots = arr(M.slots).map(obj);
     let held = 0;
     for (const s of slots) {
       const u = num(s.ctx_used);
       if (u != null && u > 0) held++;
     }
-    const dc = obj(hw.disk_cache);
+    const dc = tierFacts(M);
 
     let tiers = "";
     if (slots.length) {
       tiers += tier("GPU", UI.fmt(held, 0) + (held === 1 ? " live conversation" : " live conversations"), null, "");
     }
-    if (UI.num(conv.parked) || UI.num(conv.bytes)) {
+    if (dc.ramOff) tiers += tier("RAM", "off", null, "");
+    else if (dc.ramKnown || UI.num(dc.ramParked) || UI.num(dc.ramUsed)) {
       const bits = [];
-      if (UI.num(conv.parked)) bits.push(UI.fmt(conv.parked, 0) + " parked");
-      if (UI.num(conv.bytes)) bits.push(UI.gib(conv.bytes) + " GiB");
-      tiers += tier("RAM", bits.join(" · "), null, "");
+      if (UI.num(dc.ramParked)) bits.push(UI.fmt(dc.ramParked, 0) + " parked");
+      const used = dc.ramUsed ?? 0;
+      const p = pctOf(used, dc.ramCap);
+      bits.push(dc.ramCap != null ? UI.gib(used) + " of " + UI.gib(dc.ramCap) + " GiB · " + UI.fmt(p, 0) + "%"
+                                  : UI.gib(used) + " GiB");
+      tiers += tier("RAM", bits.join(" · "), p, "v-fill-soft");
     }
-    if (UI.num(dc.used) || UI.num(dc.budget)) {
-      const bits = [];
-      if (UI.num(dc.used) && UI.num(dc.budget)) bits.push(UI.gib(dc.used) + " of " + UI.gib(dc.budget) + " GiB");
-      else if (UI.num(dc.used)) bits.push(UI.gib(dc.used) + " GiB");
-      if (UI.num(dc.files)) bits.push(UI.fmt(dc.files, 0) + (dc.files === 1 ? " file" : " files"));
-      if (UI.num(dc.volume_free)) bits.push(UI.gib(dc.volume_free) + " GiB free");
-      tiers += tier("SSD", bits.join(" · "), pctOf(dc.used, dc.budget), "v-fill-soft");
+    if (dc.diskOff) tiers += tier("SSD", "off", null, "");
+    else if (dc.diskKnown) {
+      const used = dc.diskUsed ?? 0;
+      const p = pctOf(used, dc.diskCap);
+      const bits = [dc.diskCap != null ? UI.gib(used) + " of " + UI.gib(dc.diskCap) + " GiB · " + UI.fmt(p, 0) + "%"
+                                       : UI.gib(used) + " GiB"];
+      if (UI.num(dc.diskFiles)) bits.push(UI.fmt(dc.diskFiles, 0) + (dc.diskFiles === 1 ? " file" : " files"));
+      tiers += tier("SSD", bits.join(" · "), p, "v-fill-soft");
     }
     if (!tiers) tiers = '<div class="v-note">No conversation cache</div>';
 
@@ -605,22 +634,25 @@
       (hist.length ? '<div class="v-chart-sm2">' + UI.spark(hist, { max: 10 }) + "</div>" : "");
   }
 
-  function ssdCard(hw) {
-    const dc = obj(hw.disk_cache);
-    if (!UI.num(dc.used) && !UI.num(dc.budget)) {
-      return '<div class="card v-pad"><div class="v-h">SSD conversation cache</div><div class="v-note">No disk cache reported</div>' + diskReads(hw) + "</div>";
+  // the SSD tier of the conversation cache, from /metrics' `conversation` figures (what its budget governs, the
+  // files it keeps) beside its cap; the disk reads beside it stay the telemetry's own
+  function ssdCard(M) {
+    const hw = obj(M.hardware);
+    const dc = tierFacts(M);
+    if (!dc.diskKnown || dc.diskOff) {
+      const word = dc.diskOff ? "off" : "No disk cache reported";
+      return '<div class="card v-pad"><div class="v-h">SSD conversation cache</div><div class="v-note">' + esc(word) + "</div>" + diskReads(hw) + "</div>";
     }
-    const bits = [];
-    if (UI.num(dc.used) && UI.num(dc.budget)) bits.push(UI.gib(dc.used) + " of " + UI.gib(dc.budget) + " GiB used");
-    else if (UI.num(dc.used)) bits.push(UI.gib(dc.used) + " GiB used");
-    if (UI.num(dc.files)) bits.push(UI.fmt(dc.files, 0) + (dc.files === 1 ? " file" : " files"));
-    if (UI.num(dc.volume_free)) bits.push(UI.gib(dc.volume_free) + " GiB free on volume");
-    if (UI.num(dc.volume_total)) bits.push(UI.gib(dc.volume_total) + " GiB volume");
+    const used = dc.diskUsed ?? 0;
+    const p = pctOf(used, dc.diskCap);
+    const bits = [dc.diskCap != null ? UI.gib(used) + " of " + UI.gib(dc.diskCap) + " GiB used · " + UI.fmt(p, 0) + "%"
+                                     : UI.gib(used) + " GiB used"];
+    if (UI.num(dc.diskFiles)) bits.push(UI.fmt(dc.diskFiles, 0) + (dc.diskFiles === 1 ? " file" : " files"));
 
     return (
       '<div class="card v-pad">' +
       '<div class="v-h">SSD conversation cache</div>' +
-      tier("Disk", bits.join(" · "), pctOf(dc.used, dc.budget), "v-fill-soft") +
+      tier("Disk", bits.join(" · "), p, "v-fill-soft") +
       diskReads(hw) +
       "</div>"
     );
@@ -643,7 +675,7 @@
       html += "</div>";
     }
     html += systemCard(hw, engine);
-    html += ssdCard(hw);
+    html += ssdCard(M);
     return html + "</div>";
   }
 
