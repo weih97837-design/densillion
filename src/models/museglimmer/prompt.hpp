@@ -11,6 +11,7 @@
 
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/model/prefill_prof.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
@@ -180,6 +181,56 @@ private:
     // while round-diag is on, so a default run pays only the two event pairs' creation.
     cudaEvent_t diag_slice_start_[2] = {};
     cudaEvent_t diag_slice_end_[2] = {};
+    // Proposal 9: opt-in (BASALT_PREFILL_PROF=1) per-kind timing of forward(). Dedicated timed
+    // events only - never pace_ (DisableTiming by default). Off, every method is a no-op.
+    struct ProfTimer {
+        static constexpr int kPool = 16;  ///< section event pairs; flushed (one sync) when full
+        bool on = false;
+        cudaEvent_t events_[kPool][2] = {};  ///< [slot][start, end]
+        cudaEvent_t total_start_ = nullptr, total_end_ = nullptr;
+        struct Pending {
+            model::PrefillProfCat cat = model::PrefillProfCat::kOther;
+            int slot = -1;
+        };
+        Pending pending_[kPool];
+        int pending_n_ = 0;
+        int next_slot_ = 0;
+        int rows_ = 0;
+        bool create();    ///< creates the timed events; false leaves profiling off, never an init failure
+        void destroy();
+        void flush_pending();  ///< sync the last pending end, read elapsed, hand sections to prefill_prof()
+        void end_section(model::PrefillProfCat cat, int slot, cudaStream_t st);
+        void begin_total(cudaStream_t st, int rows);
+        void end_total(cudaStream_t st, uint64_t layers);  ///< flush, time the total, print on cadence
+        void print_final();                                ///< last snapshot, from the destructor
+        struct Guard {
+            ProfTimer* t = nullptr;
+            model::PrefillProfCat cat = model::PrefillProfCat::kOther;
+            int slot = -1;
+            cudaStream_t stream = nullptr;
+            bool active = false;
+            Guard() = default;
+            ~Guard() {
+                if (active && t) t->end_section(cat, slot, stream);
+            }
+            Guard(const Guard&) = delete;
+            Guard& operator=(const Guard&) = delete;
+            Guard(Guard&& other) noexcept
+                : t(other.t), cat(other.cat), slot(other.slot), stream(other.stream), active(other.active) {
+                other.active = false;
+            }
+            Guard& operator=(Guard&& other) noexcept {
+                if (this != &other) {
+                    if (active && t) t->end_section(cat, slot, stream);
+                    t = other.t, cat = other.cat, slot = other.slot, stream = other.stream, active = other.active;
+                    other.active = false;
+                }
+                return *this;
+            }
+        };
+        Guard section(model::PrefillProfCat cat, cudaStream_t st);
+    };
+    ProfTimer prof_;
     model::BesideTimeBudget beside_budget_;   // learned 100 ms slice cap; unused unless BASALT_BESIDE_TIME_BUDGET=1
     cudaStream_t beside_ = nullptr;
     cudaStream_t kv_copy_ = nullptr;   // async raw host-VMM prefix prefetch during prefill

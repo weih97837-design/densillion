@@ -134,6 +134,9 @@ void PromptPath::free_kv_prefetch() {
 }
 
 PromptPath::~PromptPath() {
+    prof_.flush_pending();
+    prof_.print_final();
+    prof_.destroy();
     for (cudaEvent_t e : {pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : {pace_start_[0], pace_start_[1]})
@@ -173,6 +176,9 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "out of memory for the prompt path's staging";
         return false;
     }
+    // Proposal 9: dedicated timed events for the prefill breakdown, separate from pace_ (untimed by
+    // default). A failure here only disables profiling; it must never fail the prompt path.
+    if (model::prefill_prof_enabled()) prof_.create();
     // Dedicated timed slice events (Proposal 0): separate from pace_, which stays untimed by default.
     if (cudaEventCreate(&diag_slice_start_[0]) != cudaSuccess ||
         cudaEventCreate(&diag_slice_start_[1]) != cudaSuccess ||
@@ -214,6 +220,113 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     }
     return unpark(err);
+}
+
+// ---- Proposal 9 prefill profiling (opt-in, dedicated timed events; never pace_) -------------------------
+
+bool PromptPath::ProfTimer::create() {
+    on = false;
+    for (auto& pair : events_) {
+        if (cudaEventCreate(&pair[0]) != cudaSuccess || cudaEventCreate(&pair[1]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            destroy();
+            return false;
+        }
+    }
+    if (cudaEventCreate(&total_start_) != cudaSuccess || cudaEventCreate(&total_end_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        destroy();
+        return false;
+    }
+    on = true;
+    return true;
+}
+
+void PromptPath::ProfTimer::destroy() {
+    for (auto& pair : events_)
+        for (cudaEvent_t e : pair)
+            if (e) cudaEventDestroy(e);
+    for (auto& pair : events_) pair[0] = pair[1] = nullptr;
+    if (total_start_) cudaEventDestroy(total_start_);
+    if (total_end_) cudaEventDestroy(total_end_);
+    total_start_ = total_end_ = nullptr;
+    on = false;
+    pending_n_ = 0;
+}
+
+PromptPath::ProfTimer::Guard PromptPath::ProfTimer::section(model::PrefillProfCat cat, cudaStream_t st) {
+    Guard g;
+    if (!on) return g;
+    const int slot = next_slot_;
+    next_slot_ = (next_slot_ + 1) % kPool;
+    if (cudaEventRecord(events_[slot][0], st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return g;  // no start: no span is recorded for this section
+    }
+    g.t = this, g.cat = cat, g.slot = slot, g.stream = st, g.active = true;
+    return g;
+}
+
+void PromptPath::ProfTimer::end_section(model::PrefillProfCat cat, int slot, cudaStream_t st) {
+    if (!on || slot < 0) return;
+    if (cudaEventRecord(events_[slot][1], st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    pending_[pending_n_++] = {cat, slot};
+    if (pending_n_ >= kPool) flush_pending();
+}
+
+void PromptPath::ProfTimer::flush_pending() {
+    if (!on || pending_n_ == 0) return;
+    // The last end is last on the stream, so syncing it completes every pending pair.
+    if (cudaEventSynchronize(events_[pending_[pending_n_ - 1].slot][1]) != cudaSuccess) {
+        (void) cudaGetLastError();
+        pending_n_ = 0;
+        return;
+    }
+    for (int i = 0; i < pending_n_; ++i) {
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, events_[pending_[i].slot][0], events_[pending_[i].slot][1]) == cudaSuccess &&
+            ms >= 0)
+            model::prefill_prof().record_section(pending_[i].cat, (uint64_t) std::llround(ms * 1000.0), rows_);
+        else
+            (void) cudaGetLastError();
+    }
+    pending_n_ = 0;
+}
+
+void PromptPath::ProfTimer::begin_total(cudaStream_t st, int rows) {
+    if (!on) return;
+    rows_ = rows;
+    if (cudaEventRecord(total_start_, st) != cudaSuccess) (void) cudaGetLastError();
+}
+
+void PromptPath::ProfTimer::end_total(cudaStream_t st, uint64_t layers) {
+    if (!on) return;
+    flush_pending();
+    if (cudaEventRecord(total_end_, st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (cudaEventSynchronize(total_end_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    float ms = 0;
+    if (cudaEventElapsedTime(&ms, total_start_, total_end_) != cudaSuccess || ms < 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    const uint64_t calls = model::prefill_prof().record_total((uint64_t) std::llround(ms * 1000.0), rows_, layers);
+    if (calls % (uint64_t) model::prefill_prof_every() == 0)
+        for (const std::string& line : model::prefill_prof().describe(false)) basalt::log::info("basalt prefill-prof", "%s", line.c_str());
+}
+
+void PromptPath::ProfTimer::print_final() {
+    if (!on || model::prefill_prof().call_count() == 0) return;
+    for (const std::string& line : model::prefill_prof().describe(true))
+        basalt::log::info("basalt prefill-prof", "%s", line.c_str());
 }
 
 std::span<uint8_t> PromptPath::vision_scratch() const {
@@ -392,14 +505,14 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
             const int n = std::min(slice, rows - t0);
             const float* x = x_ + (size_t) t0 * E;
             float* y = mlp_ + (size_t) t0 * E;
-            stq_rms_norm_f32(x, w.ffn_norm, g.rms_eps, n, (int) E, tmp_, st);
-            stq_prompt_gemm(dense_of(w.stq_gate), tmp_, false, gate, F, n, lsc, st);
-            stq_prompt_gemm(dense_of(w.stq_up), tmp_, false, up, F, n, lsc, st);
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); stq_rms_norm_f32(x, w.ffn_norm, g.rms_eps, n, (int) E, tmp_, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kGateUp, st); stq_prompt_gemm(dense_of(w.stq_gate), tmp_, false, gate, F, n, lsc, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kGateUp, st); stq_prompt_gemm(dense_of(w.stq_up), tmp_, false, up, F, n, lsc, st); }
             const adapter::Step gu[] = {{place_of(l, At::MlpGate), gate, F}, {place_of(l, At::MlpUp), up, F}}, dn{place_of(l, At::Down), y, E};
-            adapter::chunk(*m.adapters(), m.device(), adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st);
-            bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, n, F, F, st);
-            stq_prompt_gemm(dense_of(w.stq_down), gate, false, y, E, n, lsc, st);
-            adapter::chunk(*m.adapters(), m.device(), adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st);
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kOther, st); adapter::chunk(*m.adapters(), m.device(), adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, n, F, F, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kDown, st); stq_prompt_gemm(dense_of(w.stq_down), gate, false, y, E, n, lsc, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kOther, st); adapter::chunk(*m.adapters(), m.device(), adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st); }
         }
         return;
     }
@@ -410,16 +523,16 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
         const int n = std::min(slice, rows - t0);
         const float* x = x_ + (size_t) t0 * E;
         float* y = mlp_ + (size_t) t0 * E;
-        fp4d::rms_norm_quantize_static(x, w.ffn_norm, g.rms_eps, n, E, w.in_gate_up, a4_, gs_, st);
-        fp4d::product(w.gate.w, w.gate.scale, F, E, a4_, gs_, n, gate, F, false, st);
-        fp4d::product(w.up.w, w.up.scale, F, E, a4_, gs_, n, up, F, false, st);
-        stq_rms_norm_f32(x, w.ffn_norm, g.rms_eps, n, (int) E, tmp_, st);
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); fp4d::rms_norm_quantize_static(x, w.ffn_norm, g.rms_eps, n, E, w.in_gate_up, a4_, gs_, st); }
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kGateUp, st); fp4d::product(w.gate.w, w.gate.scale, F, E, a4_, gs_, n, gate, F, false, st); }
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kGateUp, st); fp4d::product(w.up.w, w.up.scale, F, E, a4_, gs_, n, up, F, false, st); }
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); stq_rms_norm_f32(x, w.ffn_norm, g.rms_eps, n, (int) E, tmp_, st); }
         const adapter::Step gu[] = {{place_of(l, At::MlpGate), gate, F}, {place_of(l, At::MlpUp), up, F}}, dn{place_of(l, At::Down), y, E};
-        adapter::chunk(*m.adapters(), m.device(), adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st);
-        bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, n, F, F, st);
-        fp4d::quantize_static(gate, n, F, F, w.in_down, a4d_, gsd_, st);
-        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, n, y, E, false, st);
-        adapter::chunk(*m.adapters(), m.device(), adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st);
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kOther, st); adapter::chunk(*m.adapters(), m.device(), adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st); }
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, n, F, F, st); }
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); fp4d::quantize_static(gate, n, F, F, w.in_down, a4d_, gsd_, st); }
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kDown, st); fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, n, y, E, false, st); }
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kOther, st); adapter::chunk(*m.adapters(), m.device(), adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st); }
     }
 }
 
@@ -431,12 +544,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const bool mx8 = m.pack().mx8;
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
+    prof_.begin_total(st, rows);  // Proposal 9 (no-op unless BASALT_PREFILL_PROF=1)
+    int layers_done = 0;
     bk::PdlScope pdl(m.pack().has_stq, true);
     // The attention output is spent before the MLP writes its rows. Share that space on the first card
     // of a pipelined split so tmp_ can hold the previous chunk's tap sum throughout the next chunk.
     float* const out = l0 == 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
+        auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st);
         if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
@@ -533,6 +649,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     int prev_layers[2] = {0, 0};
     float slice_ms_ = 0;
     for (int l = l0; l < l1; ++l) {
+        ++layers_done;
         if (paced && slices.at_boundary(l)) {
             const int slice_layers =
                 budget_on ? beside_budget_.max_slice_layers(std::min(model::BesideSlicePlan::kSlice, l1 - l))
@@ -587,14 +704,18 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        if (mx8) {
-            mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product p = one(w.qgkv, mxa_);
-            p.dst = qg_, p.ld_dst = QG;
-            mx::run(p, st);
-        } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
-        else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        {
+            auto prof_guard = prof_.section(model::PrefillProfCat::kQgkv, st);
+            if (mx8) {
+                mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
+                mx::Product p = one(w.qgkv, mxa_);
+                p.dst = qg_, p.ld_dst = QG;
+                mx::run(p, st);
+            } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
+            else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        }
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
+            auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st);
             stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
             adapt(l, {{At::Q, qg_}, {At::Gate, qg_ + qd}, {At::K, qg_ + 2 * qd}, {At::V, qg_ + 2 * qd + kd}}, QG, tmp_);
         }
@@ -603,7 +724,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
-        attn_prep(p, rows, st);
+        { auto prof_guard = prof_.section(model::PrefillProfCat::kOther, st); attn_prep(p, rows, st); }
         if (cut_last && l + 1 == l1) {
             if (paced) cudaEventRecord(pace_[(slices.index >= 0 ? slices.slot() : l / model::BesideSlicePlan::kSlice) % 2], st);
             if (round_diag_on && paced && slices.index >= 0)
@@ -616,6 +737,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const bool stage_host = m.layer_host_vmm(l) && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
+            auto prof_guard = prof_.section(model::PrefillProfCat::kOther, st);
             const int64_t cb = (int64_t) kv_cell_bytes(a.kv_type, s.n_kv, s.hd);
             const size_t pfx_bytes = (size_t) pos0 * (size_t) cb;
             const size_t tail_bytes = (size_t) rows * (size_t) cb;
@@ -661,43 +783,51 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 }
             }
         }
-        attn_prompt(a, rows, st);
+        {
+            // Stage (decode to fp16, then fp16 attention) vs inline decode vs direct: the call itself is
+            // one launch sequence, so a staged span is timed whole and named for what it does first.
+            const model::PrefillProfCat attn_cat =
+                a.kv_type == KvType::Quark
+                    ? (need_stage ? model::PrefillProfCat::kAttnQuarkStage : model::PrefillProfCat::kAttnQuarkInline)
+                    : (need_stage ? model::PrefillProfCat::kAttnStagedF16 : model::PrefillProfCat::kAttnF16);
+            auto prof_guard = prof_.section(attn_cat, st);
+            attn_prompt(a, rows, st);
+        }
         if (used_prefetch) start_prefetch(next_global(l + 1));
-        if (mx8) {
-            mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
-            mx::Product p = one(w.o, mxa_);
-            p.dst = out, p.ld_dst = E;
-            mx::run(p, st);
-        } else if (w.stq_o.blob) {
-            stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
-        } else {
-            fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
+        {
+            auto prof_guard = prof_.section(model::PrefillProfCat::kO, st);
+            if (mx8) {
+                mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
+                mx::Product p = one(w.o, mxa_);
+                p.dst = out, p.ld_dst = E;
+                mx::run(p, st);
+            } else if (w.stq_o.blob) {
+                stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
+            } else {
+                fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+                fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
+            }
         }
         if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
         const bool mlp_adapted = has(l, {At::MlpGate, At::MlpUp, At::Down});
         const bool nvfp4_mlp = !mx8 && !mlp_adapted && !w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob;
-        if (!nvfp4_mlp) add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+        if (!nvfp4_mlp) { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st); }
         if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
-            stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
-            mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product gu = one(w.gate_up, mxa_);
-            gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
-            mx::run(gu, st);
-            mx::quantize_f16(h16_, rows, F, F, mxh_, st);
-            mx::Product dn = one(w.down, mxh_);
-            dn.dst = mlp_, dn.ld_dst = E;
-            mx::run(dn, st);
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st); mx::quantize_tokens(tmp_, rows, E, E, mxa_, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kGateUpFused, st); mx::Product gu = one(w.gate_up, mxa_); gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true; mx::run(gu, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); mx::quantize_f16(h16_, rows, F, F, mxh_, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kDown, st); mx::Product dn = one(w.down, mxh_); dn.dst = mlp_, dn.ld_dst = E; mx::run(dn, st); }
         } else if (mlp_adapted) {
-            adapted_mlp(l, rows, adapter, st);
+            adapted_mlp(l, rows, adapter, st);  // brackets its own slices
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+            // One fused launch: norm + gate + up + SwiGLU + down, timed whole, never split by guesswork.
+            auto prof_guard = prof_.section(model::PrefillProfCat::kGateUpFused, st);
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);
         } else if (nvfp4_mlp) {   // the residual's norm and sum and the MLP's FP4 input in one launch
-            fp4d::add_norm_rms_quantize_static(x_, out, w.post_attn, g.post_eps, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up,
-                                               a4_, gs_, st);
-            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); fp4d::add_norm_rms_quantize_static(x_, out, w.post_attn, g.post_eps, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kGateUpFused, st); fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st); }
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kDown, st); fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st); }
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
@@ -718,10 +848,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 fe.tap = static_cast<uint16_t*>(dact_) + (size_t) tap_row0 * E;
                 tap_fused = true;
             }
-            ffn_end(fe, rows, E, st);
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); ffn_end(fe, rows, E, st); }
         } else {   // with the next layer's FP4 input in the same launch
             const float* next_w = l + 1 < g.n_layers && !moved ? m.layer(l + 1).attn_norm : nullptr;
-            fp4d::add_norm_rms_quantize(x_, mlp_, w.post_ffw, g.post_eps, next_w, g.rms_eps, rows, E, a4_, gs_, st);
+            { auto prof_guard = prof_.section(model::PrefillProfCat::kNormQuant, st); fp4d::add_norm_rms_quantize(x_, mlp_, w.post_ffw, g.post_eps, next_w, g.rms_eps, rows, E, a4_, gs_, st); }
         }
         if (moved) {   // a residual step moves x_ after its norm: the next layer's input is made from what it leaves
             adapt(l, {{At::Stream, x_}}, E, x_);
@@ -738,6 +868,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (round_diag_on) cudaEventRecord(diag_slice_end_[slices.slot()], st);
         }
     }
+    prof_.end_total(st, (uint64_t) layers_done);
     if (diag_on) {
         const int64_t host_us =
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - chunk_t0).count();
