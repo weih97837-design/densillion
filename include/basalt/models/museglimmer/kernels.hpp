@@ -395,4 +395,13 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
+/// Proposal 6 (restricted): device-side accept computation. One block (one thread) per slot: walks the slot's
+/// drafted tokens against the window's sampled picks and writes accepted count, the next anchor and the new
+/// position. `picks` is the window's greedy pick device buffer, `row0[i]` its first row for slot i, `dn[i]`
+/// the number of drafts slot i proposed, `drafts[i]` that slot's draft device buffer, `base_pos[i]` the slot's
+/// position before this window. Results are written to `accepted`, `anchor` and `pos` (device arrays).
+void one_sync_accept_launch(int nslots, const int32_t* picks, const int* row0, const int* dn,
+                            const int32_t* const* drafts, const int64_t* base_pos, int* accepted,
+                            int32_t* anchor, int64_t* pos, void* stream);
+
 }  // namespace basalt::models::museglimmer

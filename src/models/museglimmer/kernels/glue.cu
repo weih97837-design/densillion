@@ -354,4 +354,33 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
     check("softcap_rows");
 }
 
+__global__ void one_sync_accept_kernel(int nslots, const int32_t* picks, const int* row0, const int* dn,
+                                      const int32_t* const* drafts, const int64_t* base_pos, int* accepted,
+                                      int32_t* anchor, int64_t* pos) {
+    int i = blockIdx.x;
+    if (i >= nslots || i < 0) return;
+    int d = dn[i];
+    if (d < 1 || drafts[i] == nullptr) {
+        accepted[i] = 0;
+        anchor[i] = picks[row0[i]];
+        pos[i] = base_pos[i] + 1;
+        return;
+    }
+    int a = 0;
+    const int32_t* draft = drafts[i];
+    const int32_t* p = picks + row0[i];
+    while (a < d && draft[a] == p[a]) ++a;
+    accepted[i] = a;
+    anchor[i] = p[a];
+    pos[i] = base_pos[i] + (int64_t) a + 1;
+}
+
+void one_sync_accept_launch(int nslots, const int32_t* picks, const int* row0, const int* dn,
+                            const int32_t* const* drafts, const int64_t* base_pos, int* accepted,
+                            int32_t* anchor, int64_t* pos, void* stream) {
+    if (nslots < 1) return;
+    one_sync_accept_kernel<<<nslots, 1, 0, (cudaStream_t) stream>>>(nslots, picks, row0, dn, drafts, base_pos, accepted,
+                                                                   anchor, pos);
+}
+
 }  // namespace basalt::models::museglimmer
