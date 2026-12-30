@@ -780,7 +780,9 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
         done.store(true, std::memory_order_release);
     });
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
-    int64_t baseline_round_us = 0;
+    const bool wait_fix = basalt::model::beside_wait_fix_enabled();
+    const int initial_lanes = rt_.bs.empty() ? 1 : (int) rt_.bs.size();
+    int64_t baseline_round_us = wait_fix ? basalt::model::beside_baseline_for(initial_lanes) : 0;
     auto last_round = Clock::now();
     while (!done.load(std::memory_order_acquire)) {
         ses.beside_service();
@@ -799,8 +801,13 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
             const int64_t waited_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - last_round).count();
             const int64_t credit_now = credit.load(std::memory_order_acquire);
             const int64_t need_now = need.load(std::memory_order_acquire);
-            const int64_t wait_budget_us = basalt::model::beside_wait_budget_us(baseline_round_us);
-            if (!basalt::model::beside_should_run_round(credit_now, s, need_now, waited_us, wait_budget_us)) {
+            const int64_t wait_budget_us = wait_fix
+                ? basalt::model::beside_wait_budget_us(baseline_round_us, basalt::model::beside_wait_scale())
+                : basalt::model::beside_wait_budget_us(baseline_round_us, 2.0);
+            bool should_run = basalt::model::beside_should_run_round(credit_now, s, need_now, waited_us, wait_budget_us);
+            if (wait_fix && basalt::model::beside_prefill_waiting().load(std::memory_order_acquire))
+                should_run = true;
+            if (!should_run) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
@@ -817,7 +824,11 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
                                                           : basalt::model::BesideWaitEnd::kOther;
                 basalt::model::round_diag().record_beside_round(waited_us, round_us, end);
             }
-            baseline_round_us = basalt::model::beside_update_round_us(baseline_round_us, round_us);
+            if (!wait_fix) {
+                baseline_round_us = basalt::model::beside_update_round_us(baseline_round_us, round_us);
+                const int lanes = rt_.last_round_rows > 0 ? rt_.last_round_rows : (rt_.bs.empty() ? 1 : (int) rt_.bs.size());
+                basalt::model::beside_set_baseline_for(lanes, baseline_round_us);
+            }
             last_round = t1;
             basalt::model::beside_grant(share());
             if (basalt::model::beside_diag_enabled())

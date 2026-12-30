@@ -38,7 +38,7 @@ void set_shadow_env(const char* value) {
 }  // namespace
 
 int main() {
-    set_shadow_env(nullptr);  // the cap checks below pin the default (enabled) behaviour
+    set_shadow_env("1");  // the cap checks below pin the enabled behaviour (opt-in)
     int64_t first = -1;
     // first chunk: nothing decoded yet, decode the whole prefix
     check(mg::quark_shadow_range(0, 0, mg::kQuarkSink, 4096, 32768, &first) && first == 0,
@@ -92,17 +92,19 @@ int main() {
     check(solo - twelve == mg::quark_shadow_session_bytes(32768, 32, 2, 128) -
                                mg::quark_shadow_session_bytes(4096, 32, 2, 128),
           "conv_bytes differs by exactly the shadow planes between one and twelve sessions");
-    // Proposal 1 B group: BASALT_QUARK_SHADOW=0 is the only disabling value, and it flows through
-    // quark_shadow_cap into both the allocation and the capacity planning (conv_bytes).
-    check(mg::quark_shadow_disabled_from("0") && !mg::quark_shadow_disabled_from("1") &&
-              !mg::quark_shadow_disabled_from("") && !mg::quark_shadow_disabled_from(nullptr),
-          "only \"0\" disables the shadow planes");
+    // Proposal 1 (pre6 prop4): shadow planes are OFF by default; only BASALT_QUARK_SHADOW=1 enables them.
+    // The switch flows through quark_shadow_cap into both the allocation and the capacity planning
+    // (conv_bytes).
+    check(mg::quark_shadow_disabled_from(nullptr) && mg::quark_shadow_disabled_from("") &&
+              mg::quark_shadow_disabled_from("0") && !mg::quark_shadow_disabled_from("1"),
+          "only \"1\" enables the shadow planes");
     set_shadow_env(nullptr);
-    check(mg::quark_shadow_cap(131072, 13, 2, 128, 12) == 8192, "shadow cap is unchanged with the switch unset");
+    check(mg::quark_shadow_cap(131072, 13, 2, 128, 12) == 0, "shadow cap is zero with the switch unset (default off)");
+    set_shadow_env("0");
+    check(mg::quark_shadow_cap(131072, 13, 2, 128, 12) == 0, "BASALT_QUARK_SHADOW=0 returns a zero cap");
     set_shadow_env("1");
     check(mg::quark_shadow_cap(131072, 13, 2, 128, 12) == 8192, "shadow cap is unchanged with the switch on");
     set_shadow_env("0");
-    check(mg::quark_shadow_cap(131072, 13, 2, 128, 12) == 0, "BASALT_QUARK_SHADOW=0 returns a zero cap");
     const uint64_t disabled = mg::conv_bytes(g, 131072, mg::KvType::Quark, false, mg::kRows, false, 12);
     check(twelve - disabled == mg::quark_shadow_session_bytes(4096, 32, 2, 128),
           "conv_bytes drops exactly the 12-session shadow planes when disabled");

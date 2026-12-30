@@ -140,13 +140,13 @@ inline uint64_t quark_shadow_session_bytes(int64_t cap_cells, int globals, int n
     return uint64_t(globals > 0 ? globals : 0) * 2 * quark_shadow_plane_bytes(cap_cells, n_kv, hd);
 }
 
-/// Proposal 1, B group (experiment only): `BASALT_QUARK_SHADOW=0` disables the resident shadow planes.
-/// Read on every call, not cached, so a session start and the capacity planning that precedes it always
-/// agree; both go through quark_shadow_cap, so disabling here also drops the planes from conv_bytes and
-/// kv_floor_shape and the freed VRAM becomes KV room. Unset or any other value keeps the default behaviour.
-/// The planes themselves are untouched: with cap 0 no plane is allocated and prompt chunks use the
-/// existing borrowed staging plane.
-inline bool quark_shadow_disabled_from(const char* v) { return v != nullptr && std::strcmp(v, "0") == 0; }
+/// Proposal 1 (pre6 prop4): shadow planes are OFF by default. `BASALT_QUARK_SHADOW=1` opts into the old
+/// resident shadow planes; unset, "0", or any other value leaves them disabled. Read on every call, not
+/// cached, so a session start and the capacity planning that precedes it always agree; both go through
+/// quark_shadow_cap, so disabling here also drops the planes from conv_bytes and kv_floor_shape and the
+/// freed VRAM becomes KV room. The planes themselves are untouched: with cap 0 no plane is allocated
+/// and prompt chunks use the existing borrowed staging plane.
+inline bool quark_shadow_disabled_from(const char* v) { return !(v != nullptr && std::strcmp(v, "1") == 0); }
 inline bool quark_shadow_disabled() { return quark_shadow_disabled_from(std::getenv("BASALT_QUARK_SHADOW")); }
 
 inline int64_t quark_shadow_cap(int64_t context, int globals, int n_kv, int hd, int sessions = 1) {

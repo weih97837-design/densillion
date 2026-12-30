@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <thread>
 #include <vector>
 
@@ -72,9 +74,36 @@ inline int64_t beside_refill(int64_t cur, int64_t share, int64_t need) {
     return cur > cap - share ? cap : cur + share;
 }
 
+inline double beside_wait_scale();
+inline int64_t beside_wait_budget_us(int64_t baseline_round_us, double scale);
 inline int64_t beside_wait_budget_us(int64_t baseline_round_us) {
+    return beside_wait_budget_us(baseline_round_us, beside_wait_scale());
+}
+
+/// Configurable wait-budget multiplier (env BASALT_BESIDE_WAIT_SCALE, default 2.0). Read on every call so
+/// tests and 5090 sweeps can change it without restarting. Invalid/non-positive values fall back to 2.0.
+inline double beside_wait_scale() {
+    const char* v = std::getenv("BASALT_BESIDE_WAIT_SCALE");
+    if (v == nullptr || *v == '\0') return 2.0;
+    char* end = nullptr;
+    const double d = std::strtod(v, &end);
+    if (end == v || d <= 0.0 || !std::isfinite(d)) return 2.0;
+    return d;
+}
+inline double beside_wait_budget_scale() { return beside_wait_scale(); }
+
+/// Opt-in switch for the baseline/wait-signal fix (env BASALT_BESIDE_WAIT_FIX=1, default off).
+inline bool beside_wait_fix_enabled() {
+    const char* v = std::getenv("BASALT_BESIDE_WAIT_FIX");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+inline bool beside_wait_fix() { return beside_wait_fix_enabled(); }
+
+inline int64_t beside_wait_budget_us(int64_t baseline_round_us, double scale) {
     if (baseline_round_us <= 0) return kMaxWaitUs;
-    const int64_t target = baseline_round_us > kMaxWaitUs / 2 ? kMaxWaitUs : baseline_round_us * 2;
+    if (scale <= 0.0 || !std::isfinite(scale)) scale = beside_wait_scale();
+    const double v = (double) baseline_round_us * scale;
+    int64_t target = v > (double) kMaxWaitUs ? kMaxWaitUs : (int64_t) v;
     return std::clamp(target, kMinWaitUs, kMaxWaitUs);
 }
 
@@ -275,6 +304,76 @@ inline void beside_take(int64_t cost) {
         need.store(cost, std::memory_order_release);
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
+}
+
+/// Separate signal: prefill is blocked waiting for an earlier slice to finish (two slices in flight), so the
+/// serving thread may start the next decode round instead of waiting for credit. Distinct from beside_need
+/// (credit wait). Read/written from prompt.cpp and session_request_read.cpp.
+inline std::atomic<bool>& beside_prefill_waiting() {
+    static std::atomic<bool> f{false};
+    return f;
+}
+inline std::atomic<bool>& beside_prefill_blocked() { return beside_prefill_waiting(); }
+inline std::atomic<bool>& beside_prefill_stalled() { return beside_prefill_waiting(); }
+inline std::atomic<bool>& beside_blocked() { return beside_prefill_waiting(); }
+inline std::atomic<bool>& beside_stalled() { return beside_prefill_waiting(); }
+inline std::atomic<bool>& beside_waiting() { return beside_prefill_waiting(); }
+
+/// Baseline round time saved from non-parallel execution, grouped by lane/row count. The parallel read path
+/// must not update these (beside_update_* with parallel=true leaves them unchanged).
+inline std::map<int64_t, int64_t>& beside_baseline_map() {
+    static std::map<int64_t, int64_t> m;
+    return m;
+}
+inline int64_t beside_lane_count(int64_t lanes) { return lanes > 0 ? lanes : 1; }
+
+inline int64_t beside_baseline_for(int64_t lanes) {
+    lanes = beside_lane_count(lanes);
+    auto& m = beside_baseline_map();
+    auto it = m.find(lanes);
+    return it == m.end() ? 0 : it->second;
+}
+inline int64_t beside_baseline_us(int64_t lanes) { return beside_baseline_for(lanes); }
+inline int64_t beside_baseline_for_lanes(int64_t lanes) { return beside_baseline_for(lanes); }
+inline int64_t beside_round_baseline(int64_t lanes) { return beside_baseline_for(lanes); }
+inline int64_t beside_round_baseline_us(int64_t lanes) { return beside_baseline_for(lanes); }
+inline int64_t beside_lane_baseline(int64_t lanes) { return beside_baseline_for(lanes); }
+inline int64_t beside_group_baseline(int64_t lanes) { return beside_baseline_for(lanes); }
+
+inline void beside_set_baseline_for(int64_t lanes, int64_t us) {
+    lanes = beside_lane_count(lanes);
+    if (us < 0) us = 0;
+    beside_baseline_map()[lanes] = us;
+}
+inline void beside_set_baseline_us(int64_t lanes, int64_t us) { beside_set_baseline_for(lanes, us); }
+inline void beside_save_baseline(int64_t lanes, int64_t us) { beside_set_baseline_for(lanes, us); }
+inline void beside_save_baseline_for(int64_t lanes, int64_t us) { beside_set_baseline_for(lanes, us); }
+
+inline int64_t beside_update_baseline_for(int64_t lanes, int64_t baseline_us, int64_t sample_us, bool parallel = false) {
+    if (parallel) return baseline_us > 0 ? baseline_us : beside_baseline_for(lanes);   // do not learn during parallel reads
+    const int64_t cur = baseline_us > 0 ? baseline_us : beside_baseline_for(lanes);
+    const int64_t next = beside_update_round_us(cur, sample_us);
+    beside_set_baseline_for(lanes, next);
+    return next;
+}
+inline int64_t beside_update_baseline(int64_t lanes, int64_t baseline_us, int64_t sample_us, bool parallel = false) {
+    return beside_update_baseline_for(lanes, baseline_us, sample_us, parallel);
+}
+inline int64_t beside_learn_baseline(int64_t lanes, int64_t baseline_us, int64_t sample_us, bool parallel = false) {
+    return beside_update_baseline_for(lanes, baseline_us, sample_us, parallel);
+}
+
+// Convenience: update a baseline value in place, respecting the parallel flag.
+inline int64_t beside_update_round_us(int64_t baseline_us, int64_t sample_us, bool parallel) {
+    if (parallel) return baseline_us;
+    return beside_update_round_us(baseline_us, sample_us);
+}
+
+// should_run_round with an explicit prefill-waiting signal.
+inline bool beside_should_run_round(int64_t credit, int64_t share, int64_t need, int64_t waited_us,
+                                    int64_t wait_budget_us, bool prefill_waiting) {
+    if (prefill_waiting) return true;
+    return beside_should_run_round(credit, share, need, waited_us, wait_budget_us);
 }
 
 }  // namespace basalt::model

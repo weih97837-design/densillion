@@ -539,6 +539,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                           : std::min(model::BesideSlicePlan::kSlice, l1 - l);
             const int slot = slices.begin(l, slice_layers);
             if (slices.index >= 2) {
+                // Two slices are in flight: this prefill is about to wait for the earlier one to finish.
+                // Tell the serving thread it may start the next decode round instead of waiting for credit.
+                basalt::model::beside_prefill_waiting().store(true, std::memory_order_release);
                 // The slice two back is complete: its GPU time against the credit it was charged. A diag
                 // failure here must never poison this thread's CUDA error slot (the next cudaGetLastError
                 // would surface it as a false "invalid resource handle" inside a product launch): it
@@ -562,6 +565,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                     }
                 }
             }
+            basalt::model::beside_prefill_waiting().store(false, std::memory_order_release);
             if (round_diag_on && slices.index >= 2) {
                 // The slice two back is complete on this slot: time it from its dedicated events only.
                 if (cudaEventSynchronize(diag_slice_end_[slot]) == cudaSuccess) {

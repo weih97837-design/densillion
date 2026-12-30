@@ -10,7 +10,11 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#if defined(_WIN32)
+#include <process.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -215,6 +219,11 @@ int main() {
     // the dense cap is context's alone: the shadow plane's 2 GiB budget halves with sessions, the image does not
     check(mg::quark_dense_cap(262144) == mg::kQuarkDenseCells, "dense cap at max context is kQuarkDenseCells");
     check(mg::quark_dense_cap(2048) == 2048 && mg::quark_dense_cap(144) == 144, "dense cap clamps to small contexts");
+#if defined(_WIN32)
+    _putenv_s("BASALT_QUARK_SHADOW", "1");
+#else
+    setenv("BASALT_QUARK_SHADOW", "1", 1);
+#endif
     check(mg::quark_shadow_cap(262144, 13, 2, 128, 12) < mg::quark_shadow_cap(262144, 13, 2, 128, 1),
           "shadow cap shrinks with sessions (the admission variable)");
     check(mg::quark_dense_cap(262144) == mg::quark_dense_cap(262144), "dense cap is independent of sessions");
