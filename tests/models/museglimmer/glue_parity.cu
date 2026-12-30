@@ -402,6 +402,79 @@ void head_softcap(int T, int64_t rows, int64_t n, int64_t K, std::mt19937& g) {
     cudaFree(ws.tickets);
 }
 
+// Proposal 6's restricted one-sync accept: the kernel's accepted counts, next anchors and new positions are the CPU
+// reference's, slot for slot, at the shapes a batch round runs (each slot its rows of picks, its drafts in its own
+// buffer, its own base position, dn at most the window's picks); and the drafting pass's position tables are an iota
+// of each block's accepted start, [B][3] with every axis the same, as a staged pass's are.
+void one_sync(std::mt19937& g) {
+    std::uniform_int_distribution<int32_t> tok(0, 9999);
+    for (int nslots : {1, 2, 3, 8, 16}) {
+        std::vector<int32_t> picks;
+        std::vector<int> row0((size_t) nslots), dn((size_t) nslots);
+        std::vector<int64_t> base((size_t) nslots);
+        std::vector<int32_t> acc_ref((size_t) nslots), anchor_ref((size_t) nslots);
+        std::vector<int64_t> pos_ref((size_t) nslots);
+        std::vector<std::vector<int32_t>> draft_h((size_t) nslots);
+        std::vector<int32_t*> draft_d((size_t) nslots, nullptr);
+        for (int i = 0; i < nslots; ++i) {
+            row0[(size_t) i] = (int) picks.size();
+            const int T = 1 + (int) (g() % 6);   // the window's rows
+            for (int t = 0; t < T; ++t) picks.push_back(tok(g));
+            dn[(size_t) i] = (int) (g() % (size_t) T);   // the drafts the window verified
+            base[(size_t) i] = (int64_t) (g() % 100000);
+            draft_h[(size_t) i].resize((size_t) std::max(dn[(size_t) i], 1));
+            for (int a = 0; a < dn[(size_t) i]; ++a) draft_h[(size_t) i][(size_t) a] = tok(g);
+            int a = 0;
+            while (a < dn[(size_t) i] && draft_h[(size_t) i][(size_t) a] == picks[(size_t) (row0[(size_t) i] + a)]) ++a;
+            acc_ref[(size_t) i] = a;
+            anchor_ref[(size_t) i] = picks[(size_t) (row0[(size_t) i] + a)];
+            pos_ref[(size_t) i] = base[(size_t) i] + a + 1;
+        }
+        std::vector<int32_t> acc((size_t) nslots, -1), anchor((size_t) nslots, -1);
+        std::vector<int64_t> pos((size_t) nslots, -1);
+        int32_t* d_picks = up(picks);
+        int* d_row0 = up(row0);
+        int* d_dn = up(dn);
+        int64_t* d_base = up(base);
+        int32_t* d_acc = up(acc);
+        int32_t* d_anchor = up(anchor);
+        int64_t* d_pos = up(pos);
+        for (int i = 0; i < nslots; ++i) draft_d[(size_t) i] = up(draft_h[(size_t) i]);
+        const int32_t** d_drafts = (const int32_t**) up(draft_d);
+        mg::one_sync_accept_launch(nslots, d_picks, d_row0, d_dn, d_drafts, d_base, d_acc, d_anchor, d_pos, nullptr);
+        char what[96];
+        std::snprintf(what, sizeof what, "one-sync accept against the reference, %d slots", nslots);
+        ok(what, nslots, d_acc, acc_ref.data(), (size_t) nslots * 4);
+        ok(what, nslots, d_anchor, anchor_ref.data(), (size_t) nslots * 4);
+        ok(what, nslots, d_pos, pos_ref.data(), (size_t) nslots * 8);
+        // the drafting pass's positions: each block's [B][3] table an iota of its accepted start
+        const int B = 2 + (int) (g() % 8);
+        std::vector<int32_t> starts((size_t) nslots), start_h((size_t) nslots);
+        std::vector<int32_t> want((size_t) nslots * B * 3, -1);
+        std::vector<int32_t*> start_d((size_t) nslots, nullptr);
+        for (int i = 0; i < nslots; ++i) {
+            starts[(size_t) i] = (int32_t) (g() % 100000);
+            start_h[(size_t) i] = starts[(size_t) i];
+            for (int t = 0; t < B; ++t)
+                for (int ax = 0; ax < 3; ++ax) want[(size_t) ((size_t) i * B * 3 + t * 3 + ax)] = starts[(size_t) i] + t;
+        }
+        for (int i = 0; i < nslots; ++i) start_d[(size_t) i] = up(std::vector<int32_t>{starts[(size_t) i]});
+        const int32_t** d_starts = (const int32_t**) up(start_d);
+        std::vector<int32_t> fill(want.size(), -1);
+        int32_t* d_bpos = up(fill);   // the kernel overwrites every row it fills
+        mg::one_sync_positions_launch(nslots, d_starts, B, d_bpos, nullptr);
+        std::snprintf(what, sizeof what, "one-sync pass positions, %d blocks of %d rows", nslots, B);
+        ok(what, nslots, d_bpos, want.data(), want.size() * 4);
+        cudaFree(d_picks), cudaFree(d_row0), cudaFree(d_dn), cudaFree(d_base);
+        cudaFree(d_acc), cudaFree(d_anchor), cudaFree(d_pos), cudaFree((void*) d_drafts);
+        for (int i = 0; i < nslots; ++i) {
+            cudaFree(draft_d[(size_t) i]);
+            cudaFree(start_d[(size_t) i]);
+        }
+        cudaFree((void*) d_starts), cudaFree(d_bpos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -424,6 +497,7 @@ int main() {
     head_softcap(1, 202112, 202048, 6656, g);
     head_softcap(16, 1024, 1000, 2048, g);
     merge(16, 2048, 8184, mg::KvType::I8, g);   // the path straddles the end of the ring
+    one_sync(g);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;

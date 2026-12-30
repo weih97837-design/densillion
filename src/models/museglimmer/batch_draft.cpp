@@ -86,11 +86,30 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     return draft_blocks(ss.data(), anchors, pos, n, count);
 }
 
+// Proposal 6's one-sync drafts: like draft_batch, but every block's anchor and position are read on the card (the
+// window's one-sync stage scattered them into the sessions' DraftState::anchor and pos_dev). `base_pos[i]` is
+// peers[i]'s position before its window and `rows[i]` the rows it verified: the host checks run against the longest
+// accepted position, base + rows, whose whole range the stage's room check covered.
+model::Result Session::draft_batch_one_sync(model::ModelSession* const* peers, const int64_t* base_pos, const int* n,
+                                            const int* rows, int count) {
+    if (count <= 0) return {};
+    std::vector<Session*> ss((size_t) count);
+    for (int i = 0; i < count; ++i) {
+        ss[(size_t) i] = dynamic_cast<Session*>(peers[i]);
+        if (!ss[(size_t) i] || &ss[(size_t) i]->m_ != &m_) return {model::Status::Error, "museglimmer: a draft batch of sessions of another model"};
+    }
+    return draft_blocks(ss.data(), nullptr, base_pos, n, count, /*one_sync=*/true, rows);
+}
+
 // Session i's block after anchors[i], the token at pos[i]; no block (and no drafts) when n[i] < 1, its rings lack the row
 // before pos[i] or the context has no room for a block. Every block offers its B - 1 drafts, capped by the window and the
-// context (the policy picks the window from their chances).
-model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
+// context (the policy picks the window from their chances). One-sync (proposal 6): the anchors and positions are read on
+// the card (DraftState::anchor and pos_dev hold the accepted ones), pos[i] is the session's position before its window
+// and rows[i] the rows it verified, so the host checks run against the longest accepted position, pos[i] + rows[i].
+model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count,
+                                    bool one_sync, const int* rows) {
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
+    if (one_sync && (rows == nullptr || count < 2)) return {model::Status::NotImplemented, "museglimmer: the one-sync drafts want a batch of slots"};
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     const int E = g_.n_embd;
@@ -111,16 +130,20 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (int i = 0; i < count; ++i) {
         Session& x = *ss[i];
         DraftState& ds = *x.ds_;
-        if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
-        if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
+        // the one-sync position lies in pos[i] + 1 .. pos[i] + rows[i] (the whole range the stage's room check covered;
+        // the window's commit put the rings' from at or below pos[i] and their end at pos[i] + rows[i]), so the host
+        // checks take the longest accepted position
+        const int64_t at = one_sync ? pos[i] + rows[i] : pos[i];
+        if (n[i] < 1 || at < 1 || at - 1 < ds.from || at > ds.end || m_.context() - at < B) continue;
+        if (model::Result b = x.kv_back(std::min<int64_t>(at + B, m_.context())); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
             return b;
         }
         // A batch needs only the requested prefix. A solo tree scores the whole block.
-        int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
+        int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - at - 1});
         if (count > 1) drafts = std::min(drafts, n[i]);
         act.push_back({i, drafts, total});
-        note_written(ds, pos[i] + B);   // the block's own keys go into the ring
+        note_written(ds, at + B);   // the block's own keys go into the ring
         total += tree ? B - 1 : drafts;
     }
     if (act.empty()) return {};
@@ -146,12 +169,13 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     Session& first = *ss[act[0].slot];
+    DraftState& fst = *first.ds_;
     const bool solo = tree && first.graphs_drafts();
     if (solo) first.draft_solo(anchors[act[0].slot], pos[act[0].slot], B);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
-    const bool combine = act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
+    const bool combine = !one_sync && act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
     for (size_t a0 = 0; !solo && a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
         spec::dflash2::Seg seg[kernels::kWindowSegsMax];
@@ -160,14 +184,29 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const int i = act[a0 + (size_t) k].slot;
             DraftState& ds = *ss[i]->ds_;
             r0[k + 1] = r0[k] + B;
-            ds.tok_h[0] = anchors[i];
-            for (int t = 1; t < B; ++t) ds.tok_h[t] = dg.mask_id;
-            cudaMemcpyAsync(d.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
-            // a deferred (combine) pass reads earlier blocks' anchors from ds.anchor; a current pass
-            // reads its own from d.tok + r0[k], the same first token
-            if (combine) cudaMemcpyAsync(ds.anchor, ds.tok_h, 4, cudaMemcpyHostToDevice, s);
-            upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
-            seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
+            if (one_sync) {   // the block's start is on the card: the anchor from ds.anchor, the positions an iota of
+                for (int t = 0; t < B; ++t) ds.tok_h[t] = dg.mask_id;
+                cudaMemcpyAsync(d.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
+                cudaMemcpyAsync(d.tok + r0[k], ds.anchor, 4, cudaMemcpyDeviceToDevice, s);
+                fst.os_ps_h[a0 + (size_t) k] = ds.pos_dev;   // each staging slot serves one block of this call
+                // a deferred (combine) pass reads its anchors from ds.anchor, which holds the accepted one already;
+                // the segment's host position is the longest accepted one, a placeholder the kernels with a
+                // pos_dev read past (the attention derives its window on the card)
+                seg[k] = {ds.dk.data(), ds.dv.data(), pos[i] + rows[i], B, ds.cells, ds.from, ds.pos_dev};
+            } else {
+                ds.tok_h[0] = anchors[i];
+                for (int t = 1; t < B; ++t) ds.tok_h[t] = dg.mask_id;
+                cudaMemcpyAsync(d.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
+                // a deferred (combine) pass reads earlier blocks' anchors from ds.anchor; a current pass
+                // reads its own from d.tok + r0[k], the same first token
+                if (combine) cudaMemcpyAsync(ds.anchor, ds.tok_h, 4, cudaMemcpyHostToDevice, s);
+                upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
+                seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
+            }
+        }
+        if (one_sync) {   // the pass's blocks' positions: pointers to the card, then the iota a block a slot
+            cudaMemcpyAsync(fst.os_ps, fst.os_ps_h + a0, (size_t) S * 8, cudaMemcpyHostToDevice, s);
+            one_sync_positions_launch(S, fst.os_ps, B, d.bpos, s);
         }
         const size_t end = a0 + (size_t) S;
         const int start = act[a0].row;

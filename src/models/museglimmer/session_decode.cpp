@@ -193,6 +193,72 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest&, std::string&) {
     return true;
 }
 
+// ---- proposal 6 (restricted one-sync, BASALT_BATCH_ONE_SYNC=1): the model side. Right after a batch window's picks,
+// the card computes every slot's accepted count, next anchor and new position (one_sync_accept_launch), the drafts
+// read their block's start from where the stage scattered it (DraftState::anchor and pos_dev), and the host reads the
+// results back once, after its round's drafts are already running. Restricted to a pack with its drafter on one card;
+// every drafting slot's longest accepted position (base + rows, accepted base + rows - 1) must leave room for a whole
+// block, as the host path's block check would.
+
+bool Session::batch_one_sync_ready(const int* rows, const int* dn, const int64_t* base_pos, int n) const {
+    if (!batch_one_sync_enabled() || !ds_ || !m_.has_drafter() || m_.cut().split() || n < 2 || n > kBatchRows) return false;
+    const DraftGeometry& dg = m_.drafter().g;
+    for (int i = 0; i < n; ++i) {
+        if (rows[i] < 1 || dn[i] < 0) return false;
+        if (dn[i] >= 1 && m_.context() - (base_pos[i] + rows[i]) < dg.block) return false;
+    }
+    return true;
+}
+
+bool Session::batch_one_sync_stage(model::ModelSession* const* peers, const int* row0, const int* dn, const int64_t* base_pos,
+                                   int n) {
+    if (!ds_ || n < 1 || n > kBatchRows) return false;
+    for (int i = 0; i < n; ++i) {
+        if (dynamic_cast<Session*>(peers[i]) == nullptr) return false;
+        if (row0[i] < 0 || dn[i] < 0 || row0[i] + dn[i] + 1 > sh_->R) return false;
+    }
+    DraftState& ld = *ds_;   // this session staged the window (batch_stage): its scratch holds the rows
+    const int32_t* tok = batch_tokens_device();
+    for (int i = 0; i < n; ++i) {
+        os_row0(ld.os_in_h)[i] = row0[i];
+        os_dn(ld.os_in_h)[i] = dn[i];
+        os_drafts(ld.os_in_h)[i] = tok + row0[i] + 1;   // the drafted rows, as the window staged them
+        os_base(ld.os_in_h)[i] = base_pos[i];
+    }
+    if (cudaMemcpyAsync(ld.os_in, ld.os_in_h, os_in_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) return false;
+    one_sync_accept_launch(n, batch_picks_device(), os_row0(ld.os_in), os_dn(ld.os_in), os_drafts(ld.os_in), os_base(ld.os_in),
+                           os_acc(ld.os_out), os_anchor(ld.os_out), os_pos(ld.os_out), stream_);
+    one_sync_pos32_launch(os_pos(ld.os_out), os_pos32(ld.os_out), n, stream_);
+    if (cudaMemcpyAsync(ld.os_out_h, ld.os_out, os_out_bytes, cudaMemcpyDeviceToHost, stream_) != cudaSuccess) return false;
+    if (cudaEventRecord(ld.os_ev, stream_) != cudaSuccess) return false;
+    // each slot's next block start, where its drafts read it: the accepted anchor and position. A slot scatters its own
+    // on its own stream behind the results' event, so whatever that stream runs next (the drafting passes, its
+    // draft_end) sees the accepted starts; the leader's is ordered here.
+    for (int i = 0; i < n; ++i) {
+        Session& p = *static_cast<Session*>(peers[i]);
+        DraftState& ds = *p.ds_;
+        const cudaStream_t st = &p == this ? stream_ : p.stream_;
+        if (&p != this && cudaStreamWaitEvent(p.stream_, ld.os_ev, 0) != cudaSuccess) return false;
+        if (cudaMemcpyAsync(ds.anchor, os_anchor(ld.os_out) + i, 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(ds.pos_dev, os_pos32(ld.os_out) + i, 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+            return false;
+    }
+    std::string err;
+    if (!check(err)) {
+        basalt::log::warn("basalt museglimmer", "the one-sync accept failed to launch: %s", err.c_str());
+        return false;
+    }
+    return true;
+}
+
+model::Result Session::batch_one_sync_join(int* accepted, int n) {
+    if (!ds_ || n < 1 || n > kBatchRows) return {model::Status::Error, "museglimmer: a one-sync readback of another shape"};
+    if (cudaEventSynchronize(ds_->os_ev) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: the one-sync accept failed"};
+    for (int i = 0; i < n; ++i) accepted[i] = os_acc(ds_->os_out_h)[i];
+    return {};
+}
+
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
     if (sh_->split && sh_->split->pipe_on && v.stream == sh_->split->stage0_stream) {
         SplitShared& sp = *sh_->split;

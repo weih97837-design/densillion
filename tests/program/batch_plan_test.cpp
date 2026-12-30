@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace {
@@ -384,12 +385,90 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
         if (s != 1) return false;
     return true;
 }
+
+// Proposal 6's restricted one-sync accept (batch_plan.hpp): the pure-CPU reference must agree, case for case, with
+// what the host's slot_window_accept commits for the same window: the accepted count is its greedy walk over the
+// window's drafts against the picks, the next anchor the pick after the last accepted draft, and the new position the
+// slot's position plus the accepted drafts and their pick. dn may fall short of the window's picks (fewer drafts
+// verified than rows drawn), and a stop, the length or context limit and a cancel keep at most the rows the emit rules
+// allow and leave no drafts after them — the one-sync round discards a finished slot's drafts by its want.
+void one_sync_accept_contract() {
+    using basalt::program::serve::batch_one_sync_accept;
+    using basalt::program::serve::batch_one_sync_accepted_count;
+    using basalt::program::serve::drafts_ahead;
+    std::mt19937 rng(20261230);
+    std::uniform_int_distribution<int32_t> tok(0, 999);
+    // the walk slot_window_accept runs for an unrestricted greedy window (no grammar, no logprobs, no tree)
+    const auto walk = [](const std::vector<int32_t>& win, const std::vector<int32_t>& out, int dn) {
+        int a = 0;
+        while (a < dn && win[(size_t) a + 1] == out[(size_t) a]) ++a;
+        return a;
+    };
+    for (int t = 0; t < 400; ++t) {
+        const int T = 1 + (int) (rng() % 8);
+        const int dn = t % 5 == 0 ? std::max(0, T - 2) : T - 1;   // sometimes fewer drafts than the rows drawn
+        std::vector<int32_t> win((size_t) T), out((size_t) T);
+        for (int i = 0; i < T; ++i) {
+            win[(size_t) i] = tok(rng);
+            out[(size_t) i] = tok(rng);
+        }
+        const int a = walk(win, out, dn);
+        const int64_t base = (int64_t) (rng() % 4096);
+        // the drafts slot_window_accept keeps run win[1..]: the reference takes the drafted tokens alone
+        const basalt::program::serve::BatchOneSyncAcceptResult r = batch_one_sync_accept(out.data(), win.data() + 1, dn, base);
+        check(r.accepted == a, "one-sync accept: the accepted count is the window's greedy walk");
+        check(r.accepted <= dn, "one-sync accept: no drafts past the dn the window verified");
+        check(r.next_anchor == out[(size_t) a], "one-sync accept: the next anchor is the pick after the last accepted draft");
+        check(r.new_pos == base + a + 1, "one-sync accept: the new position advances by the accepted drafts and their pick");
+    }
+    {   // the boundaries: no drafts, no picks, a first-row miss, a full match
+        const int32_t w[4] = {7, 8, 9, 10};       // the window: the anchor, then the drafts
+        const int32_t o[4] = {8, 9, 10, 44};      // the picks: all three drafts match
+        const int32_t miss[4] = {8, 9, 44, 44};   // the third pick misses the third draft
+        check(batch_one_sync_accepted_count(o, w + 1, 0) == 0, "one-sync accept: no drafts verifies none");
+        check(batch_one_sync_accepted_count(nullptr, w + 1, 3) == 0, "one-sync accept: no picks verifies none");
+        check(batch_one_sync_accepted_count(miss, w + 1, 3) == 2, "one-sync accept: the walk stops at the first miss");
+        check(batch_one_sync_accepted_count(o, w + 1, 2) == 2, "one-sync accept: the walk never passes the dn the window verified");
+        check(batch_one_sync_accepted_count(o, w + 1, 3) == 3, "one-sync accept: every draft matched takes them all");
+        const basalt::program::serve::BatchOneSyncAcceptResult r = batch_one_sync_accept(o, w + 1, 3, 40);
+        check(r.accepted == 3 && r.next_anchor == 44 && r.new_pos == 44, "one-sync accept: a full window's anchor and position");
+        const basalt::program::serve::BatchOneSyncAcceptResult m = batch_one_sync_accept(miss, w + 1, 3, 40);
+        check(m.accepted == 2 && m.next_anchor == 44 && m.new_pos == 43, "one-sync accept: a miss's anchor and position");
+    }
+    {   // a stop, the length or context limit, a cancel: the emit rules cap the rows a window keeps, and a window that
+        // finished asks for no drafts after it (the round leaves the slot's already-drafted ones unread)
+        std::uniform_int_distribution<int> small(1, 6);
+        for (int t = 0; t < 300; ++t) {
+            const int T = 2 + (int) (rng() % 7);
+            const int a = (int) (rng() % (size_t) T);
+            const bool stop = t % 4 == 0, eos = t % 7 == 0;
+            const int64_t produced = 1 + (int64_t) (rng() % 16), max_new = produced + (int64_t) small(rng);
+            const int64_t p = 1 + (int64_t) (rng() % 64), ctx = p + (int64_t) small(rng);
+            const int64_t most = 2 + (int64_t) (rng() % 6);
+            // slot_window_accept's emit cap (no grammar, no logprobs): the rows it may keep of the window's own
+            const int64_t max_emit =
+                stop ? 1 : std::min<int64_t>(std::max<int64_t>(0, max_new - produced), std::max<int64_t>(1, ctx - p - 1));
+            const int kept = (int) std::min<int64_t>((int64_t) a + 1, max_emit);
+            const char* fin = nullptr;
+            for (int i = 0; i < kept && fin == nullptr; ++i) {
+                if (eos && i == kept - 1) fin = "stop";
+                else if (stop) fin = "cancel";
+                else if (produced + (int64_t) i + 1 >= max_new || p + (int64_t) i + 2 > ctx) fin = "length";
+            }
+            check(kept >= 1 && kept <= a + 1, "one-sync accept: a finished window keeps at least its first row");
+            const int want = fin == nullptr && most > 1 ? drafts_ahead(T, (int) most) : 0;
+            if (fin != nullptr) check(want == 0, "one-sync accept: a stop, a length limit or a cancel discards the drafts");
+            else check(want > 0, "one-sync accept: a continuing window drafts ahead");
+        }
+    }
+}
 }  // namespace
 
 int run_batch_plan_test() {
     prompt_windows();
     prompt_yield();
     tail_window();
+    one_sync_accept_contract();
     using basalt::program::serve::batch_groups;
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;

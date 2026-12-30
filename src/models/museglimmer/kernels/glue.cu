@@ -383,4 +383,29 @@ void one_sync_accept_launch(int nslots, const int32_t* picks, const int* row0, c
                                                                    anchor, pos);
 }
 
+__global__ void one_sync_positions_kernel(const int32_t* const* pos, int B, int32_t* bpos) {
+    const int k = blockIdx.x;
+    const int32_t* p = pos[k];
+    if (p == nullptr) return;
+    const int32_t v = *p;
+    int32_t* out = bpos + (size_t) k * B * 3;
+    for (int j = threadIdx.x; j < B * 3; j += blockDim.x) out[j] = v + (int32_t) (j / 3);
+}
+
+void one_sync_positions_launch(int nblocks, const int32_t* const* pos, int B, int32_t* bpos, void* stream) {
+    if (nblocks < 1) return;
+    one_sync_positions_kernel<<<nblocks, 256, 0, (cudaStream_t) stream>>>(pos, B, bpos);
+}
+
+__global__ void one_sync_pos32_kernel(const int64_t* pos, int32_t* out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (int32_t) pos[i];
+}
+
+void one_sync_pos32_launch(const int64_t* pos, int32_t* out, int n, void* stream) {
+    if (n < 1) return;
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    one_sync_pos32_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(pos, out, n);
+}
+
 }  // namespace basalt::models::museglimmer

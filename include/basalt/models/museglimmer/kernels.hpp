@@ -404,4 +404,13 @@ void one_sync_accept_launch(int nslots, const int32_t* picks, const int* row0, c
                             const int32_t* const* drafts, const int64_t* base_pos, int* accepted,
                             int32_t* anchor, int64_t* pos, void* stream);
 
+/// Proposal 6 (restricted): a drafting pass's positions. `pos[k]` points at block k's accepted first position (a
+/// session's DraftState::pos_dev); block k's B rows at `bpos + k * B * 3` take the [B][3] table pos, pos + 1, ...,
+/// each axis the same, as a staged pass's would. One block a slot of the pass.
+void one_sync_positions_launch(int nblocks, const int32_t* const* pos, int B, int32_t* bpos, void* stream);
+
+/// Proposal 6 (restricted): the accept's new positions as int32 (the per-session pos_dev scatters take them from
+/// this mirror; the accept itself writes int64).
+void one_sync_pos32_launch(const int64_t* pos, int32_t* out, int n, void* stream);
+
 }  // namespace basalt::models::museglimmer

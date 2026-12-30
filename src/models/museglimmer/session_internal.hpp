@@ -181,6 +181,11 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
+    // proposal 6: the restricted one-sync path's hooks (session_decode.cpp stages, batch_draft.cpp drafts)
+    bool batch_one_sync_ready(const int* rows, const int* dn, const int64_t* base_pos, int n) const override;
+    bool batch_one_sync_stage(model::ModelSession* const* peers, const int* row0, const int* dn, const int64_t* base_pos,
+                              int n) override;
+    model::Result batch_one_sync_join(int* accepted, int n) override;
     // A split submits the per-card graphs and optional head in split_window.
     bool batch_captured() const override { return !m_.cut().split(); }
     bool batch_stage0_capable() const override {
@@ -249,6 +254,13 @@ public:
     // batch_draft.cpp: the blocks of several sessions of this model in passes through the shared scratch
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
+    model::Result draft_batch_one_sync(model::ModelSession* const* peers, const int64_t* base_pos, const int* n,
+                                       const int* rows, int count) override;
+
+    /// The window's greedy picks as they lie on the card (batch_draw_all's rows, one a window row) and the window's
+    /// staged tokens (io: [rows] tokens, then [rows] positions): the one-sync accept reads both.
+    const int32_t* batch_picks_device() const { return pick_; }
+    const int32_t* batch_tokens_device() const { return x_->io; }
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
@@ -411,8 +423,10 @@ private:
                       bool staged = false, int next = 0, bool next_taps = false, int tap_row0 = 0, int next_tap_row0 = 0);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
-    // scratch's rows hold
-    model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    // scratch's rows hold; one-sync (proposal 6) reads each block's anchor and position on the card, pos[i] the session's
+    // position before its window and rows[i] the rows it verified
+    model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count,
+                               bool one_sync = false, const int* rows = nullptr);
     // batch_draft.cpp: a lone session's block of B rows, its tree left in ds_->tree; and the stages of any pass on the main
     // scratch: the embedding and the layers, the head and the selector over normed rows, a single block's tree
     void draft_solo(int32_t anchor, int64_t pos, int B);

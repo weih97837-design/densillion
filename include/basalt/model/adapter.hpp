@@ -323,6 +323,34 @@ public:
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().
     virtual Result decode_batch(ModelSession* const* sessions, const DecodeRequest* reqs, int n);
+    // ---- proposal 6: the restricted one-sync validation-to-draft path (opt-in, BASALT_BATCH_ONE_SYNC=1). The host
+    // checks the slot-level disqualifiers (reading, tree, sampled requests, grammar, logprobs, prompt lookup, LoRA,
+    // adapters); the model answers for the rest.
+
+    /// True when this model runs the restricted path for a window of `n` slots that verify `rows[i]` rows each (`dn[i]`
+    /// drafts, so rows[i] = dn[i] + 1 for a slot that drafts) from `base_pos[i]`: a drafter whose blocks the path
+    /// drafts, one card, and room for a block past every drafting slot's longest accepted position (base + rows). The
+    /// default: no such path.
+    virtual bool batch_one_sync_ready(const int* rows, const int* dn, const int64_t* base_pos, int n) const {
+        (void) rows; (void) dn; (void) base_pos; (void) n;
+        return false;
+    }
+    /// On the leader, queued on the batch stream after the window's draws, with no host sync: every slot's accepted
+    /// count, next anchor and new position computed on the card (`row0[i]` is the slot's first row of the window's rows,
+    /// `peers[i]` its session, `dn[i]` the drafts its window verified), copied to pinned memory, and each slot's next
+    /// block start written where its drafts read it. False: the restricted path is off for this window and the host path
+    /// runs. The round reads the results back with batch_one_sync_join.
+    virtual bool batch_one_sync_stage(ModelSession* const* peers, const int* row0, const int* dn, const int64_t* base_pos,
+                                      int n) {
+        (void) peers; (void) row0; (void) dn; (void) base_pos; (void) n;
+        return false;
+    }
+    /// Waits for batch_one_sync_stage's results and copies the accepted counts (in the stage's order) to `accepted`:
+    /// the readback of the round's accept, valid while its drafts still run. The default: not supported.
+    virtual Result batch_one_sync_join(int* accepted, int n) {
+        (void) accepted; (void) n;
+        return {Status::NotImplemented, "no one-sync path"};
+    }
     /// True when this session's decode_batch can overlap two disjoint microbatches across a 2-card layer split:
     /// decode_batch_stage0 runs on card 0 (main thread) while decode_batch_stage1 of an earlier microbatch runs
     /// concurrently on card 1 (worker thread). Default false: standard serial decode_batch.
@@ -470,6 +498,15 @@ public:
     /// draft_begin for `count` sessions of this model (peers[i] after anchors[i] at pos[i], n[i] drafts), in one pass where
     /// the model can; each session's draft_end then reads its own.  The default starts each in turn.
     virtual Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    /// Proposal 6's one-sync drafts (batch_draft.cpp): the pass of draft_batch, but each block's anchor and position are
+    /// read on the card (the batch_one_sync_stage of the round's window wrote them); `base_pos[i]` is peers[i]'s position
+    /// before its window and `rows[i]` the rows it verified, whose longest accepted position (base + rows) the host
+    /// checks run against. The default: not supported.
+    virtual Result draft_batch_one_sync(ModelSession* const* peers, const int64_t* base_pos, const int* n, const int* rows,
+                                        int count) {
+        (void) peers; (void) base_pos; (void) n; (void) rows; (void) count;
+        return {Status::NotImplemented, "this model has no one-sync drafts"};
+    }
     /// Whether draft `j` (from 0) of `n` can be in the next window, from the chances of drafts 0..j (the later ones not
     /// known yet).
     using DraftNeed = std::function<bool(const float* chance, int j, int n)>;

@@ -107,6 +107,12 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
     ds->conf = (float*) a(kRows * 4);
     ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree));
     ds->tree_scale = (float*) a(2 * kTreeNodes * 4);
+    // proposal 6's one-sync staging: the launch's inputs and results (one packed block each), a pass's per-block
+    // position pointers, and the accepted position its drafts read
+    ds->pos_dev = (int32_t*) a(4);
+    ds->os_in = (uint8_t*) a(os_in_bytes);
+    ds->os_out = (uint8_t*) a(os_out_bytes);
+    ds->os_ps = (const int32_t**) a(bk::kWindowSegsMax * 8);
 }
 
 }  // namespace
@@ -221,6 +227,7 @@ Session::~Session() {
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
+    if (ds_ && ds_->os_ev) cudaEventDestroy(ds_->os_ev);
     if (ready_ev_) cudaEventDestroy(ready_ev_);
     if (prompt_ev_) cudaEventDestroy(prompt_ev_);
     if (pipe_ev_) cudaEventDestroy(pipe_ev_);
@@ -327,10 +334,13 @@ bool Session::init(std::string& err) {
         pool_draft_rings(g_, fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
-                            {(void**) &ds_->blk_h, 4 * kRows * 4}, {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
+                            {(void**) &ds_->blk_h, 4 * kRows * 4}, {(void**) &ds_->tree_h, sizeof(bk::DraftTree)},
+                            {(void**) &ds_->os_in_h, os_in_bytes}, {(void**) &ds_->os_out_h, os_out_bytes},
+                            {(void**) &ds_->os_ps_h, bk::kWindowSegsMax * 8}}) {
             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(*p);
         }
+        if (ok && cudaEventCreateWithFlags(&ds_->os_ev, cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {
         bool took = true;

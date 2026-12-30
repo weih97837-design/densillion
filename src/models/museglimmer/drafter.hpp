@@ -60,6 +60,21 @@ inline uint64_t draft_ring_bytes(const DraftGeometry& d) {
     return (uint64_t) d.layers * 2 * draft_ring_cells(d) * d.n_kv * d.hd * 2;
 }
 
+/// The one-sync accept launch's packed staging (kBatchRows entries a field, one allocation a block): the views of the
+/// input block (each launch slot's first row, the drafts it verified, the drafted rows' device address and its position
+/// before the window) and of the result block (the accepted count, the next anchor, the new position and its int32
+/// mirror the per-session pos_dev scatter copies from).
+inline int* os_row0(uint8_t* b) { return (int*) b; }
+inline int* os_dn(uint8_t* b) { return os_row0(b) + kBatchRows; }
+inline const int32_t** os_drafts(uint8_t* b) { return (const int32_t**) (os_dn(b) + kBatchRows); }
+inline int64_t* os_base(uint8_t* b) { return (int64_t*) (os_drafts(b) + kBatchRows); }
+inline constexpr size_t os_in_bytes = (size_t) kBatchRows * (4 + 4 + 8 + 8);
+inline int* os_acc(uint8_t* b) { return (int*) b; }
+inline int32_t* os_anchor(uint8_t* b) { return (int32_t*) (os_acc(b) + kBatchRows); }
+inline int64_t* os_pos(uint8_t* b) { return (int64_t*) (os_anchor(b) + kBatchRows); }
+inline int32_t* os_pos32(uint8_t* b) { return (int32_t*) (os_pos(b) + kBatchRows); }
+inline constexpr size_t os_out_bytes = (size_t) kBatchRows * (4 + 4 + 8 + 4);
+
 /// The drafter's scratch beside a forward's (Shared's, R rows): the taps' sum and a block's buffers.
 struct DraftScratch {
     float* dacc = nullptr;       ///< [R][E] the taps' projected sum of the window's rows
@@ -107,6 +122,19 @@ struct DraftState {
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
+
+    // Proposal 6 (restricted one-sync, BASALT_BATCH_ONE_SYNC=1): the accept kernel's results reach the host once a
+    // round, and the drafts read their block's start on the card. The leader of a stage holds the launch's inputs and
+    // results (packed views below); every session takes the accepted anchor and position its drafts read (anchor and
+    // pos_dev), and a drafting pass stages its blocks' pos_dev pointers. All null without a drafter.
+    int32_t* pos_dev = nullptr;      ///< device [1]: the accepted next block's position (the drafts' blocks read it)
+    uint8_t* os_in = nullptr;        ///< device: the accept launch's inputs (os_row0/os_dn/os_drafts/os_base below)
+    uint8_t* os_out = nullptr;       ///< device: its results (os_acc/os_anchor/os_pos/os_pos32 below)
+    const int32_t** os_ps = nullptr;  ///< device [kernels::kWindowSegsMax]: a pass's blocks' pos_dev pointers
+    uint8_t* os_in_h = nullptr;      ///< pinned staging of os_in
+    uint8_t* os_out_h = nullptr;     ///< pinned staging of os_out
+    const int32_t** os_ps_h = nullptr;  ///< pinned staging of os_ps
+    cudaEvent_t os_ev = nullptr;     ///< the results' readback is valid once this has fired
 
     void clear_offer() {
         pending = 0;

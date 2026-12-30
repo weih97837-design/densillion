@@ -744,15 +744,62 @@ bool Runtime::batch_round() {
         std::vector<int32_t> anchors;
         std::vector<int64_t> dpos;
         std::vector<int> dn;
+        // Proposal 6 (opt-in, BASALT_BATCH_ONE_SYNC=1): the restricted one-sync path for a group of two or more decoding
+        // slots whose windows all drew together (each greedy, no logit bias or penalty history, no grammar or script
+        // filter, no logprobs, no prompt lookup, no adapter, no tree) and whose model answers for the rest
+        // (batch_one_sync_ready). The card then computes the slots' accepts right after the window, the drafts read
+        // their block starts on the card, and the host settles every slot's books once, from the round's readback,
+        // while the drafts run. Any other group runs as before, bit for bit.
+        bool group_one_sync = false;
+        std::vector<int> os_row0, os_dn, os_rows, os_ds_rows;
+        std::vector<int64_t> os_base, os_ds_base;
+        std::vector<size_t> os_ds_slot;   // the group positions whose drafts the round launched
+        if (batch_one_sync_enabled() && group.size() >= 2) {
+            bool eligible = true;
+            int row_acc = 0;
+            for (const size_t i : group) {
+                const SlotWin& w = wins[i];
+                const BSlot& sl = bs[(size_t) act[i]];
+                const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) act[i]];
+                if (w.reading || w.tree_acc >= 0 || w.T < 1 || !(sp.greedy || sp.temperature <= 0.0f) ||
+                    (sl.guard && sl.guard->on()) || sl.script_guard.on || !sl.bias.empty() || sl.pen_n > 0 ||
+                    sl.lp_top >= 0 || sl.sfx || sl.active_adapter() != 0) {
+                    eligible = false;
+                    break;
+                }
+                os_row0.push_back(row_acc);
+                row_acc += rows[i];
+                os_rows.push_back(w.T);
+                os_dn.push_back(w.T - 1);   // the drafts the window verified
+                os_base.push_back(sl.p);
+            }
+            group_one_sync = eligible && row_acc <= slot_session(act[0]).batch_rows() &&
+                             ss[0]->batch_one_sync_ready(os_rows.data(), os_dn.data(), os_base.data(), (int) group.size());
+        }
+        for (const size_t i : group) wins[i].one_sync = group_one_sync;
+        if (group_one_sync) {
+            // the accepts go to the card now, with each slot's next block start written where its drafts read it; the
+            // slots' books stay open until the round's readback. A stage that will not launch (or failed to) leaves the
+            // group on the host path, whose accept recomputes everything the stage would have.
+            if (!ss[0]->batch_one_sync_stage(ss.data(), os_row0.data(), os_dn.data(), os_base.data(), (int) group.size()))
+                group_one_sync = false;
+            for (const size_t i : group) wins[i].one_sync = group_one_sync;
+            if (group_one_sync)   // the slots' books are open: their wants start at the rule's own, capped below as usual
+                for (const size_t i : group)
+                    if (!wins[i].reading && slot_session(act[i]).max_window() > 1)
+                        wins[i].want = drafts_ahead(wins[i].T, slot_session(act[i]).max_window());
+        }
         for (const size_t i : group) {
             wins[i].round0 = t0;
             wins[i].tw0 = tw0;
             wins[i].tw1 = tw1;
             wins[i].solo = group.size() == 1;
-            if (!slot_window_accept(act[i], wins[i])) return false;
-            kept.push_back(wins[i].kept);
-            if (!wins[i].reading) round_tokens += wins[i].kept;
-            if (wins[i].fin != nullptr) ++round_fin;
+            if (!wins[i].one_sync) {
+                if (!slot_window_accept(act[i], wins[i])) return false;
+                if (!wins[i].reading) round_tokens += wins[i].kept;
+                if (wins[i].fin != nullptr) ++round_fin;
+            }
+            kept.push_back(wins[i].kept);   // a one-sync slot's kept rows follow its readback
         }
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
@@ -771,30 +818,20 @@ bool Runtime::batch_round() {
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));
-                anchors.push_back(sl.x);
-                dpos.push_back(sl.p);
+                // a one-sync slot's block starts on the card: its anchor and position are the stage's, and its checks
+                // run against the longest accepted position (base + rows)
+                if (wins[i].one_sync) {
+                    os_ds_base.push_back(sl.p);
+                    os_ds_rows.push_back(wins[i].T);
+                    os_ds_slot.push_back(i);
+                } else {
+                    anchors.push_back(sl.x);
+                    dpos.push_back(sl.p);
+                }
                 // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
                 // window) the most a window takes
                 dn.push_back(full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
-        }
-        // Proposal 6 (opt-in): mark windows that qualify for the restricted one-sync path. The path itself
-        // stays on the current, verified-equivalent sequence unless the device-side core is enabled; this only
-        // records eligibility for diagnostics and future wiring. Default off.
-        {
-            bool group_one_sync = batch_one_sync_enabled();
-            for (const size_t i : group) {
-                if (wins[i].reading || wins[i].tree_acc >= 0) { group_one_sync = false; break; }
-                const BSlot& slg = bs[(size_t) act[i]];
-                const basalt::kernels::SamplerParams& spg = slot_sampling[(size_t) act[i]];
-                if (!(spg.greedy || spg.temperature <= 0.0f)) { group_one_sync = false; break; }
-                if (slg.guard && slg.guard->on()) { group_one_sync = false; break; }
-                if (slg.script_guard.on) { group_one_sync = false; break; }
-                if (slg.lp_top >= 0) { group_one_sync = false; break; }
-                if (slg.sfx) { group_one_sync = false; break; }
-                if (slg.active_adapter() != 0) { group_one_sync = false; break; }
-            }
-            for (const size_t i : group) wins[i].one_sync = group_one_sync;
         }
         const Clock::time_point kept0 = Clock::now();
         if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
@@ -804,18 +841,53 @@ bool Runtime::batch_round() {
         struct Resume {
             ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
         } resume;
-        // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
-        for (const size_t i : group) slot_window_emit(act[i], wins[i]);
+        // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here); a
+        // one-sync group's tokens go out after its readback, which is what decides them
+        for (const size_t i : group)
+            if (!wins[i].one_sync) slot_window_emit(act[i], wins[i]);
+        bool os_drafts_ok = true;
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
-            const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
+            const basalt::model::Result r =
+                group_one_sync
+                    ? ds[0]->draft_batch_one_sync(ds.data(), os_ds_base.data(), dn.data(), os_ds_rows.data(), (int) ds.size())
+                    : ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
             const double draft_ms = ms_since(draft0);
             gap_work_ms += draft_ms;
             round_draft_ms += draft_ms;
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
-            for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
+            os_drafts_ok = r.ok();
+            for (const size_t i : group)
+                if (!wins[i].one_sync) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
         stats_lookups_end();
+        if (group_one_sync) {
+            // the round's readback, then each slot's books once: its accept (the card's accepted count drives it, the
+            // same number its drafts drew their blocks with), the rows it keeps, its tokens out. A slot whose window
+            // finished (a stop, the length or context limit, a cancel) asks for no drafts after it and leaves the ones
+            // it already has unread; the KV a refused block would have taken never launched it.
+            std::vector<int> os_acc((size_t) group.size(), 0);
+            if (const basalt::model::Result r = ss[0]->batch_one_sync_join(os_acc.data(), (int) group.size()); !r.ok())
+                return failed(r.message);
+            const Clock::time_point kept1 = Clock::now();
+            size_t gi = 0;
+            for (const size_t i : group) {
+                const int acc = os_acc[gi];
+                if (!slot_window_accept(act[i], wins[i], acc)) return false;
+                kept[gi] = wins[i].kept;
+                ++gi;
+                if (!wins[i].reading) round_tokens += wins[i].kept;
+                if (wins[i].fin != nullptr) ++round_fin;
+                // the slot reads the drafts the round launched for it, and only those: a slot the caps left out (or
+                // whose block the KV refused) ends its round with none, however many its accept would ask for now
+                wins[i].drafting = os_drafts_ok && wins[i].want > 0 &&
+                                   std::find(os_ds_slot.begin(), os_ds_slot.end(), i) != os_ds_slot.end();
+            }
+            if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok())
+                return failed(r.message);
+            gap_work_ms += ms_since(kept1);
+            for (const size_t i : group) slot_window_emit(act[i], wins[i]);
+        }
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;
         basalt::model::beside_yield().store(false, std::memory_order_release);

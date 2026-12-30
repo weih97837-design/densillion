@@ -203,7 +203,9 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
 }
 
 // The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
-bool Runtime::slot_window_accept(int b, SlotWin& w) {
+// `accepted` at least 0 is the accept the card computed (proposal 6's one-sync round): the walk trusts it instead of the
+// picks, the same number the drafts drew their blocks with; -1 walks the window as before.
+bool Runtime::slot_window_accept(int b, SlotWin& w, int accepted) {
     {
         BSlot& sl = bs[(size_t) b];
         if (sl.gate) {   // every fed row stays; scored rows go to the gate before the position moves
@@ -266,6 +268,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<int32_t>& out_ = w.out;
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
+    else if (accepted >= 0) a = std::min(accepted, T - 1);
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
