@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace basalt::models::museglimmer {
 
@@ -138,7 +140,17 @@ inline uint64_t quark_shadow_session_bytes(int64_t cap_cells, int globals, int n
     return uint64_t(globals > 0 ? globals : 0) * 2 * quark_shadow_plane_bytes(cap_cells, n_kv, hd);
 }
 
+/// Proposal 1, B group (experiment only): `BASALT_QUARK_SHADOW=0` disables the resident shadow planes.
+/// Read on every call, not cached, so a session start and the capacity planning that precedes it always
+/// agree; both go through quark_shadow_cap, so disabling here also drops the planes from conv_bytes and
+/// kv_floor_shape and the freed VRAM becomes KV room. Unset or any other value keeps the default behaviour.
+/// The planes themselves are untouched: with cap 0 no plane is allocated and prompt chunks use the
+/// existing borrowed staging plane.
+inline bool quark_shadow_disabled_from(const char* v) { return v != nullptr && std::strcmp(v, "0") == 0; }
+inline bool quark_shadow_disabled() { return quark_shadow_disabled_from(std::getenv("BASALT_QUARK_SHADOW")); }
+
 inline int64_t quark_shadow_cap(int64_t context, int globals, int n_kv, int hd, int sessions = 1) {
+    if (quark_shadow_disabled()) return 0;
     int64_t cap = std::min(context, kQuarkShadowMaxCells);
     if (globals <= 0 || n_kv <= 0 || hd <= 0) return 0;
     const uint64_t per_session = kQuarkShadowBudgetBytes / uint64_t(sessions > 0 ? sessions : 1);

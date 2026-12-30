@@ -4,6 +4,8 @@
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
 
+#include "basalt/model/round_diag.hpp"
+
 #include <array>
 #include <exception>
 #include <iterator>
@@ -795,9 +797,10 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
             unpaced.store(false, std::memory_order_release);
             const int64_t s = share();
             const int64_t waited_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - last_round).count();
-            if (!basalt::model::beside_should_run_round(credit.load(std::memory_order_acquire), s,
-                                                        need.load(std::memory_order_acquire), waited_us,
-                                                        basalt::model::beside_wait_budget_us(baseline_round_us))) {
+            const int64_t credit_now = credit.load(std::memory_order_acquire);
+            const int64_t need_now = need.load(std::memory_order_acquire);
+            const int64_t wait_budget_us = basalt::model::beside_wait_budget_us(baseline_round_us);
+            if (!basalt::model::beside_should_run_round(credit_now, s, need_now, waited_us, wait_budget_us)) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
@@ -805,6 +808,15 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
             if (!rt_.next_batch_window()) failed = true;
             const auto t1 = Clock::now();
             const int64_t round_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            if (basalt::model::round_diag_enabled()) {
+                // The wait's end reason, from the same values that decided to run (not pace_: those events are untimed).
+                const basalt::model::BesideWaitEnd end =
+                    need_now > 0 && credit_now < need_now ? basalt::model::BesideWaitEnd::kNeed
+                    : credit_now <= s / 4                 ? basalt::model::BesideWaitEnd::kLowCredit
+                    : waited_us >= wait_budget_us         ? basalt::model::BesideWaitEnd::kBudget
+                                                          : basalt::model::BesideWaitEnd::kOther;
+                basalt::model::round_diag().record_beside_round(waited_us, round_us, end);
+            }
             baseline_round_us = basalt::model::beside_update_round_us(baseline_round_us, round_us);
             last_round = t1;
             basalt::model::beside_grant(share());

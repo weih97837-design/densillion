@@ -5,8 +5,13 @@
 #include "models/museglimmer/model.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <vector>
+
+#if defined(_WIN32)
+#include <process.h>
+#endif
 
 using namespace basalt;
 namespace mg = basalt::models::museglimmer;
@@ -19,9 +24,21 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_failures;
 }
 
+void set_shadow_env(const char* value) {
+#if defined(_WIN32)
+    _putenv_s("BASALT_QUARK_SHADOW", value == nullptr ? "" : value);
+#else
+    if (value == nullptr)
+        unsetenv("BASALT_QUARK_SHADOW");
+    else
+        setenv("BASALT_QUARK_SHADOW", value, 1);
+#endif
+}
+
 }  // namespace
 
 int main() {
+    set_shadow_env(nullptr);  // the cap checks below pin the default (enabled) behaviour
     int64_t first = -1;
     // first chunk: nothing decoded yet, decode the whole prefix
     check(mg::quark_shadow_range(0, 0, mg::kQuarkSink, 4096, 32768, &first) && first == 0,
@@ -75,6 +92,23 @@ int main() {
     check(solo - twelve == mg::quark_shadow_session_bytes(32768, 32, 2, 128) -
                                mg::quark_shadow_session_bytes(4096, 32, 2, 128),
           "conv_bytes differs by exactly the shadow planes between one and twelve sessions");
+    // Proposal 1 B group: BASALT_QUARK_SHADOW=0 is the only disabling value, and it flows through
+    // quark_shadow_cap into both the allocation and the capacity planning (conv_bytes).
+    check(mg::quark_shadow_disabled_from("0") && !mg::quark_shadow_disabled_from("1") &&
+              !mg::quark_shadow_disabled_from("") && !mg::quark_shadow_disabled_from(nullptr),
+          "only \"0\" disables the shadow planes");
+    set_shadow_env(nullptr);
+    check(mg::quark_shadow_cap(131072, 13, 2, 128, 12) == 8192, "shadow cap is unchanged with the switch unset");
+    set_shadow_env("1");
+    check(mg::quark_shadow_cap(131072, 13, 2, 128, 12) == 8192, "shadow cap is unchanged with the switch on");
+    set_shadow_env("0");
+    check(mg::quark_shadow_cap(131072, 13, 2, 128, 12) == 0, "BASALT_QUARK_SHADOW=0 returns a zero cap");
+    const uint64_t disabled = mg::conv_bytes(g, 131072, mg::KvType::Quark, false, mg::kRows, false, 12);
+    check(twelve - disabled == mg::quark_shadow_session_bytes(4096, 32, 2, 128),
+          "conv_bytes drops exactly the 12-session shadow planes when disabled");
+    check(mg::quark_shadow_session_bytes(mg::quark_shadow_cap(131072, 13, 2, 128, 12), 13, 2, 128) == 0,
+          "a disabled cap plans no shadow bytes");
+    set_shadow_env(nullptr);
     std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
 }

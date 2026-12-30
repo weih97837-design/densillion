@@ -12,6 +12,7 @@
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/round_diag.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
 
@@ -806,6 +807,13 @@ bool Runtime::batch_round() {
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (bandits) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
+    if (basalt::model::round_diag_enabled()) {
+        std::vector<int> kept;
+        kept.reserve(wins.size());
+        for (const auto& w : wins) kept.push_back(w.kept);
+        const uint64_t rounds = basalt::model::round_diag().record_draft_round(rows, kept);
+        basalt::model::round_diag_flush_if_due(rounds);
+    }
     return true;
 }
 

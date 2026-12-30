@@ -1,9 +1,11 @@
 // tests/program/beside_pace_test.cpp - concurrent prompt read pacing: step budget floor, depth-scaled slice cost,
-// capped credit refills, wait-budget scheduling, yield isolation, and unpaced stop/drain behavior (CPU only).
+// capped credit refills, wait-budget scheduling, yield isolation, unpaced stop/drain behavior, the time budget's
+// learner, and the paced slice plan's bookkeeping (CPU only).
 #include "basalt/model/beside.hpp"
 
 #include "basalt/platform/clock.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cstdint>
@@ -285,6 +287,143 @@ void test_pick_policy() {
     check(st2.pick({{30, 9, 2}, {30, 9, 1}}) == 1, "oldest guarantee breaks age ties by arrival order");
 }
 
+// Replays PromptPath::forward's paced loop against the pure plan: the slices it would take (event slot, first
+// layer, layers), with the invariants the CUDA loop relies on checked on the way. The waits and records live in
+// the loop exactly as in forward: a wait at slice n targets the same slot's record from slice n - 2.
+struct PlannedSlice {
+    int slot;
+    int first;
+    int layers;
+};
+
+std::vector<PlannedSlice> run_paced_chunk(int l0, int l1, int (*layers_of)(int, int)) {
+    using basalt::model::BesideSlicePlan;
+    BesideSlicePlan slices(l0);
+    std::vector<PlannedSlice> taken;
+    std::vector<int> end_records[2];   // per slot: the layers whose slice end was recorded, in order
+    for (int l = l0; l < l1; ++l) {
+        if (slices.at_boundary(l)) {
+            const int layers = layers_of(l, l1 - l);
+            const int slot = slices.begin(l, layers);
+            taken.push_back({slot, l, layers});
+            check(layers >= 1, "a slice is at least one layer");
+            check(slices.next_boundary > l, "a slice's next boundary moves past its first layer");
+            if (slices.index >= 2)
+                check(!end_records[slot].empty(), "a wait at slice n follows the same slot's record from slice n - 2");
+        }
+        if (slices.index >= 0 && slices.end_of_slice(l, l1)) end_records[slices.slot()].push_back(l);
+    }
+    return taken;
+}
+
+int layers_fixed2(int, int left) { return std::min(2, left); }
+int layers_one(int, int) { return 1; }
+int layers_alternating(int l, int left) { return (l / 4) % 2 == 0 ? std::min(2, left) : 1; }
+
+void test_slice_plan() {
+    using basalt::model::BesideSlicePlan;
+
+    check(BesideSlicePlan::kSlice == 2, "the default slice is two layers, as before the learner");
+    check(BesideSlicePlan::first_boundary(0) == 0 && BesideSlicePlan::first_boundary(1) == 2 &&
+              BesideSlicePlan::first_boundary(49) == 50,
+          "the first boundary is the first even layer at or after the chunk's start");
+
+    // A plain 52-layer chunk at the default two layers: 26 slices, slots alternate, boundaries advance by two.
+    {
+        const std::vector<PlannedSlice> taken = run_paced_chunk(0, 52, layers_fixed2);
+        check((int) taken.size() == 26, "a 52-layer chunk takes 26 two-layer slices");
+        for (size_t i = 0; i < taken.size(); ++i) {
+            check(taken[i].slot == (int) (i % 2), "two slices stay in flight, slot = order % 2");
+            check(taken[i].first == (int) (2 * i), "a two-layer chunk's boundaries are the even layers");
+            check(taken[i].layers == 2, "an interior slice takes both its layers");
+        }
+        check(taken.back().first + taken.back().layers == 52, "the last slice ends at the chunk's last layer");
+    }
+    // An odd chunk: the last slice takes the one layer that is left.
+    {
+        const std::vector<PlannedSlice> taken = run_paced_chunk(0, 51, layers_fixed2);
+        check((int) taken.size() == 26, "a 51-layer chunk still takes 26 slices");
+        check(taken.back().layers == 1, "the tail slice takes the one layer left");
+        check(taken.back().first == 50, "the tail slice starts at the chunk's last boundary");
+    }
+    // A learned-slow chunk caps every slice at one layer: 52 slices, boundaries advance by one.
+    {
+        const std::vector<PlannedSlice> taken = run_paced_chunk(0, 52, layers_one);
+        check((int) taken.size() == 52, "one-layer slices take one slice a layer");
+        for (size_t i = 0; i < taken.size(); ++i) {
+            check(taken[i].slot == (int) (i % 2), "one-layer slices still alternate the two slots");
+            check(taken[i].first == (int) i, "one-layer slices take every layer");
+        }
+    }
+    // A learner flipping between two and one layers: boundaries follow the returned layers, slots alternate.
+    {
+        const std::vector<PlannedSlice> taken = run_paced_chunk(0, 52, layers_alternating);
+        int expect = 0;
+        for (const PlannedSlice& s : taken) {
+            check(s.first == expect, "mixed slice sizes start each slice where the last ended");
+            expect = s.first + s.layers;
+        }
+        check(expect == 52, "mixed slice sizes cover the chunk exactly");
+    }
+    // The chunk's first boundary past an odd start: the layers before it run inside the first slice's wait
+    // window (no take, no record of their own), and the slices still cover the rest.
+    {
+        const std::vector<PlannedSlice> taken = run_paced_chunk(49, 52, layers_fixed2);
+        check(taken.size() == 1 && taken[0].first == 50 && taken[0].layers == 2,
+              "an odd start takes its first slice at the next even layer and covers the rest");
+    }
+    // A one-layer chunk that starts odd takes no boundary: the plan stays before its first slice, and the
+    // chunk's end record keeps the original layer-divided slot.
+    {
+        BesideSlicePlan slices(1);
+        check(!slices.at_boundary(1), "an odd-start one-layer chunk takes no boundary");
+        check(slices.index == -1, "a chunk with no boundary stays before its first slice");
+        const int slot = slices.index >= 0 ? slices.slot() : (1 / BesideSlicePlan::kSlice) % 2;
+        check(slot == 0, "the unbounded chunk's end record keeps the layer-divided slot, as before the learner");
+    }
+    // A non-positive slice size cannot stall the loop: the plan moves at least one layer.
+    {
+        BesideSlicePlan slices(0);
+        const int slot = slices.begin(0, 0);
+        check(slot == 0 && slices.next_boundary == 1, "a degenerate size still advances one layer");
+    }
+}
+
+void test_budget_thread_isolation() {
+    // One BesideTimeBudget per prompt path and one beside worker at a time: a budget only ever sees its own
+    // session's slices. Threads with separate budgets must converge to the solo run's exact rates, which pins
+    // both the learner's determinism and that no state is shared between instances.
+    constexpr int kThreads = 4, kIters = 2000;
+    basalt::model::BesideTimeBudget solo;
+    for (int i = 0; i < kIters; ++i) {
+        solo.observe_slice(120000, 2, 2048);
+        (void) solo.max_slice_layers(2);
+        solo.observe_slice(40000, 1, 1024);
+        (void) solo.predicted_us(2);
+    }
+
+    std::vector<basalt::model::BesideTimeBudget> budgets((size_t) kThreads);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t)
+        workers.emplace_back([&budgets, t] {
+            basalt::model::BesideTimeBudget& b = budgets[(size_t) t];
+            for (int i = 0; i < kIters; ++i) {
+                b.observe_slice(120000, 2, 2048);
+                (void) b.max_slice_layers(2);
+                b.observe_slice(40000, 1, 1024);
+                (void) b.predicted_us(2);
+            }
+        });
+    for (std::thread& t : workers) t.join();
+    for (const basalt::model::BesideTimeBudget& b : budgets) {
+        check(b.samples == 2 * kIters, "a worker's budget sees exactly its own session's slices");
+        check(b.us_per_layer == solo.us_per_layer, "a worker's rate matches the solo run's exactly");
+        check(b.us_per_token == solo.us_per_token, "a worker's token rate matches the solo run's exactly");
+        check(&budgets[0] != &budgets[1] && budgets[0].samples == budgets[1].samples,
+              "each prompt path's budget stands alone");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -294,6 +433,8 @@ int main() {
     test_wait_budget_and_round_trigger();
     test_time_budget();
     test_pick_policy();
+    test_slice_plan();
+    test_budget_thread_isolation();
     test_concurrent_pacing_and_yield_isolation();
     std::printf("beside_pace_test: %d checks passed\n", checks);
     return 0;

@@ -1,6 +1,8 @@
 // src/model/batch_driver.cpp - decode_batch for any model (batch_driver.hpp).
 #include "basalt/model/batch_driver.hpp"
 
+#include "basalt/model/round_diag.hpp"
+
 namespace basalt::model {
 
 Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeRequest* reqs, int n) {
@@ -75,6 +77,7 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
     }
     BatchShared& sh = batch_shared();
     if (!batch_captured()) {
+        if (round_diag_enabled()) round_diag().record_graph(GraphOutcome::kDirect);
         if (!batch_forward(v, err)) {
             {
                 core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the drain only
@@ -83,13 +86,19 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
             return {Status::Error, who + ": " + err};
         }
     } else if (core::CapturedGraph* g = sh.graphs.find(key)) {
+        if (round_diag_enabled()) round_diag().record_graph(GraphOutcome::kHit);
         if (!g->launch(st, err)) return {Status::Error, who + ": " + err};
     } else if (uint8_t* seen = sh.seen.find(key); seen == nullptr) {
+        if (round_diag_enabled()) round_diag().record_graph(GraphOutcome::kFirst);
         sh.seen.insert(std::move(key), uint8_t(BatchShared::kSeenOnce));
         if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
     } else if (*seen == BatchShared::kGraphless || batch_capture_held().load(std::memory_order_relaxed)) {
+        if (round_diag_enabled())
+            round_diag().record_graph(batch_capture_held().load(std::memory_order_relaxed) ? GraphOutcome::kHeld
+                                                                                          : GraphOutcome::kGraphless);
         if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
     } else {
+        if (round_diag_enabled()) round_diag().record_graph(GraphOutcome::kSecondCapture);
         // a composition's first window runs as launched, then is captured for the next ones: the graph is built while
         // the card runs the window
         if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
@@ -128,6 +137,7 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
             sh.graphs.insert(std::move(key), std::move(fresh));
         }
     }
+    if (round_diag_enabled()) round_diag_flush_if_due(round_diag().graph_windows.load(std::memory_order_relaxed));
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
     // each session its rows back, then its draws, all queued; one sync, then the picks
     std::vector<const int32_t*> picks((size_t) n, nullptr);

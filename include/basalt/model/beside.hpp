@@ -174,6 +174,33 @@ struct BesideTimeBudget {
     }
 };
 
+/// A paced chunk's slice bookkeeping: which slice is in flight, the slot its pace events live on (two in
+/// flight, slot = order % 2), and the layer the next slice starts at. Pure so the CPU tests pin the
+/// invariants the CUDA loop in PromptPath::forward relies on (beside_pace_test.cpp): a slice is at least
+/// one layer, the next boundary always moves past the slice's first layer, and a slot's wait (slice index
+/// >= 2) always follows that same slot's record earlier in the chunk.
+struct BesideSlicePlan {
+    static constexpr int kSlice = 2;   ///< the default slice: two layers, as before the learner
+    int index = -1;                    ///< slices taken in order; -1 before the first boundary
+    int next_boundary;                 ///< the next layer a slice starts at
+
+    static int first_boundary(int l0) { return ((l0 + kSlice - 1) / kSlice) * kSlice; }   ///< first even layer >= l0
+    explicit BesideSlicePlan(int l0) : next_boundary(first_boundary(l0)) {}
+
+    bool at_boundary(int l) const { return l == next_boundary; }
+
+    /// Begins the slice at boundary `l` with `layers` layers (at least one): returns the slot its events live on.
+    int begin(int l, int layers) {
+        ++index;
+        next_boundary = l + (layers > 0 ? layers : 1);
+        return index % 2;
+    }
+
+    int slot() const { return index % 2; }
+    /// The slice in flight ends after layer `l`: at its boundary, or at the chunk's last layer.
+    bool end_of_slice(int l, int l1) const { return l + 1 == next_boundary || l + 1 == l1; }
+};
+
 /// A waiting prefill for the admission pick. `age_chunks` grows with every pick made past it (older =
 /// larger); `seq` breaks ties toward the earlier arrival.
 struct BesideCandidate {

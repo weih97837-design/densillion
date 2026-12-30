@@ -175,6 +175,11 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaEvent_t pace_start_[2] = {};   // the same slices' starts, timed only under BASALT_BESIDE_DIAG / _TIME_BUDGET
+    // Proposal 0: dedicated timed events for per-slice GPU time under BASALT_ROUND_DIAG. Always
+    // cudaEventDefault (timed) and independent of pace_, which is untimed by default; recorded only
+    // while round-diag is on, so a default run pays only the two event pairs' creation.
+    cudaEvent_t diag_slice_start_[2] = {};
+    cudaEvent_t diag_slice_end_[2] = {};
     model::BesideTimeBudget beside_budget_;   // learned 100 ms slice cap; unused unless BASALT_BESIDE_TIME_BUDGET=1
     cudaStream_t beside_ = nullptr;
     cudaStream_t kv_copy_ = nullptr;   // async raw host-VMM prefix prefetch during prefill

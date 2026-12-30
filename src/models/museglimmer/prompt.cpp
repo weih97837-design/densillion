@@ -7,6 +7,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/model/round_diag.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -137,6 +138,8 @@ PromptPath::~PromptPath() {
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : {pace_start_[0], pace_start_[1]})
         if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : {diag_slice_start_[0], diag_slice_start_[1], diag_slice_end_[0], diag_slice_end_[1]})
+        if (e) cudaEventDestroy(e);
     free_kv_prefetch();
     if (kv_ready_) cudaEventDestroy(kv_ready_);
     if (kv_done_) cudaEventDestroy(kv_done_);
@@ -154,13 +157,27 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
+    // The diag times a slice between pace_start_ and pace_: cudaEventElapsedTime returns the invalid-resource
+    // error for an event created cudaEventDisableTiming (and leaves it for the next cudaGetLastError to find),
+    // so a diag run (BASALT_BESIDE_TIME_BUDGET or _DIAG) keeps the pacing events timed. Any other run, the
+    // default, keeps them as cheap as before and never reads their time.
+    const unsigned pace_flags = model::beside_diag_enabled() ? cudaEventDefault : cudaEventDisableTiming;
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pace_[0], pace_flags) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pace_[1], pace_flags) != cudaSuccess ||
         cudaEventCreate(&pace_start_[0]) != cudaSuccess ||
         cudaEventCreate(&pace_start_[1]) != cudaSuccess) {
+        cudaGetLastError();
+        err = "out of memory for the prompt path's staging";
+        return false;
+    }
+    // Dedicated timed slice events (Proposal 0): separate from pace_, which stays untimed by default.
+    if (cudaEventCreate(&diag_slice_start_[0]) != cudaSuccess ||
+        cudaEventCreate(&diag_slice_start_[1]) != cudaSuccess ||
+        cudaEventCreate(&diag_slice_end_[0]) != cudaSuccess ||
+        cudaEventCreate(&diag_slice_end_[1]) != cudaSuccess) {
         cudaGetLastError();
         err = "out of memory for the prompt path's staging";
         return false;
@@ -507,43 +524,62 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
     };
     if (use_kv_prefetch) start_prefetch(next_global(l0));
-    constexpr int kSlice = 2;
     const bool budget_on = model::beside_time_budget_enabled();
     const bool diag_on = model::beside_diag_enabled();
+    const bool round_diag_on = model::round_diag_enabled();
     const auto chunk_t0 = diag_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int slice_idx = -1;   // paced slices in order; slot = slice_idx % 2, as before (two in flight)
-    int next_boundary = ((l0 + kSlice - 1) / kSlice) * kSlice;   // first even layer >= l0: the first paced take
+    model::BesideSlicePlan slices(l0);   // the paced slices' bookkeeping (order, event slot, next boundary)
     int64_t prev_cost[2] = {0, 0};
     int prev_layers[2] = {0, 0};
     float slice_ms_ = 0;
     for (int l = l0; l < l1; ++l) {
-        if (paced && l == next_boundary) {
-            ++slice_idx;
-            const int slice_layers = budget_on ? beside_budget_.max_slice_layers(std::min(kSlice, l1 - l))
-                                               : std::min(kSlice, l1 - l);
-            if (slice_idx >= 2) {
-                cudaEventSynchronize(pace_[slice_idx % 2]);
-                if (diag_on && cudaEventElapsedTime(&slice_ms_, pace_start_[slice_idx % 2], pace_[slice_idx % 2]) ==
-                                   cudaSuccess) {
-                    // The slice two back is complete: its GPU time against the credit it was charged.
-                    const int64_t us = (int64_t) std::llround(slice_ms_ * 1000.0);
-                    const int64_t predicted = beside_budget_.predicted_us(prev_layers[slice_idx % 2]);
-                    if (us > 0) {
-                        basalt::log::info("basalt museglimmer",
-                                          "beside-diag slice layers=%d rows=%d pos=%lld credit_cost=%lld measured_us=%lld "
-                                          "predicted_us=%lld",
-                                          prev_layers[slice_idx % 2], rows, (long long) pos0,
-                                          (long long) prev_cost[slice_idx % 2], (long long) us, (long long) predicted);
-                        beside_budget_.observe_slice(us, prev_layers[slice_idx % 2], rows);
+        if (paced && slices.at_boundary(l)) {
+            const int slice_layers =
+                budget_on ? beside_budget_.max_slice_layers(std::min(model::BesideSlicePlan::kSlice, l1 - l))
+                          : std::min(model::BesideSlicePlan::kSlice, l1 - l);
+            const int slot = slices.begin(l, slice_layers);
+            if (slices.index >= 2) {
+                // The slice two back is complete: its GPU time against the credit it was charged. A diag
+                // failure here must never poison this thread's CUDA error slot (the next cudaGetLastError
+                // would surface it as a false "invalid resource handle" inside a product launch): it
+                // degrades to no sample.
+                if (cudaEventSynchronize(pace_[slot]) != cudaSuccess) (void) cudaGetLastError();
+                else if (diag_on) {
+                    const cudaError_t timed = cudaEventElapsedTime(&slice_ms_, pace_start_[slot], pace_[slot]);
+                    if (timed == cudaSuccess) {
+                        const int64_t us = (int64_t) std::llround(slice_ms_ * 1000.0);
+                        const int64_t predicted = beside_budget_.predicted_us(prev_layers[slot]);
+                        if (us > 0) {
+                            basalt::log::info("basalt museglimmer",
+                                              "beside-diag slice layers=%d rows=%d pos=%lld credit_cost=%lld "
+                                              "measured_us=%lld predicted_us=%lld",
+                                              prev_layers[slot], rows, (long long) pos0,
+                                              (long long) prev_cost[slot], (long long) us, (long long) predicted);
+                            beside_budget_.observe_slice(us, prev_layers[slot], rows);
+                        }
+                    } else {
+                        (void) cudaGetLastError();
                     }
+                }
+            }
+            if (round_diag_on && slices.index >= 2) {
+                // The slice two back is complete on this slot: time it from its dedicated events only.
+                if (cudaEventSynchronize(diag_slice_end_[slot]) == cudaSuccess) {
+                    float ms = 0;
+                    if (cudaEventElapsedTime(&ms, diag_slice_start_[slot], diag_slice_end_[slot]) == cudaSuccess)
+                        model::round_diag().record_prefill_slice_us((int64_t) std::llround(ms * 1000.0));
+                    else
+                        (void) cudaGetLastError();
+                } else {
+                    (void) cudaGetLastError();
                 }
             }
             const int64_t cost = model::beside_slice_cost(rows, slice_layers, g.n_layers, pos0);
             model::beside_take(cost);
-            if (diag_on) cudaEventRecord(pace_start_[slice_idx % 2], st);
-            prev_cost[slice_idx % 2] = cost;
-            prev_layers[slice_idx % 2] = slice_layers;
-            next_boundary = l + slice_layers;
+            if (round_diag_on) cudaEventRecord(diag_slice_start_[slot], st);
+            if (diag_on && cudaEventRecord(pace_start_[slot], st) != cudaSuccess) (void) cudaGetLastError();
+            prev_cost[slot] = cost;
+            prev_layers[slot] = slice_layers;
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
@@ -565,7 +601,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         if (cut_last && l + 1 == l1) {
-            if (paced) cudaEventRecord(pace_[(slice_idx >= 0 ? slice_idx : l / kSlice) % 2], st);
+            if (paced) cudaEventRecord(pace_[(slices.index >= 0 ? slices.slot() : l / model::BesideSlicePlan::kSlice) % 2], st);
+            if (round_diag_on && paced && slices.index >= 0)
+                cudaEventRecord(diag_slice_end_[slices.slot()], st);
             break;
         }
         AttnPrompt a;
@@ -691,8 +729,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 if (tap_fused && j == tap_j) project_tap(j, rows - tap_row0, dacc_, st, tap_row0);
                 else drafter_tap(j, x_, rows, st, tap_row0);
             }
-        if (paced && slice_idx >= 0 && (l + 1 == next_boundary || l + 1 == l1))
-            cudaEventRecord(pace_[slice_idx % 2], st);
+        if (paced && slices.index >= 0 && slices.end_of_slice(l, l1)) {
+            cudaEventRecord(pace_[slices.slot()], st);
+            if (round_diag_on) cudaEventRecord(diag_slice_end_[slices.slot()], st);
+        }
     }
     if (diag_on) {
         const int64_t host_us =
