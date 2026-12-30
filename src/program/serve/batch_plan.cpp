@@ -485,4 +485,20 @@ bool batch_one_sync_eligible(bool tree, bool enabled, bool greedy, bool grammar,
     return true;
 }
 
+int batch_one_sync_accepted_count(const int32_t* sampled, const int32_t* drafted, int n_drafted) {
+    if (n_drafted < 1 || sampled == nullptr || drafted == nullptr) return 0;
+    int a = 0;
+    while (a < n_drafted && drafted[a] == sampled[a]) ++a;
+    return a;
+}
+
+BatchOneSyncAcceptResult batch_one_sync_accept(const int32_t* sampled, const int32_t* drafted, int n_drafted,
+                                             int64_t base_pos) {
+    BatchOneSyncAcceptResult r;
+    r.accepted = batch_one_sync_accepted_count(sampled, drafted, n_drafted);
+    r.next_anchor = sampled ? sampled[r.accepted] : 0;
+    r.new_pos = base_pos + r.accepted + 1;
+    return r;
+}
+
 }  // namespace basalt::program::serve

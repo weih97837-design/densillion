@@ -244,4 +244,26 @@ inline bool one_sync_ok(bool tree, bool enabled, bool greedy = true, bool gramma
     return batch_one_sync_eligible(tree, enabled, greedy, grammar, logprobs, sfx, lora, reading, adapter);
 }
 
+/// Proposal 6 (restricted): pure-CPU reference for the device-side accept computation. Given a window's sampled
+/// tokens (`sampled`, T of them) and its drafted tokens (`drafted`, D = T-1 of them, where drafted[j] is the
+/// token the slot proposed for row j+1), returns how many leading drafts matched (0..D). The next anchor is
+/// sampled[accepted] and the new position is base_pos + accepted + 1. This mirrors slot_window_accept's
+/// `while (a < T-1 && win_[a+1] == out_[a]) ++a;` without any GPU or host bookkeeping.
+int batch_one_sync_accepted_count(const int32_t* sampled, const int32_t* drafted, int n_drafted);
+inline int one_sync_accepted_count(const int32_t* sampled, const int32_t* drafted, int n_drafted) {
+    return batch_one_sync_accepted_count(sampled, drafted, n_drafted);
+}
+
+struct BatchOneSyncAcceptResult {
+    int accepted = 0;
+    int32_t next_anchor = 0;
+    int64_t new_pos = 0;
+};
+BatchOneSyncAcceptResult batch_one_sync_accept(const int32_t* sampled, const int32_t* drafted, int n_drafted,
+                                             int64_t base_pos);
+inline BatchOneSyncAcceptResult one_sync_accept(const int32_t* sampled, const int32_t* drafted, int n_drafted,
+                                              int64_t base_pos) {
+    return batch_one_sync_accept(sampled, drafted, n_drafted, base_pos);
+}
+
 }  // namespace basalt::program::serve
