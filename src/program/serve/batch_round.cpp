@@ -778,6 +778,24 @@ bool Runtime::batch_round() {
                 dn.push_back(full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
+        // Proposal 6 (opt-in): mark windows that qualify for the restricted one-sync path. The path itself
+        // stays on the current, verified-equivalent sequence unless the device-side core is enabled; this only
+        // records eligibility for diagnostics and future wiring. Default off.
+        {
+            bool group_one_sync = batch_one_sync_enabled();
+            for (const size_t i : group) {
+                if (wins[i].reading || wins[i].tree_acc >= 0) { group_one_sync = false; break; }
+                const BSlot& slg = bs[(size_t) act[i]];
+                const basalt::kernels::SamplerParams& spg = slot_sampling[(size_t) act[i]];
+                if (!(spg.greedy || spg.temperature <= 0.0f)) { group_one_sync = false; break; }
+                if (slg.guard && slg.guard->on()) { group_one_sync = false; break; }
+                if (slg.script_guard.on) { group_one_sync = false; break; }
+                if (slg.lp_top >= 0) { group_one_sync = false; break; }
+                if (slg.sfx) { group_one_sync = false; break; }
+                if (slg.active_adapter() != 0) { group_one_sync = false; break; }
+            }
+            for (const size_t i : group) wins[i].one_sync = group_one_sync;
+        }
         const Clock::time_point kept0 = Clock::now();
         if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
         gap_work_ms += ms_since(kept0);

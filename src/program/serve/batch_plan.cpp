@@ -471,4 +471,18 @@ std::vector<std::vector<size_t>> split_pipeline_groups(const std::vector<int>& r
     return {std::move(g[0]), std::move(g[1])};
 }
 
+bool batch_one_sync_enabled() {
+    const char* v = std::getenv("BASALT_BATCH_ONE_SYNC");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+bool batch_one_sync_eligible(bool tree, bool enabled, bool greedy, bool grammar, bool logprobs, bool sfx, bool lora,
+                            bool reading, bool adapter) {
+    if (!enabled) return false;
+    if (tree || reading || adapter) return false;
+    if (!greedy) return false;
+    if (grammar || logprobs || sfx || lora) return false;
+    return true;
+}
+
 }  // namespace basalt::program::serve

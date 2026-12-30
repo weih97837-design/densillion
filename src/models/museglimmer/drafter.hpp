@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -320,6 +321,51 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, 
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
     s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tok = i(B), s.bpos = i(B * 3);
+}
+
+/// Proposal 6 (opt-in): restricted one-sync validation-to-draft path. Env BASALT_BATCH_ONE_SYNC=1.
+inline bool batch_one_sync_enabled() {
+    const char* v = std::getenv("BASALT_BATCH_ONE_SYNC");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+inline bool batch_one_sync_on() { return batch_one_sync_enabled(); }
+inline bool one_sync_enabled() { return batch_one_sync_enabled(); }
+inline bool one_sync_on() { return batch_one_sync_enabled(); }
+
+/// Eligibility for the restricted path (all greedy, no grammar/logprobs/prompt-lookup/LoRA).
+inline bool draft_one_sync_eligible(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                                   bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                                   bool adapter = false) {
+    if (!enabled) return false;
+    if (tree || reading || adapter) return false;
+    if (!greedy) return false;
+    if (grammar || logprobs || sfx || lora) return false;
+    return true;
+}
+inline bool batch_one_sync_eligible(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                                   bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                                   bool adapter = false) {
+    return draft_one_sync_eligible(tree, enabled, greedy, grammar, logprobs, sfx, lora, reading, adapter);
+}
+inline bool draft_one_sync_ok(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                             bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                             bool adapter = false) {
+    return draft_one_sync_eligible(tree, enabled, greedy, grammar, logprobs, sfx, lora, reading, adapter);
+}
+inline bool batch_one_sync_ok(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                             bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                             bool adapter = false) {
+    return draft_one_sync_eligible(tree, enabled, greedy, grammar, logprobs, sfx, lora, reading, adapter);
+}
+inline bool one_sync_eligible(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                             bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                             bool adapter = false) {
+    return draft_one_sync_eligible(tree, enabled, greedy, grammar, logprobs, sfx, lora, reading, adapter);
+}
+inline bool one_sync_ok(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                       bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                       bool adapter = false) {
+    return draft_one_sync_eligible(tree, enabled, greedy, grammar, logprobs, sfx, lora, reading, adapter);
 }
 
 }  // namespace basalt::models::museglimmer

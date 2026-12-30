@@ -214,4 +214,34 @@ private:
 std::vector<std::vector<size_t>> split_pipeline_groups(const std::vector<int>& rows, int cap,
                                                        size_t max_segs = basalt::kernels::kWindowSegsMax);
 
+/// Proposal 6 (opt-in): BASALT_BATCH_ONE_SYNC=1 enables the restricted one-sync validation-to-draft path.
+/// Default off; the path covers only all-greedy, no-grammar, no-logprob, no-prompt-lookup, no-LoRA batches,
+/// with per-slot fallback otherwise. Unset or any value other than exactly "1" stays off.
+bool batch_one_sync_enabled();
+inline bool batch_one_sync_on() { return batch_one_sync_enabled(); }
+inline bool one_sync_enabled() { return batch_one_sync_enabled(); }
+inline bool one_sync_on() { return batch_one_sync_enabled(); }
+
+/// Eligibility for the restricted one-sync path: no tree, the switch on, every slot greedy, and no grammar,
+/// logprobs, prompt lookup (sfx), LoRA/adapter, reading or cancellation boundary. Any disqualifier keeps
+/// the current per-slot path (bit-identical by construction).
+bool batch_one_sync_eligible(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                            bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                            bool adapter = false);
+inline bool batch_one_sync_ok(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                             bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                             bool adapter = false) {
+    return batch_one_sync_eligible(tree, enabled, greedy, grammar, logprobs, sfx, lora, reading, adapter);
+}
+inline bool one_sync_eligible(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                             bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                             bool adapter = false) {
+    return batch_one_sync_eligible(tree, enabled, greedy, grammar, logprobs, sfx, lora, reading, adapter);
+}
+inline bool one_sync_ok(bool tree, bool enabled, bool greedy = true, bool grammar = false,
+                       bool logprobs = false, bool sfx = false, bool lora = false, bool reading = false,
+                       bool adapter = false) {
+    return batch_one_sync_eligible(tree, enabled, greedy, grammar, logprobs, sfx, lora, reading, adapter);
+}
+
 }  // namespace basalt::program::serve
