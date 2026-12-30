@@ -66,10 +66,10 @@ struct Mock {
         }
     }
     // quark_advance(pos, rows) with the ring writes the caller makes after it: seal first, then write.
+    // Mirrors Session::quark_advance: a rewind past the ring clamps to the rewind floor, never refuses.
     bool advance(int64_t pos, int rows) {
-        const int64_t target = mg::quark_seal_end(pos);
         if (pos == 0) dense_from = kSink;
-        if (target < dense_from) return false;
+        const int64_t target = mg::quark_effective_target(pos, done, dense_from);
         const int64_t first = std::min(done, target);
         for (int64_t b = first; b < target; b += kBlock) {
             const int64_t block = (b - kSink) / kBlock;
@@ -78,7 +78,7 @@ struct Mock {
                     sealed_store[((size_t) block * kHeads + h) * mg::kQuarkHeadBytes + at] = sealed_byte(block, h, at);
         }
         done = target;
-        dense_from = std::max(dense_from, pos + rows - (cap - kSink));
+        dense_from = mg::quark_dense_from_after(pos, rows, dense_from, cap);
         write_range(pos, pos + rows);
         return true;
     }
@@ -213,6 +213,36 @@ void run_two_slots(int64_t context) {
           "slot b's image re-saves byte for byte after its restore");
 }
 
+// A cancelled prompt resumed far behind the head it wrote: the old code refused (and the engine exited).
+// The effective target clamps to the block-aligned rewind floor, the evicted prefix stays sealed, and
+// sealing catches up as the rewrite passes the floor. A pos==0 restart resets the ring outright.
+void run_rewind(int64_t context) {
+    const int64_t head = 20000;
+    Mock m(context);
+    for (int64_t at = 0; at < head; at += 4096) check(m.advance(at, (int) std::min<int64_t>(4096, head - at)), "rewind: prompt advance");
+    const int64_t dense_before = m.dense_from, done_before = m.done;
+    check(dense_before > mg::quark_seal_end(5000), "rewind: head has evicted the ring past the resume point");
+    // pos > 0, target < dense_from: no refusal, sealed extent holds at the floor, dense_from never regresses
+    check(m.advance(5000, 4096), "rewind: resume at 5000 after a 20000 head does not fail");
+    check(m.done == mg::quark_rewind_floor(dense_before) && m.done <= done_before,
+          "rewind: sealed extent clamps to the block-aligned rewind floor");
+    check(m.dense_from == dense_before, "rewind: dense_from does not regress on a behind-head rewrite");
+    // a 0-row seal (batch_reserve / decode tail) at the rewound head is safe too
+    check(m.advance(9096, 0), "rewind: 0-row advance at the rewound head does not fail");
+    // rewriting forward in chunks: sealing stays clamped until the head passes the floor, then catches up
+    for (int64_t at = 9096; at < head; at += 4096) {
+        check(m.advance(at, (int) std::min<int64_t>(4096, head - at)), "rewind: forward rewrite chunk");
+        check(m.done == std::max(mg::quark_seal_end(at), mg::quark_rewind_floor(dense_before)),
+              "rewind: sealed extent is seal_end while past the floor, the floor while behind it");
+    }
+    check(m.done == mg::quark_seal_end(17288), "rewind: sealing catches up once the rewrite reaches the old head");
+    check(m.advance(head, 0) && m.done == mg::quark_seal_end(head), "rewind: seal at the old head after rewrite");
+    // pos == 0: fresh conversation resets the ring and the seal, however far the head had run
+    check(m.advance(0, 4096), "rewind: pos 0 restart does not fail");
+    check(m.dense_from == kSink && m.done == mg::quark_seal_end(0), "rewind: pos 0 resets dense_from and the seal to the sink");
+    check(m.advance(4096, 0) && m.done == mg::quark_seal_end(4096), "rewind: sealing resumes from the sink after pos 0");
+}
+
 }  // namespace
 
 int main() {
@@ -242,6 +272,22 @@ int main() {
     run_head(262144, 183529, {163840, 180224, 183529 - 8192, 183529 - 8208, 183529 - 8416, 183529});
     run_head(2048, 1900, {128, 336, 1900});
     run_two_slots(262144);
+    run_rewind(262144);
+    // pure-helper contract, independent of the mock ring
+    check(mg::quark_rewind_floor(128) == 128 && mg::quark_rewind_floor(129) == 144 && mg::quark_rewind_floor(1000) == 1008,
+          "rewind floor: block-aligned, at least the sink");
+    check(mg::quark_effective_target(5000, 19872, 11584) == 11584,
+          "effective target: a rewind past the ring clamps to the floor, never below it");
+    check(mg::quark_effective_target(20000, 19872, 11584) == mg::quark_seal_end(20000),
+          "effective target: a forward advance is unchanged");
+    check(mg::quark_effective_target(5000, 1000, 11584) == 1000,
+          "effective target: never claims blocks done had not sealed");
+    check(mg::quark_effective_target(900, 1000, 1000) == 1000,
+          "effective target: a floor one block past done does not claim that block");
+    check(mg::quark_dense_from_after(0, 4096, 11584, mg::kQuarkDenseCells) == 128,
+          "dense_from: pos 0 resets to the sink");
+    check(mg::quark_dense_from_after(5000, 4096, 11584, mg::kQuarkDenseCells) == 11584,
+          "dense_from: a behind-head rewrite does not regress it");
 
     std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

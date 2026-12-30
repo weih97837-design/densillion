@@ -39,6 +39,39 @@ class ParseProfileLine(unittest.TestCase):
         self.assertIsNone(pp.parse_profile_line("prefill-prof rows rows=bad"))
 
 
+class ChunkRowsAndBucketSelection(unittest.TestCase):
+    def test_chunk_rows_hold_back_the_last_token_and_cap_at_4096(self):
+        self.assertEqual(pp.prompt_chunk_rows(2048), 2047)
+        self.assertEqual(pp.prompt_chunk_rows(3072), 3071)
+        self.assertEqual(pp.prompt_chunk_rows(4096), 4095)
+        self.assertEqual(pp.prompt_chunk_rows(8192), 4096)
+        self.assertEqual(pp.prompt_chunk_rows(61440), 4096)
+        self.assertEqual(pp.prompt_chunk_rows(200000), 4096)
+
+    def _snap(self, rows):
+        return {"kind": "rows", "rows": rows, "calls": 1, "layers": 52,
+                "total_us": 100 * rows, "per_layer_us": 1, "cat_us": {"qgkv": 1}}
+
+    def test_bucket_matches_chunk_rows_not_prompt_length(self):
+        snaps = [self._snap(4096), self._snap(4095), self._snap(2047)]
+        self.assertEqual(pp.select_rows_bucket(snaps, 2048)["rows"], 2047)
+        self.assertEqual(pp.select_rows_bucket(snaps, 4096)["rows"], 4095)
+        self.assertEqual(pp.select_rows_bucket(snaps, 8192)["rows"], 4096)
+
+    def test_bucket_falls_back_to_last_rows_snapshot(self):
+        self.assertIsNone(pp.select_rows_bucket([], 2048))
+        self.assertEqual(pp.select_rows_bucket([{"kind": "total"}, self._snap(1234)], 2048)["rows"], 1234)
+
+    def test_real_log_line_selects_bucket(self):
+        log = ("basalt prefill-prof: prefill-prof rows rows=2047 calls=1 layers=52 total_us=12345 "
+               "per_layer_us=237 cat_us=qgkv:100,attn_quark_stage:40,attn_quark_inline:0,attn_staged_f16:0,"
+               "attn_f16:0,o_proj:20,gate_up:0,down:10,norm_quant:20,gate_up_fused:0,other:5")
+        bucket = pp.select_rows_bucket(pp.parse_snapshots(log), 2048)
+        self.assertIsNotNone(bucket)
+        self.assertEqual(bucket["rows"], 2047)
+        self.assertEqual(bucket["cat_us"]["qgkv"], 100)
+
+
 class ParseSnapshots(unittest.TestCase):
     def test_periodic_then_final_in_order(self):
         log = "\n".join([

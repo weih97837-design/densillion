@@ -10,11 +10,13 @@ records each request's `prompt_ms` from the engine's DONE/BDONE line. A separate
 `nvidia-smi` for SM/mem clocks and power while the engine runs; the engine itself samples no
 clocks, so a missing `nvidia-smi` degrades to "unavailable" instead of failing the run.
 
-The chunk size is the engine's fixed 4096 rows: a prompt of 2048 or 3072 tokens is one chunk
-of that many rows, 6144 is 4096+2048, and so on, so the per-rows buckets in the
-`prefill-prof rows` snapshot are the 2048/3072/4096 scan. The report keeps, per size, the
-last snapshot's rows bucket (all forwards of that size, warm-up included) and the per-request
-prompt_ms statistics. Cold and hot runs are separate invocations; compare ABBA as in
+The chunk size is the engine's fixed 4096 rows (PromptPath::kChunk), and the serve layer holds
+the prompt's last token for the first decode window, so a prompt of `rows` tokens reaches the
+prompt path as `rows - 1` rows: 2048 is one 2047-row chunk, 4096 is one 4095-row chunk, 8192 is
+4096+4095, and so on. The per-rows buckets in the `prefill-prof rows` snapshot are therefore
+keyed by chunk rows, not by prompt length. The report keeps, per size, the last snapshot's
+bucket for its first chunk size (all forwards of that size, warm-up included) and the
+per-request prompt_ms statistics. Cold and hot runs are separate invocations; compare ABBA as in
 optimize-2 section 3.
 """
 from __future__ import annotations
@@ -29,6 +31,23 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+CHUNK_ROWS = 4096  # PromptPath::kChunk (src/models/museglimmer/model.hpp)
+
+
+def prompt_chunk_rows(rows: int) -> int:
+    """Rows of the first PromptPath chunk for a prompt of `rows` tokens (last token held back)."""
+    return min(CHUNK_ROWS, rows - 1) if rows >= 2 else rows
+
+
+def select_rows_bucket(snapshots: list[dict], rows: int) -> dict | None:
+    """The rows bucket for a `rows`-token prompt: its first chunk size first, then the
+    prompt-minus-one / prompt spellings, then the last rows bucket seen at all."""
+    for wanted in (prompt_chunk_rows(rows), rows - 1 if rows >= 2 else rows, rows):
+        for snap in reversed(snapshots):
+            if snap.get("kind") == "rows" and snap.get("rows") == wanted:
+                return snap
+    return next((s for s in reversed(snapshots) if s.get("kind") == "rows"), None)
 
 PROFILE_RE = re.compile(r"prefill-prof\s+(total|gap|rows|[a-z_]+)\s+(.*)$")
 KV_RE = re.compile(r"(\w+)=([^\s,]+)")
@@ -193,7 +212,7 @@ def run_size(engine: str, model: str, rows: int, reps: int, extra: list[str], wo
         sampler.stop()
         sampler.join(timeout=10)
     snapshots = parse_snapshots(log_path.read_text(encoding="utf-8", errors="replace"))
-    rows_bucket = next((s for s in reversed(snapshots) if s.get("kind") == "rows" and s.get("rows") == rows), None)
+    rows_bucket = select_rows_bucket(snapshots, rows)
     return {"rows": rows, "reps": reps, "prompt_ms": stats(times), "prompt_ms_all": times,
             "rows_bucket": rows_bucket, "gpu": summarize_samples(sampler.samples),
             "engine_log": str(log_path)}

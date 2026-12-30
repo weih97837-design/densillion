@@ -113,16 +113,15 @@ bool Session::quark_init(std::string& err) {
 }
 
 bool Session::quark_advance(int64_t pos, int rows, cudaStream_t st, std::string& err) {
-    const int64_t target = quark_seal_end(pos);
+    const int64_t dense_cap = quark_dense_cap(m_.context());
+    if (pos == 0) quark_.dense_from = kQuarkSink;
+    // A rewind past the dense ring does not fail: quark_effective_target keeps the evicted prefix sealed
+    // (attention reads it from the sealed blocks) and sealing catches up as the rewrite passes the floor.
+    // Refusing here used to exit the engine on a cancelled prompt resumed from an old checkpoint.
+    const int64_t target = quark_effective_target(pos, quark_.done, quark_.dense_from);
     // A rewind seals less than the plane holds: the prefix past the new sealed extent is stale.
     for (auto& plane : quark_.shadow)
         if (plane.decoded_to > target || plane.valid_end > target) plane.decoded_to = plane.valid_end = 0;
-    const int64_t dense_cap = quark_dense_cap(m_.context());
-    if (pos == 0) quark_.dense_from = kQuarkSink;
-    if (target < quark_.dense_from) {
-        err = "the QuarkKV FP16 tail cannot be rewound that far";
-        return false;
-    }
     const int64_t done = std::min(quark_.done, target);
     try {
         // every global layer in one pass over the shared workspace: the gather, each encode and the store go once
@@ -142,7 +141,7 @@ bool Session::quark_advance(int64_t pos, int rows, cudaStream_t st, std::string&
         }
         if (target != quark_.done) quark_set_sealed(quark_.sealed, (int32_t) target, st);
         quark_.done = target;
-        quark_.dense_from = std::max(quark_.dense_from, pos + rows - (dense_cap - kQuarkSink));
+        quark_.dense_from = quark_dense_from_after(pos, rows, quark_.dense_from, dense_cap);
     } catch (const std::exception& e) {
         err = std::string("QuarkKV: ") + e.what();
         return false;

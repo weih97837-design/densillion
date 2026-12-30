@@ -50,4 +50,39 @@ inline bool quark_image_restorable(int64_t positions, int64_t sealed, int64_t ca
     return quark_image_valid(positions, sealed, cap) && sealed <= quark_seal_end(positions);
 }
 
+// The smallest block-aligned sealed extent that still covers every FP16 ring cell that has been evicted:
+// positions below `dense_from` have been overwritten by positions a tail length on, so unsealing below
+// this floor would make readers fall back to FP16 cells that now hold later positions. Positions from the
+// floor on are still in the ring, and every block below the floor was sealed before the head moved on.
+inline int64_t quark_rewind_floor(int64_t dense_from) {
+    const int64_t floor = std::max<int64_t>(dense_from, kQuarkSink);
+    return (floor + kQuarkBlock - 1) / kQuarkBlock * kQuarkBlock;
+}
+
+// The sealed extent an advance at `pos` may land on, from a session that has sealed through `done` with
+// oldest ring cell `dense_from`. Normally quark_seal_end(pos): a rewind inside the ring unseals back to it
+// and the caller rewrites the rows, so sealing re-reads cells it has just written. A rewind past the ring
+// (a cancelled prompt resumed from an old checkpoint, a preempted slot) must not unseal below the rewind
+// floor: the evicted prefix stays sealed and attention reads it from the sealed blocks, while the caller
+// rewrites from `pos` and sealing catches up block by block as the head passes the floor again. This never
+// refuses: refusing here surfaced as an engine exit, and the clamped extent is always safe - it never
+// claims a block as sealed that `done` had not sealed, and it never unseals into an evicted cell.
+inline int64_t quark_effective_target(int64_t pos, int64_t done, int64_t dense_from) {
+    // Unreachable in live state (dense_from trails done by the tail length minus the lag), but never
+    // move the sealed cursor at all rather than seal forward into evicted cells.
+    if (dense_from > done) return done;
+    // The floor can sit one block past done when dense_from trails it by less than a block: never
+    // claim that block as sealed without sealing it.
+    const int64_t floor = std::min(quark_rewind_floor(dense_from), done);
+    return std::max(quark_seal_end(pos), floor);
+}
+
+// The oldest ring cell still held after a call writes `rows` rows at `pos`: the head a tail length back,
+// never older than the previous value (a rewind rewrites from behind, it does not bring evicted cells
+// back). `pos == 0` is a fresh conversation: the sink is all that is held.
+inline int64_t quark_dense_from_after(int64_t pos, int64_t rows, int64_t dense_from, int64_t cap) {
+    if (pos == 0) dense_from = kQuarkSink;
+    return std::max(dense_from, pos + rows - (cap - kQuarkSink));
+}
+
 }  // namespace basalt::models::museglimmer
